@@ -46,16 +46,21 @@ FROM base AS base-arm64
 FROM base AS base-amd64
 # QEMU from trixie-backports (orbd needs >= 9.0; trixie itself has 10.0). A new QEMU
 # build means sleeping orbs cold-boot once and agents delete their checkpoints:
-# checkpoints restore only on the exact binary. So the version is pinned, and a build
-# fails once backports drops it; bump it on purpose.
+# checkpoints restore only on the exact binary. So the version is pinned, and taken from
+# a dated snapshot of the archive: backports keeps only its latest version. Nothing bumps
+# it by itself, security fixes included: to do so, set QEMU_VERSION and a
+# BACKPORTS_SNAPSHOT that has it (https://snapshot.debian.org/package/qemu/).
 ARG QEMU_VERSION=1:11.1.4+ds-1~bpo13+2
-RUN printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
-        >/etc/apt/sources.list.d/backports.sources \
-    && apt-get update \
+ARG BACKPORTS_SNAPSHOT=20261217T000000Z
+# Snapshots stay signed, but their Valid-Until passes after a week. The source is removed
+# again: the image itself needs nothing from it.
+RUN printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\nCheck-Valid-Until: no\n' \
+        "$BACKPORTS_SNAPSHOT" >/etc/apt/sources.list.d/backports.sources \
+    && apt-get -o Acquire::Retries=5 update \
     && apt-get install -y --no-install-recommends e2fsprogs iproute2 nftables zstd \
-    && apt-get install -y --no-install-recommends -t trixie-backports \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends -t trixie-backports \
         "qemu-system-x86=${QEMU_VERSION}" "qemu-utils=${QEMU_VERSION}" \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /etc/apt/sources.list.d/backports.sources /var/lib/apt/lists/* \
     && qemu-system-x86_64 --version
 COPY --from=fetch /umoci /usr/local/bin/umoci
 COPY --from=fetch /firecracker /usr/local/bin/firecracker
