@@ -1444,7 +1444,8 @@ fn disk_limit(c: &Cluster, orb: &Path) -> u64 {
 }
 
 /// `ORBD_ORB_DISK_MIB_S` holds from the first boot, and a wake from a memory checkpoint
-/// takes the setting of the agent it wakes on: another limit, or none.
+/// takes the setting of the agent it wakes on: another limit, or none. So does a wake
+/// from RAM.
 #[test]
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
@@ -1472,6 +1473,22 @@ fn disk_limits_apply_to_boots_and_wakes() {
             output(&job)
         );
         assert_eq!(disk_limit(&c, &orb), mib << 20);
+        wait_progress(&orb, before);
+    }
+    if runtime() == "firecracker" {
+        // Held in RAM by a VMM that outlives its agent.
+        set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+        c.kill_agent("agent-a");
+        start_again(&mut c, "");
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
+        set_agent_env(&mut c, "ORBD_ORB_DISK_MIB_S", "70");
+        c.kill_agent("agent-a");
+        start_again(&mut c, "");
+        let before = counts(&orb);
+        let job = c.dispatch("spawn", "amp-1", &[]);
+        assert_ok(&job, "wake from RAM");
+        assert!(output(&job).contains("woke from RAM"), "{}", output(&job));
+        assert_eq!(disk_limit(&c, &orb), 70 << 20);
         wait_progress(&orb, before);
     }
     assert_continuous(&orb);

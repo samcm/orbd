@@ -914,6 +914,9 @@ impl QemuRuntime {
         self.check_net(&recipe.net)?;
         let ids = self.jail_ids(orb.id)?;
         adopt_net(orb, &self.orb_paths(orb.id).dir, &recipe.net, ids).await?;
+        if let Some(i) = recipe.net.index() {
+            super::vm::net::forget_connections(i);
+        }
         let nested =
             super::needs_nested_kvm(orb) && self.nested_kvm && !self.config.refuse_nested_kvm;
         let config = self.boot_config(&recipe, nested)?;
@@ -1316,6 +1319,16 @@ impl QemuRuntime {
             return Err(e);
         }
         crate::crash_point!("qemu::restore::after_load");
+        // While the checkpoint can still be restored, should this fail.
+        let limited = match self.qmp(orb.id).await {
+            Ok(qmp) => self.limit_disk(&qmp).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = limited {
+            proc.kill_and_wait(Duration::from_secs(10)).await;
+            self.clear_run(orb.id);
+            return Err(e);
+        }
         // From here the restored guest may run and write its disk: the checkpoint must
         // never be restored again.
         if let Err(e) = self.checkpoints(orb.id).consume(g) {
@@ -1325,7 +1338,6 @@ impl QemuRuntime {
         }
         crate::crash_point!("qemu::restore::after_consume");
         let qmp = self.qmp(orb.id).await?;
-        self.limit_disk(&qmp).await?;
         qmp.cont().await.map_err(qmp_err)?;
         let status = qmp.status().await.map_err(qmp_err)?;
         if status != "running" {

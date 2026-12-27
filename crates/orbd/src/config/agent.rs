@@ -561,8 +561,11 @@ pub struct OrbLimits {
 }
 
 /// Far above what builds and services keep open, and a fraction of a host's table
-/// (262144 connections by default on hosts with more than 4 GiB of memory).
-pub const DEFAULT_ORB_MAX_CONNECTIONS: u32 = 32_768;
+/// (262144 connections by default on hosts with more than 4 GiB of memory). The host
+/// walks an orb's open connections for its new ones: this many take it about 0.3 ms.
+pub const DEFAULT_ORB_MAX_CONNECTIONS: u32 = 8192;
+/// nftables refuses rates from about 14 GiB/s.
+const MAX_ORB_NETWORK_MIB_S: u32 = 8192;
 /// 1 TiB/s: more is a mistake.
 const MAX_ORB_MIB_S: u32 = 1 << 20;
 
@@ -583,12 +586,16 @@ impl OrbLimits {
         network_mib_s: Option<u32>,
         disk_mib_s: Option<u32>,
     ) -> Result<Self, String> {
-        for (name, v) in [
-            ("ORBD_ORB_NETWORK_MIB_S", network_mib_s),
-            ("ORBD_ORB_DISK_MIB_S", disk_mib_s),
+        for (name, v, max) in [
+            (
+                "ORBD_ORB_NETWORK_MIB_S",
+                network_mib_s,
+                MAX_ORB_NETWORK_MIB_S,
+            ),
+            ("ORBD_ORB_DISK_MIB_S", disk_mib_s, MAX_ORB_MIB_S),
         ] {
-            if v.is_some_and(|v| v > MAX_ORB_MIB_S) {
-                return Err(format!("{name}: at most {MAX_ORB_MIB_S}"));
+            if v.is_some_and(|v| v > max) {
+                return Err(format!("{name}: at most {max}"));
             }
         }
         let on = |v: Option<u32>| v.filter(|&v| v > 0);
@@ -940,7 +947,7 @@ mod tests {
     fn orb_limits_have_defaults_and_zero_turns_them_off() {
         let unset = OrbLimits::new(None, None, None).unwrap();
         assert_eq!(unset, OrbLimits::default());
-        assert_eq!(unset.max_connections, Some(32_768));
+        assert_eq!(unset.max_connections, Some(8192));
         assert_eq!(
             (unset.network_mib_s, unset.disk_bytes_per_sec()),
             (None, None)
@@ -954,6 +961,8 @@ mod tests {
         assert_eq!(set.disk_bytes_per_sec(), Some(200 << 20));
         let e = OrbLimits::new(None, None, Some(u32::MAX)).unwrap_err();
         assert!(e.contains("ORBD_ORB_DISK_MIB_S"), "{e}");
+        let e = OrbLimits::new(None, Some(10_000), None).unwrap_err();
+        assert!(e.contains("ORBD_ORB_NETWORK_MIB_S"), "{e}");
     }
 
     #[test]

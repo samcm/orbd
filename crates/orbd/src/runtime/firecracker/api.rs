@@ -44,6 +44,9 @@ pub struct InstanceInfo {
     pub id: String,
     /// `Not started`, `Running` or `Paused`.
     pub state: String,
+    /// E.g. `1.19.0`.
+    #[serde(default)]
+    pub vmm_version: String,
 }
 
 #[derive(Serialize)]

@@ -483,7 +483,7 @@ pub fn file_digest(path: &Path, what: &str) -> Result<String, RuntimeError> {
 mod tests {
     use super::*;
 
-    /// Only a log's end is read, and only from a regular file.
+    /// A log past its limit keeps its end, and the VMM writes on after it.
     #[test]
     fn long_console_logs_are_cut_in_place() {
         use std::io::Write;
@@ -520,6 +520,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 64);
     }
 
+    /// Only a log's end is read, and only from a regular file.
     #[test]
     fn log_tails_are_bounded() {
         let dir = tempfile::tempdir().unwrap();

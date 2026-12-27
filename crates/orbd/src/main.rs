@@ -260,7 +260,7 @@ struct AgentArgs {
     #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
     archive_after_hours: Option<u64>,
     /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
-    /// fill the host's connection table for the others. 0: no limit [default: 32768].
+    /// fill the host's connection table for the others. 0: no limit [default: 8192].
     #[arg(long, env = "ORBD_ORB_MAX_CONNECTIONS")]
     orb_max_connections: Option<u32>,
     /// MiB/s of network traffic one VM orb may have, each way (Linux) [default: 0, no

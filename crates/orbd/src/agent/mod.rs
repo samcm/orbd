@@ -242,9 +242,12 @@ impl Shared {
     }
 }
 
-/// Cuts console logs that grew too long (`runtime::vm::cap_console_logs`) every minute,
-/// until shutdown.
-async fn cap_console_logs(sh: Arc<Shared>) {
+/// Every minute until shutdown: cuts console logs that grew too long
+/// (`runtime::vm::cap_console_logs`) and names the orbs refused connections over their
+/// limit, once until they stop.
+async fn watch_orb_limits(sh: Arc<Shared>) {
+    #[cfg(target_os = "linux")]
+    let mut told = std::collections::BTreeSet::new();
     loop {
         tokio::select! {
             _ = sh.shutdown.cancelled() => break,
@@ -253,6 +256,24 @@ async fn cap_console_logs(sh: Arc<Shared>) {
         let state = sh.config.agent.state_dir.clone();
         let _ =
             tokio::task::spawn_blocking(move || crate::runtime::vm::cap_console_logs(&state)).await;
+        #[cfg(target_os = "linux")]
+        if let Some(max) = sh.config.agent.orb_limits.max_connections {
+            use crate::runtime::vm::net;
+            let Ok(refused) = tokio::task::spawn_blocking(net::refused_connections).await else {
+                continue;
+            };
+            for index in refused.difference(&told) {
+                let orb = net::owner(&sh.config.agent.state_dir, *index)
+                    .map_or_else(|| "deleted".into(), |o| o.to_string());
+                tracing::warn!(
+                    %orb,
+                    "an orb's new connections are dropped: it has {max} open \
+                     (ORBD_ORB_MAX_CONNECTIONS) or opens over {} a second",
+                    net::NEW_CONNECTIONS_RATE
+                );
+            }
+            told = refused;
+        }
     }
 }
 
@@ -645,7 +666,7 @@ pub async fn run(
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
     tokio::spawn(archive::run_loop(shared.clone()));
-    tokio::spawn(cap_console_logs(shared.clone()));
+    tokio::spawn(watch_orb_limits(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({
         let sh = shared.clone();

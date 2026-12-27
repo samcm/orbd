@@ -785,6 +785,9 @@ impl FirecrackerRuntime {
         let recipe = self.read_recipe(orb.id)?;
         let ids = self.jail_ids(orb.id)?;
         adopt_net(orb, &self.orb_paths(orb.id).dir, &recipe.net, ids).await?;
+        if let Some(i) = recipe.net.index() {
+            super::vm::net::forget_connections(i);
+        }
         let machine = self.machine(&recipe)?;
         let proc = self
             .launch(orb.id, LaunchKind::Boot, machine.clone(), &recipe.net, ctx)
