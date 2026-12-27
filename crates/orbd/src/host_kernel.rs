@@ -33,27 +33,41 @@ pub enum HostKernel {
 /// The running kernel's.
 pub fn check() -> HostKernel {
     const RELEASE: &str = "/proc/sys/kernel/osrelease";
+    let build = std::fs::read_to_string("/proc/sys/kernel/version").unwrap_or_default();
     match std::fs::read_to_string(RELEASE) {
-        Ok(r) => judge(r.trim()),
+        Ok(r) => judge(r.trim(), &build),
         Err(e) => HostKernel::Unknown(format!("{RELEASE}: {e}")),
     }
 }
 
-fn judge(release: &str) -> HostKernel {
+/// `build` is `uname -v`, where Debian 12 and older name kernel.org's version (`#1 SMP
+/// PREEMPT_DYNAMIC Debian 6.1.158-1 (2025-11-09)`); their release says 6.1.0.
+fn judge(release: &str, build: &str) -> HostKernel {
     let unknown = || {
         HostKernel::Unknown(format!(
             "{release}: cannot tell whether it has the fixes for guest-to-host escapes \
              ({FIXES}); check with your distribution"
         ))
     };
-    let version = release.split(['-', '+', '_']).next().unwrap_or_default();
+    let mut words = build.split_whitespace();
+    let debian = words.find(|w| *w == "Debian").and_then(|_| words.next());
+    let version = debian.unwrap_or(release);
+    let version = version.split(['-', '+', '_']).next().unwrap_or_default();
     let mut parts = version.split('.').map(str::parse::<u32>);
     let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
         return unknown();
     };
     let series = (major, minor);
+    // Its fixes came in late release candidates.
+    if series == FIXED_SINCE && release.contains("-rc") {
+        return unknown();
+    }
     if series >= FIXED_SINCE {
         return HostKernel::Fixed(release.to_owned());
+    }
+    // Proxmox's are Ubuntu's, with fixes and a patch number of their own.
+    if release.ends_with("-pve") {
+        return unknown();
     }
     // Ubuntu's and RHEL's kernels stay at patch 0, whatever fixes they carry.
     let patch = match parts.next() {
@@ -87,11 +101,13 @@ mod tests {
             "6.12.118+deb13-amd64",
             "6.18.57-1-lts",
             "7.2.11",
-            "7.3.0-rc1",
+            "7.3.0",
+            "7.3.4-1-pve",
+            "7.4.0-rc1",
             "7.3.9-arch1-1",
             "8.0.1",
         ] {
-            assert_eq!(judge(r), HostKernel::Fixed(r.into()), "{r}");
+            assert_eq!(judge(r, ""), HostKernel::Fixed(r.into()), "{r}");
         }
         for r in [
             "6.12.112+deb13-amd64",
@@ -101,16 +117,26 @@ mod tests {
             "7.1.9",
             "6.13.4",
         ] {
-            assert!(matches!(judge(r), HostKernel::Old(_)), "{r}");
+            assert!(matches!(judge(r, ""), HostKernel::Old(_)), "{r}");
         }
         for r in [
             "6.8.0-90-generic",
+            "6.8.12-15-pve",
+            "6.17.4-2-pve",
+            "7.3.0-rc1",
+            "7.3.0-rc7-arch1",
             "5.14.0-611.el9.x86_64",
             "6.12",
             "custom",
             "",
         ] {
-            assert!(matches!(judge(r), HostKernel::Unknown(_)), "{r}");
+            assert!(matches!(judge(r, ""), HostKernel::Unknown(_)), "{r}");
         }
+        let debian12 = |v: &str| {
+            let build = format!("#1 SMP PREEMPT_DYNAMIC Debian {v}-1 (2026-11-09)");
+            judge("6.1.0-41-amd64", &build)
+        };
+        assert!(matches!(debian12("6.1.189"), HostKernel::Old(_)));
+        assert!(matches!(debian12("6.1.190"), HostKernel::Fixed(_)));
     }
 }

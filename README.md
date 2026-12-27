@@ -528,8 +528,8 @@ it still pauses and deletes them. Keep the host's kernel updated, and reboot int
 bugs can let a VM's guest take over its host, through its network packets (CVE-2026-99999)
 or nested virtualization (CVE-2026-53359, CVE-2026-64561). Agents, when they start, and
 `orbd doctor` warn on a kernel without all the fixes: older than 5.15.223, 6.1.190,
-6.6.159, 6.12.113, 6.18.57, 7.2.11 or 7.3, by kernel.org's numbers (a distribution may add
-them to an older one, which orbd cannot always tell). On x86, a QEMU orb whose type has no
+6.6.159, 6.12.113, 6.18.57, 7.2.11 or 7.3, by kernel.org's numbers. Where a distribution
+numbers its own (Ubuntu, RHEL, Proxmox), only doctor says that it cannot tell. On x86, a QEMU orb whose type has no
 `kvm`, or any on such an agent, sees no VMX or SVM from its next cold boot (a sleeping orb
 wakes with the CPU it slept with). On `docker stop` an agent saves its running VM orbs and
 restores them when it starts again,
