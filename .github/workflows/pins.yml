@@ -55,16 +55,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           pinned=$(sed -n 's/^KERNEL_VERSION=//p' guest/kernel/build.sh)
-          series=${pinned%.*}
+          # A series' first release has no patch number (7.4, then 7.4.1).
+          [[ "$pinned" =~ ^([0-9]+\.[0-9]+)(\.([0-9]+))?$ ]]
+          series=${BASH_REMATCH[1]} patch=${BASH_REMATCH[3]:-0}
           latest=$(curl -fsSL --retry 5 https://www.kernel.org/releases.json \
-            | jq -r --arg s "$series." '.releases[] | select(.iseol | not) | .version | select(startswith($s))')
+            | jq -r --arg s "$series" '[.releases[] | select(.iseol | not) | .version | select(. == $s or startswith($s + "."))] | unique[]')
           echo "pinned: $pinned, kernel.org: ${latest:-none in $series}"
-          test -n "$pinned"
           if [ -z "$latest" ]; then
             echo "::error file=guest/kernel/build.sh::kernel.org no longer maintains Linux $series, which orbs run ($pinned)"
             exit 1
           fi
-          if [ $((${latest##*.} - ${pinned##*.})) -ge 4 ]; then
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+(\.([0-9]+))?$ ]]
+          if [ $((${BASH_REMATCH[2]:-0} - patch)) -ge 4 ]; then
             echo "::error file=guest/kernel/build.sh::Linux $latest is out, orbs run $pinned. Changes: https://cdn.kernel.org/pub/linux/kernel/v${pinned%%.*}.x/"
             exit 1
           fi
