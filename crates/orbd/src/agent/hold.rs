@@ -241,7 +241,9 @@ fn still_held(sh: &Shared, orb: OrbId) -> bool {
         .any(|r| r.held().iter().any(|h| h.orb == orb))
 }
 
-/// Writes held sleeps, oldest first and other than `except`'s, while `short(0)` says the
+/// Writes held sleeps, other than `except`'s, oldest first but those of orbs with a
+/// command under way last (a write waits for it, and one publishing a project snapshot
+/// takes minutes), while `short(0)` says the
 /// host lacks memory or capacity for an orb being admitted; none if `short(freed)` with
 /// every other hold written would still say so. Returns how many were written.
 pub(super) async fn make_room(
@@ -249,10 +251,24 @@ pub(super) async fn make_room(
     except: OrbId,
     short: impl Fn(u64) -> bool,
 ) -> usize {
-    let others: Vec<HeldSleep> = held(sh).into_iter().filter(|h| h.orb != except).collect();
+    let mut others: Vec<HeldSleep> = held(sh).into_iter().filter(|h| h.orb != except).collect();
     let all: u64 = others.iter().map(|h| h.resident_bytes).sum();
     if others.is_empty() || short(all) {
         return 0;
+    }
+    let ids: Vec<OrbId> = others.iter().map(|h| h.orb).collect();
+    let busy = sh.db.call(move |c| {
+        let mut busy = std::collections::HashSet::new();
+        for id in ids {
+            if matches!(db::get_orb_claimed(c, id)?, Some((_, true))) {
+                busy.insert(id);
+            }
+        }
+        Ok(busy)
+    });
+    match busy.await {
+        Ok(busy) => others.sort_by_key(|h| busy.contains(&h.orb)),
+        Err(e) => tracing::warn!(error = %e, "held sleeps: cannot read which orbs are busy"),
     }
     let mut written = 0;
     for h in others {

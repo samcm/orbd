@@ -1,15 +1,41 @@
 //! Coordinator-internal records: requests, stored results, command rows.
 
 use crate::model::{
-    Action, CommandOutcome, FailureCode, InvocationId, OperationId, OrbId, OrbState,
+    Action, CommandOutcome, FailureCode, InvocationId, JobBudget, OperationId, OrbId, OrbState,
     ProcessDisposition, SnapshotDisposition, StableOrbState,
 };
 use orbd_proto::control::v1 as pb;
 use serde::{Deserialize, Serialize};
 
-pub const DISPATCH_BUDGET_MS: u64 = crate::model::DISPATCH_BUDGET.as_millis() as u64;
-pub const WORK_BUDGET_MS: u64 = crate::model::WORK_BUDGET.as_millis() as u64;
-pub const CLEANUP_BUDGET_MS: u64 = crate::model::CLEANUP_BUDGET.as_millis() as u64;
+/// When a job's work, its cleanup and its answer to Amp are due (Unix ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadlines {
+    pub start_ms: u64,
+    pub work_ms: u64,
+    pub cleanup_ms: u64,
+    pub dispatch_ms: u64,
+}
+
+impl Deadlines {
+    /// Of a job starting now.
+    pub fn from_start(budget: JobBudget, start_ms: u64) -> Self {
+        let at = |d: std::time::Duration| start_ms.saturating_add(d.as_millis() as u64);
+        Self {
+            start_ms,
+            work_ms: at(budget.work),
+            cleanup_ms: at(budget.cleanup),
+            dispatch_ms: at(budget.dispatch),
+        }
+    }
+
+    /// Of a job whose client returns in `remaining_ms`: never later than that, nor than
+    /// the budget from now.
+    pub fn from_remaining(budget: JobBudget, now_ms: u64, remaining_ms: u64) -> Self {
+        let whole = budget.dispatch.as_millis() as u64;
+        let used = whole.saturating_sub(remaining_ms);
+        Self::from_start(budget, now_ms.saturating_sub(used))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -25,6 +51,17 @@ pub enum ReqAction {
 }
 
 impl ReqAction {
+    pub fn budget(&self) -> JobBudget {
+        match self {
+            Self::Pause {
+                snapshot_id: Some(_),
+            } => JobBudget::SNAPSHOT_PAUSE,
+            Self::Pause { snapshot_id: None } | Self::Spawn { .. } | Self::Delete => {
+                JobBudget::STANDARD
+            }
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn { .. } => "spawn",
@@ -216,6 +253,28 @@ pub struct CmdRow {
     pub work_deadline_ms: u64,
     pub cleanup_deadline_ms: u64,
     pub cancel_requested_ms: Option<u64>,
+    pub created_ms: u64,
+}
+
+impl CmdRow {
+    /// When its work is cancelled. A pause saving a project snapshot gives up its longer
+    /// budget while another job waits for the orb: that job (a wake, a delete) has only
+    /// the standard budget, and would expire in the queue.
+    pub fn work_due_ms(&self, job_waiting: bool) -> u64 {
+        let saves_snapshot = matches!(
+            self.action,
+            Action::Pause {
+                publish_snapshot: Some(_)
+            }
+        );
+        if saves_snapshot && job_waiting {
+            Deadlines::from_start(JobBudget::STANDARD, self.created_ms)
+                .work_ms
+                .min(self.work_deadline_ms)
+        } else {
+            self.work_deadline_ms
+        }
+    }
 }
 
 /// Outcome synthesised locally (nothing was executed, or the executor rejected it).
@@ -233,4 +292,52 @@ pub fn synthetic_outcome(
 
 pub fn is_known(state: &OrbState, want: &StableOrbState) -> bool {
     matches!(state, OrbState::Known { state } if state == want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pause(snapshot_id: Option<&str>) -> ReqAction {
+        ReqAction::Pause {
+            snapshot_id: snapshot_id.map(str::to_owned),
+        }
+    }
+
+    /// Only a pause that saves a project snapshot gets Amp's ten minutes. Every budget
+    /// answers before Amp's limit, with cleanup after the work and before the answer.
+    #[test]
+    fn only_a_snapshot_pause_gets_ten_minutes() {
+        let spawn = ReqAction::Spawn {
+            image_ref: "i".into(),
+            snapshot_id: Some("snap-1".into()),
+        };
+        for (action, limit_secs) in [
+            (pause(Some("snap-1")), 600),
+            (pause(None), 300),
+            (spawn, 300),
+            (ReqAction::Delete, 300),
+        ] {
+            let b = action.budget();
+            assert!(b.work < b.cleanup && b.cleanup < b.dispatch, "{action:?}");
+            assert_eq!(b.dispatch.as_secs(), limit_secs - 20, "{action:?}");
+        }
+    }
+
+    /// Deadlines follow what is left of the client's time, so a client that allows a
+    /// snapshot pause only the standard budget still gets its answer in time.
+    #[test]
+    fn deadlines_end_when_the_client_returns() {
+        let now = 1_000_000_000;
+        let b = pause(Some("snap-1")).budget();
+        let at = |remaining_ms| Deadlines::from_remaining(b, now, remaining_ms);
+        assert_eq!(at(580_000), Deadlines::from_start(b, now));
+        assert_eq!(at(580_000).work_ms, now + 540_000);
+        // A client cannot ask for more than the budget.
+        assert_eq!(at(u64::MAX), Deadlines::from_start(b, now));
+        let short = at(280_000);
+        assert_eq!(short.dispatch_ms, now + 280_000);
+        assert_eq!(short.cleanup_ms, now + 270_000);
+        assert_eq!(short.work_ms, now + 240_000);
+    }
 }

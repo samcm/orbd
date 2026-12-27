@@ -63,7 +63,7 @@ fn orb_row(row: &Row) -> rusqlite::Result<OrbRecord> {
 
 const CMD_COLS: &str = "operation_id, orb_id, generation, action_json, command_digest, fingerprint, \
                         status, outcome_json, submitted_ms, work_deadline_ms, cleanup_deadline_ms, \
-                        cancel_requested_ms";
+                        cancel_requested_ms, created_ms";
 
 fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
     let status: String = row.get(6)?;
@@ -80,6 +80,7 @@ fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
         work_deadline_ms: u(row, 9)?,
         cleanup_deadline_ms: u(row, 10)?,
         cancel_requested_ms: u_opt(row, 11)?,
+        created_ms: u(row, 12)?,
     })
 }
 

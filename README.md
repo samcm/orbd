@@ -394,6 +394,11 @@ VMs) loses only its RAM: the orb is recorded stopped and cold-boots from its dis
 the guest synced and the agent made durable before the pause. A pause that publishes a
 project snapshot holds too: its disk is copied from the paused VM.
 
+Amp allows a job 5 minutes, or 10 for a pause that saves a project snapshot. orbd stops
+the work a minute earlier, at 4 and 9 minutes, to clean up and still answer. Once another
+job waits for the orb (its thread's next message, or a delete), such a pause gets only the
+4 minutes too: the orb is asleep, and only the snapshot is lost.
+
 The disk of a Firecracker orb stopped without a checkpoint (dropped for its age, a
 failed save, or a sleep held in RAM that was lost or dropped) and unused for `ORBD_ARCHIVE_AFTER_HOURS` (`--archive-after-hours`; default
 24, 0 never) is archived: compressed with `zstd` in place, about 3x for a typical orb, at
