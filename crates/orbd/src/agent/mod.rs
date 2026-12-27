@@ -242,6 +242,20 @@ impl Shared {
     }
 }
 
+/// Cuts console logs that grew too long (`runtime::vm::cap_console_logs`) every minute,
+/// until shutdown.
+async fn cap_console_logs(sh: Arc<Shared>) {
+    loop {
+        tokio::select! {
+            _ = sh.shutdown.cancelled() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+        }
+        let state = sh.config.agent.state_dir.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || crate::runtime::vm::cap_console_logs(&state)).await;
+    }
+}
+
 /// Free and total bytes of the filesystem holding the state directory (0, 0 if it
 /// cannot be read).
 pub(crate) fn disk_stats(config: &AgentConfig) -> (u64, u64) {
@@ -631,6 +645,7 @@ pub async fn run(
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
     tokio::spawn(archive::run_loop(shared.clone()));
+    tokio::spawn(cap_console_logs(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({
         let sh = shared.clone();

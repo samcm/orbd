@@ -416,6 +416,7 @@ impl QemuRuntime {
             super::vm::egress::prepare(
                 state_dir,
                 &config.egress,
+                &config.limits,
                 &config.dns_servers,
                 jail.as_ref(),
             )
@@ -867,6 +868,14 @@ impl QemuRuntime {
         .map_err(qmp_err)
     }
 
+    /// Limits the disk of an orb just launched, if the agent limits them.
+    async fn limit_disk(&self, qmp: &Qmp) -> Result<(), RuntimeError> {
+        match self.config.limits.disk_bytes_per_sec() {
+            Some(limit) => qmp.limit_disk(limit).await.map_err(qmp_err),
+            None => Ok(()),
+        }
+    }
+
     /// The base disk is the one the orb was created on.
     fn verify_base(&self, recipe: &VmRecipe) -> Result<(), RuntimeError> {
         let source: BaseSource = serde_json::from_str(&recipe.base.source)
@@ -909,10 +918,15 @@ impl QemuRuntime {
             super::needs_nested_kvm(orb) && self.nested_kvm && !self.config.refuse_nested_kvm;
         let config = self.boot_config(&recipe, nested)?;
         let proc = self.launch(orb.id, LaunchKind::Boot, config, ctx).await?;
-        let status = self.qmp(orb.id).await?.status().await.map_err(qmp_err)?;
+        let qmp = self.qmp(orb.id).await?;
+        let status = qmp.status().await.map_err(qmp_err)?;
         if status != "running" {
             proc.kill_and_wait(Duration::from_secs(5)).await;
             return Err(RuntimeError::Other(format!("QEMU is {status} after boot")));
+        }
+        if let Err(e) = self.limit_disk(&qmp).await {
+            proc.kill_and_wait(Duration::from_secs(5)).await;
+            return Err(e);
         }
         log(ctx, "VM booted");
         Ok(())
@@ -1311,6 +1325,7 @@ impl QemuRuntime {
         }
         crate::crash_point!("qemu::restore::after_consume");
         let qmp = self.qmp(orb.id).await?;
+        self.limit_disk(&qmp).await?;
         qmp.cont().await.map_err(qmp_err)?;
         let status = qmp.status().await.map_err(qmp_err)?;
         if status != "running" {

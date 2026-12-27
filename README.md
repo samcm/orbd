@@ -231,6 +231,18 @@ does messages that did not fit the agent's buffer (metrics `orbd_flow_log_events
 agent's nftables table logs nothing. Each event's `egress` is `restricted` for an orb
 whose type has `egress` (its verdict is its policy's, below), `default` otherwise.
 
+No orb can fill what its host's orbs share: a VM orb has at most 32768 open connections
+(`ORBD_ORB_MAX_CONNECTIONS`, 0 for no limit; more are dropped, and the host kernel needs
+nftables' connection limit, `nft_connlimit`), and its console log is cut to its last MiB
+once it passes 16 MiB. To keep a busy orb from slowing the others down, set
+`ORBD_ORB_NETWORK_MIB_S` (each orb's traffic, each way) and `ORBD_ORB_DISK_MIB_S` (what it
+reads from and writes to its disk, together); both are off by default. Network limits apply to
+every orb when the agent starts, a disk limit from an orb's next start or wake, on QEMU
+and on Firecracker 1.19 or later. macOS agents have the console and disk limits only, and
+Docker orbs none. orbd does not cap the CPU time or memory of a VMM process beyond its
+VM's size (`cgroup_parent` only places it), nor does it stop running orbs when the disk
+fills up.
+
 An orb type can also restrict its orbs to an allowlist of names and addresses: see
 [Restricted egress](#restricted-egress).
 
