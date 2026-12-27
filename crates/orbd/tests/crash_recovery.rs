@@ -178,7 +178,8 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
     let aged = db
         .execute(
-            "UPDATE commands SET created_ms = created_ms - 300000 WHERE status <> 'terminal'",
+            "UPDATE commands SET work_deadline_ms = work_deadline_ms - 300000
+             WHERE status <> 'terminal'",
             [],
         )
         .unwrap();
@@ -190,8 +191,13 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     std::thread::sleep(Duration::from_secs(3));
     assert!(!pause.is_finished(), "nothing waits: it goes on");
 
-    let wake = c.dispatch("spawn", "amp-1", &[]);
-    assert_ok(&wake, "the waiting wake");
+    // 165 s budget → work deadline 125 s after its start, 2 minutes of which are its own:
+    // the pause ends after 5 s.
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "165000")];
+    let wake = c.dispatch_bg("spawn", "amp-1", &budget);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!pause.is_finished(), "the job can still wait");
+    assert_ok(&wake.join().unwrap(), "the waiting wake");
     let pause = pause.join().unwrap();
     assert_ne!(
         pause.code, 0,

@@ -63,7 +63,7 @@ fn orb_row(row: &Row) -> rusqlite::Result<OrbRecord> {
 
 const CMD_COLS: &str = "operation_id, orb_id, generation, action_json, command_digest, fingerprint, \
                         status, outcome_json, submitted_ms, work_deadline_ms, cleanup_deadline_ms, \
-                        cancel_requested_ms, created_ms";
+                        cancel_requested_ms";
 
 fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
     let status: String = row.get(6)?;
@@ -80,7 +80,6 @@ fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
         work_deadline_ms: u(row, 9)?,
         cleanup_deadline_ms: u(row, 10)?,
         cancel_requested_ms: u_opt(row, 11)?,
-        created_ms: u(row, 12)?,
     })
 }
 
@@ -620,6 +619,21 @@ pub fn queue_keys(c: &Connection) -> Result<Vec<(String, String)>> {
     Ok(st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// For each orb with a spawn or delete queued, when the first of them expires. A queued
+/// pause waits for nothing: the orb is being paused already.
+pub fn waiting_deadlines(
+    c: &Connection,
+) -> Result<std::collections::HashMap<(String, String), u64>> {
+    let mut st = c.prepare(
+        "SELECT amp_endpoint, amp_orb_id, MIN(work_deadline_ms) FROM requests
+         WHERE status = 'queued' AND json_extract(action_json, '$.kind') <> 'pause'
+         GROUP BY amp_endpoint, amp_orb_id",
+    )?;
+    Ok(st
+        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), u(r, 2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn queue_position(c: &Connection, req: &Req) -> Result<u32> {

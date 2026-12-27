@@ -1906,7 +1906,7 @@ impl Core {
         //    reconcile uncertain ones.
         let (open, waiting) = self
             .db
-            .call(|c| Ok((store::open_commands(c)?, store::queue_keys(c)?)))
+            .call(|c| Ok((store::open_commands(c)?, store::waiting_deadlines(c)?)))
             .await?;
         let fleet_jobs = open
             .iter()
@@ -1918,10 +1918,9 @@ impl Core {
                 orb_id: orb.id,
                 generation: cmd.generation,
             };
-            let job_waiting = waiting.iter().any(|(ep, id)| {
-                *ep == orb.identity.amp_endpoint.as_str() && *id == orb.identity.amp_orb_id.as_str()
-            });
-            if now >= cmd.work_due_ms(job_waiting) {
+            let id = &orb.identity;
+            let waiter = (id.amp_endpoint.to_string(), id.amp_orb_id.to_string());
+            if now >= cmd.work_due_ms(waiting.get(&waiter).copied()) {
                 if cmd.submitted_ms.is_none() {
                     // Provably never delivered: no side effect can exist.
                     let outcome = synthetic_outcome(

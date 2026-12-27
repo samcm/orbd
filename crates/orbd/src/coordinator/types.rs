@@ -253,26 +253,29 @@ pub struct CmdRow {
     pub work_deadline_ms: u64,
     pub cleanup_deadline_ms: u64,
     pub cancel_requested_ms: Option<u64>,
-    pub created_ms: u64,
 }
 
 impl CmdRow {
-    /// When its work is cancelled. A pause saving a project snapshot gives up its longer
-    /// budget while another job waits for the orb: that job (a wake, a delete) has only
-    /// the standard budget, and would expire in the queue.
-    pub fn work_due_ms(&self, job_waiting: bool) -> u64 {
-        let saves_snapshot = matches!(
-            self.action,
-            Action::Pause {
-                publish_snapshot: Some(_)
-            }
-        );
-        if saves_snapshot && job_waiting {
-            Deadlines::from_start(JobBudget::STANDARD, self.created_ms)
-                .work_ms
-                .min(self.work_deadline_ms)
-        } else {
-            self.work_deadline_ms
+    /// When its work is cancelled, with a spawn or delete queued for the orb that expires
+    /// at `waiting_ms`. That job has only the standard budget and would expire behind a
+    /// pause saving a project snapshot, so such a pause then gives up what it has beyond
+    /// the standard budget, as far as the job needs it.
+    pub fn work_due_ms(&self, waiting_ms: Option<u64>) -> u64 {
+        /// What is left for the waiting job.
+        const LEAVE_MS: u64 = 120_000;
+        let extra = JobBudget::SNAPSHOT_PAUSE.work - JobBudget::STANDARD.work;
+        match (&self.action, waiting_ms) {
+            (
+                Action::Pause {
+                    publish_snapshot: Some(_),
+                },
+                Some(waiting_ms),
+            ) => self
+                .work_deadline_ms
+                .saturating_sub(extra.as_millis() as u64)
+                .max(waiting_ms.saturating_sub(LEAVE_MS))
+                .min(self.work_deadline_ms),
+            _ => self.work_deadline_ms,
         }
     }
 }
@@ -339,5 +342,41 @@ mod tests {
         assert_eq!(short.dispatch_ms, now + 280_000);
         assert_eq!(short.cleanup_ms, now + 270_000);
         assert_eq!(short.work_ms, now + 240_000);
+    }
+
+    /// A snapshot pause keeps the standard budget whoever waits, and past it yields only
+    /// so late that the waiting job still has two minutes.
+    #[test]
+    fn a_snapshot_pause_yields_to_a_waiting_job() {
+        let start = 1_000_000_000;
+        let s = |secs: u64| start + secs * 1000;
+        let cmd = |publish: bool, work_deadline_ms| CmdRow {
+            operation_id: OperationId::generate(),
+            orb_id: OrbId::generate(),
+            generation: 1,
+            action: Action::Pause {
+                publish_snapshot: publish.then(|| crate::model::ProjectSnapshotKey("k".into())),
+            },
+            command_digest: String::new(),
+            fingerprint: None,
+            status: CmdStatus::Accepted,
+            outcome: None,
+            submitted_ms: None,
+            work_deadline_ms,
+            cleanup_deadline_ms: work_deadline_ms + 30_000,
+            cancel_requested_ms: None,
+        };
+        let pause = cmd(true, s(540));
+        assert_eq!(pause.work_due_ms(None), s(540));
+        for (job_arrives, due) in [(1, 240), (100, 240), (210, 330), (300, 420), (450, 540)] {
+            assert_eq!(
+                pause.work_due_ms(Some(s(job_arrives + 240))),
+                s(due),
+                "{job_arrives}"
+            );
+        }
+        // A client that allows the pause only the standard budget: not cut at once.
+        assert_eq!(cmd(true, s(240)).work_due_ms(Some(s(10 + 240))), s(130));
+        assert_eq!(cmd(false, s(240)).work_due_ms(Some(s(1))), s(240));
     }
 }
