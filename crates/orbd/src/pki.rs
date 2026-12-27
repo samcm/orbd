@@ -29,7 +29,8 @@ const BACKDATE: Duration = Duration::from_secs(3600);
 /// The one TLS crypto provider of orbd: ring, as tonic's `tls-ring` uses.
 ///
 /// rustls deprecates it (0.23.48) for its lack of post-quantum key exchange, not for a
-/// flaw. The alternative, aws-lc-rs, brings a C library into the static musl builds.
+/// flaw. The alternative, aws-lc-rs, adds a second, larger C crypto library to the static
+/// musl builds.
 #[expect(deprecated, reason = "ring is still orbd's TLS provider, see above")]
 pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
