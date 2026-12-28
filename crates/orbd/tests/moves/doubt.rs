@@ -39,6 +39,28 @@ fn records_alone_confirm_nothing() {
     assert_eq!(holders(&c, id), [A], "the last copy");
 }
 
+/// Nor what it says as it refuses a command, while it cannot read the files.
+#[test]
+fn a_refusal_confirms_nothing() {
+    let (mut c, id) = moved_while_a_is_away();
+    c.kill_agent(B);
+    let max = i64::MAX;
+    sql(
+        &c,
+        B,
+        &format!("UPDATE orbs SET highest_generation = {max}"),
+    );
+    let file = state_dir(&c, B).join(format!("fake/{id}.json"));
+    std::fs::write(file, b"{").unwrap();
+    c.start_agent(B, "");
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    std::thread::sleep(Duration::from_secs(4));
+    let a = load_orb_state(&state_dir(&c, A), id).unwrap();
+    assert!(a.is_some_and(|s| s.disk), "the last copy");
+}
+
 /// Nor does its answer to an activation it had already done.
 #[test]
 fn a_repeated_activation_confirms_nothing() {
