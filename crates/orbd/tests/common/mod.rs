@@ -118,7 +118,7 @@ extra_urls: [https://127.0.0.1:{control_port}]
 listen: 127.0.0.1:{control_port}
 state_dir: {root}/coordinator
 metrics_listen: 127.0.0.1:{metrics_port}
-heartbeat_interval_ms: 300
+heartbeat_interval_ms: 1000
 running_orb_disk_headroom_gib: 1
 offerings:
   - id: {offering}
@@ -239,9 +239,13 @@ offerings:
             "coordinator.log",
             failpoints,
         );
-        self.coordinator = Some(child);
         let sock = self.dispatch_socket();
-        wait_until(Duration::from_secs(20), "dispatch socket", || sock.exists());
+        let child = self.coordinator.insert(child);
+        // Not that the file exists: a killed one leaves its own. A crash point may end it first.
+        wait_until(Duration::from_secs(20), "dispatch socket", || {
+            std::os::unix::net::UnixStream::connect(&sock).is_ok()
+                || child.try_wait().unwrap().is_some()
+        });
     }
 
     /// Runs an admin command (`join-token`, `agent list|remove`) against the coordinator.
