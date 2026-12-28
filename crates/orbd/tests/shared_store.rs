@@ -107,19 +107,24 @@ fn publish(mut c: Cluster, coordinator: &str, a: &str, mib: u64) -> Cluster {
     c
 }
 
-/// agent-a is gone, agent-b takes its place.
-fn only_b(c: &mut Cluster, b: &str) {
-    c.kill_agent(A);
-    c.start_agent(B, b);
-    wait_until(LONG, "only agent-b connected", || {
-        let list = c.admin(&["agent", "list"]).stdout;
-        let line = |id: &str| {
-            let l = list.lines().find(|l| l.contains(id));
-            l.unwrap_or_default().to_owned()
+/// `gone` is killed, and `agent` takes its place.
+fn replace(c: &mut Cluster, gone: &str, agent: &str, failpoints: &str) {
+    c.kill_agent(gone);
+    c.start_agent(agent, failpoints);
+    // By name: the one that was killed counts as connected for a moment.
+    wait_until(LONG, "only the other agent connected", || {
+        let list = c.admin(&["agent", "list", "--json"]).stdout;
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let connected = |id: &str| {
+            let mut all = list["agents"].as_array().unwrap().iter();
+            all.any(|a| a["agent_id"] == id && a["state"] == "connected")
         };
-        !line(A).contains(" connected") && line(B).contains("connected")
+        !connected(gone) && connected(agent)
     });
     c.wait_connected(1);
+}
+fn only_b(c: &mut Cluster, b: &str) {
+    replace(c, A, B, b);
 }
 
 /// `orb` starts from `project-1` on agent-b with exactly the bytes agent-a published.
@@ -158,11 +163,7 @@ fn an_orb_starts_from_a_snapshot_another_agent_published() {
     wait_stored(&c, 2);
     let added = metric(&c, "orbd_shared_store_bytes_total", &["in"]) - before;
     assert!(added < MIB, "{added} bytes for what changed");
-    c.kill_agent(B);
-    c.start_agent(A, "");
-    wait_until(LONG, "only agent-a connected", || {
-        c.connected_agents() == Some(1)
-    });
+    replace(&mut c, B, A, "");
     assert_ok(&c.dispatch("spawn", "amp-4", &[K2]), "amp-4");
     let (at_a, at_b) = (payload(&c, A, "amp-4"), snapshot(&c, B, "project-2"));
     assert!(same(&at_a, &at_b));
