@@ -23,7 +23,7 @@
 use super::api::{Api, VmConfig};
 use super::{Checkpoints, DiskSource, FirecrackerRuntime, MANIFEST, Observed, VmRecipe};
 use crate::bundle::{Header, Source};
-use crate::model::{MIB, OrbDefinition, OrbId, RuntimeKind, SleepCheckpointRef};
+use crate::model::{MIB, OrbDefinition, OrbId, RestoreIdentity, RuntimeKind, SleepCheckpointRef};
 use crate::runtime::vm::fsutil::{create_private_dir, fsync_dir, read_json, write_json_atomic};
 use crate::runtime::vm::moves::{self, is_name};
 use crate::runtime::vm::{egress, io_err, net};
@@ -108,6 +108,11 @@ pub(super) fn has_disk(dir: &Path) -> bool {
         .any(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
+/// Whether what is in `dir` is an orb of this runtime, or what is left of one.
+pub(in crate::runtime) fn owns(dir: &Path) -> bool {
+    has_disk(dir) || read_json::<VmRecipe>(&dir.join("vm.json")).is_ok_and(|r| r.is_some())
+}
+
 /// What of `vm` is not as orbd configures the VM of `recipe`, if anything.
 fn unexpected(vm: &VmConfig, recipe: &VmRecipe, disk: &Path, vsock: &Path) -> Option<&'static str> {
     if vm.machine.vcpu_count != recipe.vcpus
@@ -134,17 +139,18 @@ fn unexpected(vm: &VmConfig, recipe: &VmRecipe, disk: &Path, vsock: &Path) -> Op
 
 impl FirecrackerRuntime {
     /// Everything another host must share with this one to restore its checkpoints.
-    pub(super) fn restore_identity(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let all = serde_json::to_vec(&(
-            &self.firecracker,
-            &self.cpu,
-            orbd_vm::process::restore_host(),
-            &self.state_dir,
-            &self.run_dir,
-        ))
-        .expect("serializes");
-        hex::encode(Sha256::digest(all))
+    pub(super) fn restore_identity(&self) -> RestoreIdentity {
+        let host = orbd_vm::process::restore_host();
+        let known = host.is_some();
+        let mut parts = moves::vmm_parts("Firecracker", &self.firecracker, &self.cpu);
+        parts.extend(host.unwrap_or_default());
+        for (name, dir) in [
+            ("state directory", &self.state_dir),
+            ("run directory", &self.run_dir),
+        ] {
+            parts.push((name.into(), dir.display().to_string()));
+        }
+        RestoreIdentity::of(parts, known)
     }
 
     /// [`crate::runtime::Runtime::export`], the caller holding the orb's lock.

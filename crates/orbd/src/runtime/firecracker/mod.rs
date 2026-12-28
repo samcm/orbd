@@ -59,7 +59,7 @@ mod api;
 mod archive;
 mod guest;
 mod hold;
-mod moves;
+pub(super) mod moves;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::write_json_atomic;
@@ -1782,8 +1782,12 @@ impl Runtime for FirecrackerRuntime {
         self
     }
 
-    fn moves(&self) -> Option<String> {
+    fn moves(&self) -> Option<crate::model::RestoreIdentity> {
         Some(self.restore_identity())
+    }
+
+    fn owns(&self, orb: OrbId) -> bool {
+        moves::owns(&self.orb_paths(orb).dir)
     }
 
     async fn export(

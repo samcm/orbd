@@ -131,10 +131,13 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                 project_snapshots: c.project_snapshots,
                 arch: pb::Arch::from(c.arch) as i32,
                 egress_policy: c.egress_policy,
-                moves: moves.map(|restore_identity| pb::MoveSupport {
+                moves: moves.map(|identity| pb::MoveSupport {
                     format: crate::bundle::VERSION,
-                    restore_identity,
+                    restore_identity: identity.hash,
                     resume: takes_resume(),
+                    restore_parts: (identity.parts.into_iter())
+                        .map(|(name, value)| pb::RestorePart { name, value })
+                        .collect(),
                 }),
             })
             .collect(),

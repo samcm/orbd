@@ -2288,6 +2288,99 @@ fn memory_does_not_move_to_a_different_host() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
+/// Memory the VMM cannot load is kept and the VMM's own reason told, spawn after spawn: once
+/// it can be loaded the same processes go on. And memory of another machine than the orb would
+/// get goes to no other host.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn memory_that_does_not_load_is_kept() {
+    use std::os::unix::fs::FileExt;
+    let mut c = cluster(1);
+    let second = SecondHost::new(&c);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(2);
+    let (_, id) = wait_marker(&on_a);
+    wait_progress(&on_a, (0, 0));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let (asleep, _) = counts(&on_a);
+    let (pid, n) = samples(&console(&on_a)).0[asleep - 1];
+    let [(generation, _, _)] = &checkpoint_files(&on_a)[..] else {
+        panic!("not one checkpoint")
+    };
+    let saved = on_a.join("checkpoints").join(generation);
+
+    let file = saved.join(match runtime().as_str() {
+        "qemu" => "memory",
+        _ => "vmstate",
+    });
+    let f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(file)
+        .unwrap();
+    let mut head = [0; 64];
+    f.read_exact_at(&mut head, 0).unwrap();
+    f.write_all_at(&[0xff; 64], 0).unwrap();
+    for _ in 0..2 {
+        let j = c.dispatch("spawn", "amp-1", &[]);
+        assert_ne!(j.code, 0, "{}", output(&j));
+        let said = output(&j);
+        eprintln!("not loaded: {}", said.trim());
+        assert!(said.contains("could not load the checkpoint: "), "{said}");
+        assert!(!said.contains("Broken pipe"), "{said}");
+        assert!(said.contains("memory is kept"), "{said}");
+        assert_eq!(checkpoint_files(&on_a).len(), 1);
+        assert!(vmm_pids(c.root()).is_empty());
+    }
+    f.write_all_at(&head, 0).unwrap();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    wait_progress(&on_a, (asleep, 0));
+    assert_continuous(&on_a);
+    let next = samples(&console(&on_a)).0[asleep];
+    assert!(next.0 == pid && next.1 > n, "{next:?} after {n}");
+
+    if runtime() != "qemu" {
+        return;
+    }
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let [(generation, _, _)] = &checkpoint_files(&on_a)[..] else {
+        panic!("not one checkpoint")
+    };
+    let manifest = on_a
+        .join("checkpoints")
+        .join(generation)
+        .join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let edited = text.replacen("systemd.machine_id=", "quiet systemd.machine_id=", 1);
+    assert_ne!(text, edited);
+    std::fs::write(&manifest, edited).unwrap();
+    let to_b = ["orb", "move", "amp-1", "--to", "agent-b"];
+    let j = c.admin(&to_b);
+    eprintln!("another machine: {}", j.stderr.trim());
+    assert_ne!(j.code, 0, "{}", j.stdout);
+    assert!(j.stderr.contains("another machine"), "{}", j.stderr);
+    assert!(!c.logs().contains("orb received from another agent"));
+    let mut j = j;
+    wait_until(Duration::from_secs(60), "the first move to be over", || {
+        j = c.admin(&[&to_b[..], &["--lose-processes"]].concat());
+        !j.stderr.contains("has not confirmed it yet")
+    });
+    assert_ok(&j, "without its memory");
+    assert!(j.stdout.contains("without memory"), "{}", j.stdout);
+    let on_b = c
+        .root()
+        .join("agents/agent-b/state/orbs")
+        .join(on_a.file_name().unwrap());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "boot there");
+    assert_eq!(wait_marker(&on_b), (false, id), "the same disk");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
 /// The agent before the switch in [`carry_over`].
 enum Before {
     /// The previous release's `orbd` (the binary alone: it runs with this tree's VMMs,

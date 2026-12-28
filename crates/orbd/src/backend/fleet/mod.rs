@@ -906,6 +906,8 @@ impl ComputeBackend for FleetBackend {
                             allocated_bytes: u.allocated_bytes,
                             checkpoint_bytes: u.checkpoint_bytes,
                             archived: u.archived,
+                            base_bytes: u.base_bytes,
+                            memory_stays: u.memory_stays,
                         },
                     ))
                 })
@@ -945,6 +947,9 @@ impl ComputeBackend for FleetBackend {
                 .map(|m| crate::model::MoveSupport {
                     format: m.format,
                     restore_identity: m.restore_identity.clone(),
+                    restore_parts: (m.restore_parts.iter())
+                        .map(|p| (p.name.clone(), p.value.clone()))
+                        .collect(),
                     resume: m.resume,
                 }),
         })

@@ -208,7 +208,14 @@ pub fn machine_id(orb: OrbId) -> String {
 /// Reads only the end of the file (a guest or VMM writes it, at any size), never
 /// through a link or from a FIFO.
 pub fn log_tail(path: &Path) -> String {
-    let text = tail_bytes(path, LOG_TAIL_BYTES).unwrap_or_default();
+    log_since(path, 0)
+}
+
+/// The same of what was logged after the first `from` bytes.
+pub fn log_since(path: &Path, from: u64) -> String {
+    let len = std::fs::symlink_metadata(path).map_or(0, |m| m.len());
+    let new = len.saturating_sub(from).min(LOG_TAIL_BYTES);
+    let text = tail_bytes(path, new).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let lines: Vec<&str> = text.lines().rev().take(5).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
@@ -566,6 +573,8 @@ mod tests {
         text.push_str("\nlast line\n");
         std::fs::write(&log, &text).unwrap();
         assert!(log_tail(&log).ends_with("last line"));
+        assert_eq!(log_since(&log, text.len() as u64), "");
+        assert_eq!(log_since(&log, text.len() as u64 - 10), "last line");
         assert!(tail_bytes(&log, LOG_TAIL_BYTES).unwrap().len() as u64 == LOG_TAIL_BYTES);
         let link = dir.path().join("link.log");
         std::os::unix::fs::symlink(&log, &link).unwrap();

@@ -493,8 +493,13 @@ agent, e.g. off one that has no room to wake it, and returns once it is there. W
   agent that can restore it: the same Firecracker (or QEMU, guest kernel and nested KVM
   setting), host kernel release, CPU model, stepping, microcode and flags, and for
   Firecracker the same state and run directories. To any other, the orb's processes would be
-  lost: the move is refused, saying so, unless you pass `--lose-processes`. A sleep held in
-  RAM is written to disk first.
+  lost: the move is refused, naming what differs, unless you pass `--lose-processes`. With
+  that flag the memory still moves where it can, and is left behind where it cannot. A sleep
+  held in RAM is written to disk first.
+- If an agent then turns out not to be able to load an orb's memory, it keeps the memory and
+  every wake fails with the VMM's reason: nothing drops an orb's processes unasked. Move the
+  orb, with its memory, to an agent that can load it, such as the one it came from. Or pass
+  `--lose-processes`: the memory is then left behind, and the orb boots from its disk.
 - The orb's old agent keeps it until the other one has all of it, checked and on disk. A
   failure of either agent, the coordinator or the network before then leaves the orb where
   it was; after then the move is finished as soon as they are back.
@@ -521,7 +526,7 @@ agent, e.g. off one that has no room to wake it, and returns once it is there. W
   without it, `--lose-processes` or not: let it wake and sleep again first.
 - A `qemu` orb's disk is stored as what differs from its base image or project snapshot. The
   base goes along, and on the new agent the orb has it to itself: it takes that much more disk
-  there than before, until the orb is deleted.
+  there than before, until the orb is deleted. `orbd orb move` counts it before it begins.
 - Docker orbs do not move. They have no memory to keep, and what they wrote is in a layer and
   in volumes that belong to that host's Docker, which has no safe way to hand them over.
 
@@ -548,7 +553,9 @@ on where it is. Both agents need an orbd that has `--running`.
   to be restorable, the orb stays asleep or stopped until its next message, and the log says so
   (`orbd_running_moves_total{result="not_woken"}`).
 - Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for
-  paused until the orb's connection is back.
+  paused until the orb's connection is back. A `qemu` orb's base is sent in that time as well:
+  at the default rate that is up to 2 minutes for one of 10 GB, so move such an orb when nobody
+  waits for it.
 
 The old agent deletes its copy once the new one has looked at its files and said that it has
 the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was

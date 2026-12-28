@@ -296,6 +296,11 @@ fn a_hopeless_wake_is_given_up_at_once() {
         "{}",
         j.stdout
     );
+    assert!(
+        j.stdout.contains("--lose-processes") && !j.stdout.contains("next message"),
+        "{}",
+        j.stdout
+    );
     assert_eq!(unfinished(&c), 0);
     let metrics = c.metrics().unwrap();
     let missed = r#"orbd_running_moves_total{result="not_woken"} 1"#;

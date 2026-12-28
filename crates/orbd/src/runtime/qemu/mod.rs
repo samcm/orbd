@@ -63,8 +63,8 @@ use super::vm::jail::{self, Ids, Jailer};
 use super::vm::net::{self, NetAttachment};
 use super::vm::process::{self, CpuIdentity, KernelIdentity, LaunchKind, Process, VmmIdentity};
 use super::vm::{
-    OrbLocks, SAVES, adopt_net, bounded, create_private_dir, file_digest, io_err, log, log_tail,
-    machine_id, on_path, publish_project, run_tool,
+    OrbLocks, SAVES, adopt_net, bounded, create_private_dir, file_digest, io_err, log, log_since,
+    log_tail, machine_id, on_path, publish_project, run_tool,
 };
 use super::{
     CheckpointInfo, GuestControl, OpContext, Runtime, RuntimeCapabilities, RuntimeError,
@@ -745,26 +745,29 @@ impl QemuRuntime {
             path: self.config.kernel.clone(),
             sha256: file_digest(&self.config.kernel, "kernel")?,
         };
-        let machine_args = Machine {
+        Ok(LaunchConfig {
+            qemu: self.qemu.clone(),
+            cpu: self.cpu.clone(),
+            kernel,
+            machine_args: self.machine_args(recipe, nested)?,
+        })
+    }
+
+    fn machine_args(&self, recipe: &VmRecipe, nested: bool) -> Result<Vec<String>, RuntimeError> {
+        let machine = Machine {
             machine_type: &self.machine,
             cpu_model: cpu_model(nested),
             vcpus: recipe.vcpus,
             memory_mib: recipe.memory_bytes / MIB,
-            kernel: &kernel.path,
+            kernel: &self.config.kernel,
             kernel_cmdline: &format!(
                 "{KERNEL_CMDLINE} systemd.machine_id={}",
                 machine_id(recipe.orb)
             ),
             net_args: recipe.net.qemu_args().map_err(RuntimeError::Other)?,
             extra_args: Vec::new(),
-        }
-        .args();
-        Ok(LaunchConfig {
-            qemu: self.qemu.clone(),
-            cpu: self.cpu.clone(),
-            kernel,
-            machine_args,
-        })
+        };
+        Ok(machine.args())
     }
 
     /// Starts QEMU in the orb's jail (unless VMMs run unjailed) and waits until its QMP
@@ -1365,6 +1368,8 @@ impl QemuRuntime {
         file_migration: FileMigration,
         ctx: &OpContext,
     ) -> Result<(), RuntimeError> {
+        let log = self.orb_paths(orb).qemu_log;
+        let logged = std::fs::metadata(&log).map_or(0, |m| m.len());
         let qmp = self.qmp(orb).await?;
         bounded(
             ctx,
@@ -1373,13 +1378,18 @@ impl QemuRuntime {
         .await?
         .map_err(|e| match e {
             MigrationError::Failed { desc, .. } => RuntimeError::CheckpointIncompatible(format!(
-                "QEMU could not load the checkpoint: {desc} {}",
-                log_tail(&self.orb_paths(orb).qemu_log)
+                "QEMU could not load the checkpoint: {desc}"
             )),
+            // Before 9.1, QEMU logs why and exits.
+            MigrationError::Qmp(e) => match log_since(&log, logged) {
+                log if log.contains(LOAD_FAILED) => RuntimeError::CheckpointIncompatible(format!(
+                    "QEMU could not load the checkpoint: {log}"
+                )),
+                _ => qmp_err(e),
+            },
             MigrationError::UnexpectedStatus(status) => {
                 RuntimeError::Other(format!("QEMU is {status} after loading"))
             }
-            MigrationError::Qmp(e) => qmp_err(e),
             other => RuntimeError::Other(other.to_string()),
         })
     }
@@ -1781,8 +1791,16 @@ impl Runtime for QemuRuntime {
         self
     }
 
-    fn moves(&self) -> Option<String> {
+    fn moves(&self) -> Option<crate::model::RestoreIdentity> {
         cfg!(target_os = "linux").then(|| self.restore_identity())
+    }
+
+    fn owns(&self, orb: OrbId) -> bool {
+        moves::owns(&self.orb_paths(orb).dir)
+    }
+
+    fn move_facts(&self, orb: OrbId) -> super::MoveFacts {
+        self.facts(orb)
     }
 
     async fn export(
@@ -1792,7 +1810,7 @@ impl Runtime for QemuRuntime {
         ctx: &OpContext,
     ) -> Result<super::Export, RuntimeError> {
         let _lock = bounded(ctx, self.lock(orb.id)).await?;
-        self.export_locked(orb.id, checkpoint).await
+        self.export_locked(orb, checkpoint).await
     }
 
     fn check_import(
@@ -1887,6 +1905,9 @@ fn inject_write_fault() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// What QEMU logs before it exits for that.
+const LOAD_FAILED: &str = "load of migration failed";
 
 fn qmp_err(e: qmp::QmpError) -> RuntimeError {
     RuntimeError::Other(e.to_string())

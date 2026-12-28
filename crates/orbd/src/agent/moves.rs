@@ -316,15 +316,20 @@ enum Found {
     Disk,
 }
 
-/// What a runtime here has of the orb; any may, without a definition.
+/// What a runtime here has of the orb.
 async fn files_of(
     sh: &Shared,
     orb: OrbId,
     definition: Option<&OrbDefinition>,
 ) -> Result<Found, CommandFailure> {
-    let runtimes: Vec<Arc<dyn Runtime>> = match definition {
+    let dir = sh.config.agent.state_dir.join("orbs").join(orb.to_string());
+    let runtimes: Vec<_> = match definition {
         Some(d) => executor::runtime_for(sh, d).into_iter().collect(),
-        None => sh.runtimes.values().cloned().collect(),
+        None => match owner_of(sh.runtimes.values(), orb) {
+            Some(rt) => vec![rt],
+            None if dir.exists() => return Ok(Found::Remains),
+            None => return Ok(Found::Nothing),
+        },
     };
     for rt in runtimes.iter().filter(|r| r.moves().is_some()) {
         if rt.inspect(orb).await.map_err(runtime_failure)? != RuntimeObservation::Absent {
@@ -335,6 +340,17 @@ async fn files_of(
         }
     }
     Ok(Found::Nothing)
+}
+
+/// The runtime whose files the orb's are. No other is asked about them: it could not read
+/// them, or would take what it does not know for a leftover.
+fn owner_of<'a>(
+    mut runtimes: impl Iterator<Item = &'a Arc<dyn Runtime>>,
+    orb: OrbId,
+) -> Option<Arc<dyn Runtime>> {
+    runtimes
+        .find(|r| r.moves().is_some() && r.owns(orb))
+        .cloned()
 }
 
 /// Before this agent says that it has nothing of an orb that is not in its records: they may
@@ -1322,6 +1338,31 @@ mod tests {
         // 3 s' worth, half a second of it at once.
         let last = waits[29].as_secs_f64();
         assert!((2.3..=2.5).contains(&last), "{last}");
+    }
+
+    /// Whatever the order in which runtimes come, the one that has the orb is asked.
+    #[test]
+    fn the_runtime_that_has_the_orb_is_asked() {
+        use crate::runtime::fake::{FakeOrbState, FakeRuntime};
+        let d = tempfile::tempdir().unwrap();
+        let orb = OrbId(uuid::Uuid::from_u128(7));
+        let runtime = |name: &str, state: &str| -> Arc<dyn Runtime> {
+            let dir = d.path().join(name);
+            let rt = FakeRuntime::new(dir.clone(), &Default::default());
+            std::fs::write(dir.join(format!("fake/{orb}.json")), state).unwrap();
+            Arc::new(rt)
+        };
+        let has = FakeOrbState {
+            disk: true,
+            ..Default::default()
+        };
+        let has = serde_json::to_string(&has).unwrap();
+        let (reader, other) = (runtime("a", &has), runtime("b", r#"{"not": "its own"}"#));
+        for order in [[&reader, &other], [&other, &reader]] {
+            let found = owner_of(order.into_iter(), orb).expect("one has it");
+            assert!(Arc::ptr_eq(&found, &reader));
+        }
+        assert!(owner_of([&other].into_iter(), orb).is_none());
     }
 
     /// The check that an arriving orb can be put in place does it, and leaves nothing.

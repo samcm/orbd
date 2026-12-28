@@ -13,14 +13,15 @@
 //! is: its disk, memory and device state, which QEMU reads in the orb's jail.
 
 use super::{BaseDisk, BaseSource, CHECKPOINT_MARGIN, CheckpointManifest, Observed};
-use super::{QemuRuntime, VmRecipe};
+use super::{LaunchConfig, LaunchRecord, Machine, QemuRuntime, VmRecipe, process};
 use crate::bundle::{Header, Source};
-use crate::model::{MIB, OperationId, OrbDefinition, OrbId, RuntimeKind, SleepCheckpointRef};
+use crate::model::{MIB, OperationId, OrbDefinition, OrbId};
+use crate::model::{RestoreIdentity, RuntimeKind, SleepCheckpointRef};
 use crate::runtime::vm::checkpoints::{Checkpoints, MANIFEST};
 use crate::runtime::vm::fsutil::{create_private_dir, fsync_dir, read_json, write_json_atomic};
 use crate::runtime::vm::moves::{self, is_name};
 use crate::runtime::vm::{disktools, egress, io_err, jail};
-use crate::runtime::{Export, OpContext, RuntimeError};
+use crate::runtime::{Export, MoveFacts, OpContext, RuntimeError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -44,6 +45,12 @@ struct Meta {
 pub(super) fn is_own(base: &Path) -> bool {
     base.file_name().is_some_and(|f| f == BASE)
         && (base.parent().and_then(Path::parent)).is_some_and(|d| d.ends_with("orbs"))
+}
+
+/// Whether what is in `dir` is an orb of this runtime, or what is left of one.
+pub(super) fn owns(dir: &Path) -> bool {
+    dir.join(DISK).is_file()
+        || read_json::<VmRecipe>(&dir.join("vm.json")).is_ok_and(|r| r.is_some())
 }
 
 /// Judges an export's header: the recipe must be `orb`'s and the files exactly those of a
@@ -101,6 +108,39 @@ pub(super) fn check(
     Ok(recipe)
 }
 
+const ANOTHER_MACHINE: &str = "its memory was saved with another machine than orbd gives the orb \
+     now (its QEMU arguments have changed since it last booted)";
+
+/// Whether `m`, from another host, is the manifest of the orb's checkpoint of that generation,
+/// taken with the base `theirs` and the machine `launch`, which this host would boot it with:
+/// a manifest's arguments are QEMU's command line at a restore.
+fn judge(
+    m: &CheckpointManifest,
+    (orb, generation): (OrbId, u64),
+    theirs: &BaseDisk,
+    launch: &LaunchConfig,
+    multifd_channels: u8,
+) -> Result<(), &'static str> {
+    if m.orb != orb || m.generation != generation || m.base != *theirs {
+        return Err("it is another checkpoint's");
+    }
+    if m.launch != *launch {
+        return Err(ANOTHER_MACHINE);
+    }
+    if m.migration.multifd_channels != multifd_channels {
+        return Err("it was saved in another format");
+    }
+    Ok(())
+}
+
+/// Takes the received base into the orb's directory `to`: read by its jailed QEMU, written by
+/// nobody.
+fn take_base(from: &Path, to: &Path) -> std::io::Result<()> {
+    let base = to.join(BASE);
+    std::fs::rename(from.join(BASE), &base)?;
+    jail::shared_input(&base, true)
+}
+
 fn other(e: impl ToString) -> RuntimeError {
     RuntimeError::Other(e.to_string())
 }
@@ -110,21 +150,84 @@ fn incompatible(why: &str) -> RuntimeError {
 }
 
 impl QemuRuntime {
-    /// Everything another host must share with this one to restore its checkpoints; empty if
-    /// that is not known. Not the directories: no part of a checkpoint names them.
-    pub(super) fn restore_identity(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let Ok(kernel) = super::file_digest(&self.config.kernel, "kernel") else {
-            return String::new();
+    /// Everything another host must share with this one to restore its checkpoints. Not the
+    /// directories: no part of a checkpoint names them.
+    pub(super) fn restore_identity(&self) -> RestoreIdentity {
+        let kernel = super::file_digest(&self.config.kernel, "kernel").ok();
+        let host = orbd_vm::process::restore_host();
+        let known = kernel.is_some() && host.is_some();
+        let nested = self.nested_kvm && !self.config.refuse_nested_kvm;
+        // What every orb's machine has here; what is its own does not differ between hosts.
+        let args = Machine {
+            machine_type: &self.machine,
+            cpu_model: super::cpu_model(nested),
+            vcpus: 1,
+            memory_mib: 1,
+            kernel: &self.config.kernel,
+            kernel_cmdline: super::KERNEL_CMDLINE,
+            net_args: Vec::new(),
+            extra_args: Vec::new(),
+        }
+        .args();
+        let mut parts = moves::vmm_parts("QEMU", &self.qemu, &self.cpu);
+        parts.extend(host.unwrap_or_default());
+        for (name, value) in [
+            ("machine type", self.machine.clone()),
+            ("guest kernel", kernel.unwrap_or_default()),
+            (
+                "guest kernel path",
+                self.config.kernel.display().to_string(),
+            ),
+            ("nested KVM", if nested { "on" } else { "off" }.into()),
+            ("QEMU arguments", args.join(" ")),
+        ] {
+            parts.push((name.into(), value));
+        }
+        RestoreIdentity::of(parts, known)
+    }
+
+    /// [`crate::runtime::Runtime::move_facts`].
+    pub(super) fn facts(&self, orb: OrbId) -> MoveFacts {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(recipe) = self.read_recipe(orb) else {
+            return MoveFacts::default();
         };
-        let all = serde_json::to_vec(&(
-            (&self.qemu, &self.cpu, &self.machine),
-            orbd_vm::process::restore_host(),
-            (&self.config.kernel, kernel),
-            self.nested_kvm && !self.config.refuse_nested_kvm,
-        ))
-        .expect("serializes");
-        hex::encode(Sha256::digest(all))
+        let base = match is_own(&recipe.base.path) {
+            true => 0,
+            false => std::fs::metadata(&recipe.base.path).map_or(0, |m| m.blocks() * 512),
+        };
+        let running: Option<LaunchRecord> = process::read_record(&self.run_paths(orb).launch);
+        let saved = || {
+            let cps = self.checkpoints(orb);
+            let (g, _) = *cps.list().0.iter().rfind(|(_, consumed)| !consumed)?;
+            let m: CheckpointManifest = read_json(&cps.published(g).join(MANIFEST)).ok()??;
+            Some(m.launch)
+        };
+        let machine = running.map(|r| r.config).or_else(saved);
+        let fits = |m: &LaunchConfig| {
+            m.qemu == self.qemu
+                && m.cpu == self.cpu
+                && [true, false].into_iter().any(|nested| {
+                    let args = self.machine_args(&recipe, nested);
+                    args.is_ok_and(|a| a == m.machine_args)
+                })
+        };
+        MoveFacts {
+            base_bytes: base,
+            memory_stays: machine.is_some_and(|m| !fits(&m)),
+        }
+    }
+
+    /// The machine `orb` would boot with here.
+    fn boots_with(
+        &self,
+        orb: &OrbDefinition,
+        recipe: &VmRecipe,
+    ) -> Result<LaunchConfig, RuntimeError> {
+        let nested = crate::runtime::needs_nested_kvm(orb)
+            && self.nested_kvm
+            && !self.config.refuse_nested_kvm;
+        self.boot_config(recipe, nested)
     }
 
     /// Whether the orb's disk is there with all it reads through to.
@@ -137,9 +240,10 @@ impl QemuRuntime {
     /// [`crate::runtime::Runtime::export`], the caller holding the orb's lock.
     pub(super) async fn export_locked(
         &self,
-        orb: OrbId,
+        orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
     ) -> Result<Export, RuntimeError> {
+        let (definition, orb) = (orb, orb.id);
         let found = match self.reconcile(orb).await? {
             Observed::Stopped { checkpoint } => checkpoint,
             o => return Err(other(format!("the orb is {o}"))),
@@ -160,7 +264,12 @@ impl QemuRuntime {
                 )));
             }
             // Not worth sending if this host could not restore it either.
-            self.restorable(orb, cp.generation)?;
+            let m = self.restorable(orb, cp.generation)?;
+            // Nor if the other host, which gives the orb the machine this one would, will not
+            // take it.
+            if m.launch != self.boots_with(definition, &recipe)? {
+                return Err(incompatible(ANOTHER_MACHINE));
+            }
             let published = self.checkpoints(orb).published(cp.generation);
             files.extend([MEMORY, MANIFEST].map(|f| (f, published.join(f))));
         }
@@ -197,9 +306,7 @@ impl QemuRuntime {
         let take =
             |name: &str, to: &Path| std::fs::rename(from.join(name), to.join(name)).map_err(io_err);
         take(DISK, &to)?;
-        take(BASE, &to)?;
-        // Read by the orb's jailed QEMU, written by nobody.
-        jail::shared_input(&to.join(BASE), true).map_err(io_err)?;
+        take_base(&from, &to).map_err(io_err)?;
         let theirs = recipe.base.clone();
         let source: BaseSource = serde_json::from_str(&theirs.source).map_err(other)?;
         recipe.base = BaseDisk {
@@ -220,10 +327,7 @@ impl QemuRuntime {
         recipe.net = moves::take_net(orb, &self.state_dir, &recipe.net, ids, policy).await?;
         self.check_net(&recipe.net)?;
         // This host must be able to boot it.
-        let nested = crate::runtime::needs_nested_kvm(orb)
-            && self.nested_kvm
-            && !self.config.refuse_nested_kvm;
-        let launch = self.boot_config(&recipe, nested)?;
+        let launch = self.boots_with(orb, &recipe)?;
         if let Some(cp) = checkpoint {
             let cps = Checkpoints::new(orb.id, to.join("checkpoints"), self.trash());
             let published = cps.published(cp.generation);
@@ -232,18 +336,14 @@ impl QemuRuntime {
             let mut m: CheckpointManifest = read_json(&from.join(MANIFEST))
                 .map_err(io_err)?
                 .ok_or_else(|| incompatible("manifest missing"))?;
-            if m.orb != orb.id || m.generation != cp.generation || m.base != theirs {
-                return Err(incompatible("it is another checkpoint's"));
-            }
-            // Its arguments are QEMU's command line here.
-            if m.launch != launch {
-                return Err(incompatible(
-                    "it was saved with another machine than this host gives the orb",
-                ));
-            }
-            if m.migration.multifd_channels != self.migration.multifd_channels {
-                return Err(incompatible("it was saved in another format"));
-            }
+            judge(
+                &m,
+                (orb.id, cp.generation),
+                &theirs,
+                &launch,
+                self.migration.multifd_channels,
+            )
+            .map_err(incompatible)?;
             m.base = recipe.base.clone();
             m.migration = self.migration;
             self.check_compatible(&m, &recipe, &published.join(MEMORY))?;
@@ -391,6 +491,129 @@ mod tests {
         assert!(refused(&|r| r["base"]["source"] = "{}".into()));
         assert!(refused(&|r| r["lineage"] = "/etc".into()));
         assert!(refused(&|r| r["net"] = serde_json::Value::Null));
+    }
+
+    /// What another host says of a checkpoint is taken only if it is this orb's, with the
+    /// machine this host would boot: its arguments become QEMU's command line.
+    #[test]
+    fn forged_manifests_are_refused() {
+        let id = |n| OrbId(uuid::Uuid::from_u128(n));
+        let real = serde_json::json!({
+            "orb": id(7),
+            "generation": 3,
+            "created_unix_ms": 1,
+            "launch": {
+                "qemu": {"path": "/q", "version": "11.1.4", "sha256": "aa"},
+                "cpu": {"model": "A CPU", "flags_sha256": "bb"},
+                "kernel": {"path": "/k", "sha256": "cc"},
+                "machine_args": ["-machine", "q35", "-m", "512M"],
+            },
+            "base": {"source": "{}", "path": "/s/images/x/base.raw", "size": 9, "inode": 1,
+                "mtime_ns": 1},
+            "ram_bytes": MEMORY_BYTES,
+            "migration": {"multifd_channels": 2, "direct_io": false},
+            "memory_file_bytes": 9,
+            "guest_boot_id": null,
+            "save_ms": 1,
+        });
+        let read = |v: serde_json::Value| serde_json::from_value::<CheckpointManifest>(v).unwrap();
+        let ours = read(real.clone());
+        let judged = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut forged = real.clone();
+            edit(&mut forged);
+            judge(&read(forged), (id(7), 3), &ours.base, &ours.launch, 2)
+        };
+        assert_eq!(judged(&|_| {}), Ok(()));
+        assert_eq!(
+            judged(&|m| m["migration"]["direct_io"] = true.into()),
+            Ok(())
+        );
+        type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
+        let forgeries: [(&str, Edit); 10] = [
+            ("another orb", &|m| m["orb"] = serde_json::json!(id(8))),
+            ("a later save", &|m| m["generation"] = 4.into()),
+            ("another base", &|m| {
+                m["base"]["path"] = "/etc/shadow".into()
+            }),
+            ("a base since changed", &|m| {
+                m["base"]["mtime_ns"] = 2.into()
+            }),
+            ("another QEMU", &|m| {
+                m["launch"]["qemu"]["path"] = "/tmp/q".into()
+            }),
+            ("another kernel", &|m| {
+                m["launch"]["kernel"]["path"] = "/tmp/k".into()
+            }),
+            ("another CPU", &|m| m["launch"]["cpu"]["model"] = "B".into()),
+            ("a device more", &|m| {
+                let args = m["launch"]["machine_args"].as_array_mut().unwrap();
+                args.extend(["-drive".into(), "file=/etc/shadow".into()]);
+            }),
+            ("a device less", &|m| {
+                m["launch"]["machine_args"].as_array_mut().unwrap().pop();
+            }),
+            ("another format", &|m| {
+                m["migration"]["multifd_channels"] = 0.into()
+            }),
+        ];
+        for (what, edit) in forgeries {
+            assert!(judged(edit).is_err(), "{what}");
+        }
+    }
+
+    /// Each VM runtime knows its own orbs from the other's, also by their recipe alone.
+    #[test]
+    fn a_runtime_knows_its_own_files() {
+        use crate::runtime::firecracker::moves::owns as firecrackers;
+        let d = tempfile::tempdir().unwrap();
+        let id = OrbId(uuid::Uuid::from_u128(7));
+        let mut recipe = serde_json::json!({
+            "orb": id,
+            "vcpus": 2,
+            "memory_bytes": MEMORY_BYTES,
+            "disk_bytes": DISK_BYTES,
+            "net": NetAttachment::user(id, Default::default()),
+            "created_unix_ms": 1,
+        });
+        let whose = || (owns(d.path()), firecrackers(d.path()));
+        assert_eq!(whose(), (false, false));
+        let file = d.path().join("vm.json");
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(whose(), (false, false));
+        let image = serde_json::json!({"kind": "image", "image_ref": "i", "key": "abc",
+            "manifest_digest": "d"});
+        recipe["source"] = image;
+        std::fs::write(&file, recipe.to_string()).unwrap();
+        assert_eq!(whose(), (false, true));
+        recipe.as_object_mut().unwrap().remove("source");
+        recipe["base"] = serde_json::json!({"source": "{}", "path": "/b", "size": 1, "inode": 1,
+            "mtime_ns": 1});
+        std::fs::write(&file, recipe.to_string()).unwrap();
+        assert_eq!(whose(), (true, false));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(d.path().join(DISK), "x").unwrap();
+        assert_eq!(whose(), (true, false));
+    }
+
+    /// Its QEMU reads it as "others", like a shared one, whatever mode it came with.
+    #[test]
+    fn a_received_base_is_readable_in_the_jail() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("files"), d.path().join("orb"));
+        for dir in [&from, &to] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(from.join(BASE), "base").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(from.join(BASE), mode).unwrap();
+        take_base(&from, &to).unwrap();
+        let mode = std::fs::metadata(to.join(BASE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+        assert!(!from.join(BASE).exists());
     }
 
     #[test]

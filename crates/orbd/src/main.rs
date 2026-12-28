@@ -200,12 +200,13 @@ enum OrbCommand {
         op: OperatorArgs,
     },
     /// Move an orb that is asleep or stopped to another agent, disk and all, and wait
-    /// until it is there. Its memory checkpoint moves too if the other agent can restore
-    /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
-    /// and the move is refused without `--lose-processes`. Only VM orbs on Linux, between
-    /// agents of one architecture; a running one only with `--running`. A job from Amp for the orb
-    /// cancels a move that is still copying: the orb then wakes where it was. The move
-    /// goes on if this command is interrupted.
+    /// until it is there. Its memory checkpoint moves too if the other agent can restore it
+    /// (same Firecracker or QEMU, host kernel and CPU; for Firecracker also the same
+    /// directories); else the orb's processes would be lost and the move is refused without
+    /// `--lose-processes`. Only VM orbs on Linux, between agents of one architecture; a
+    /// running one only with `--running`. A job from Amp for the orb cancels a move that is
+    /// still copying: the orb then wakes where it was. The move goes on if this command is
+    /// interrupted.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Move {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.

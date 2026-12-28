@@ -453,12 +453,130 @@ fn an_agent_may_refuse_memory_from_others() {
             (A, B)
         }
     };
+    // One that runs has to keep it.
+    let j = move_to(&c, to, &["--running", "--lose-processes"]);
+    assert!(j.stderr.contains("ORBD_MOVE_MEMORY"), "{}", j.stderr);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     let j = move_to(&c, to, &[]);
     assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
     assert!(j.stderr.contains("ORBD_MOVE_MEMORY"), "{}", j.stderr);
+    let restores = c.fake_orb(from, "amp-1").counters.restores;
     assert!(moves(&c).is_empty());
-    assert_only_on(&c, from, true, None, "refused");
+    assert_eq!(c.fake_orb(from, "amp-1").counters.restores, restores);
+    // Both hosts could restore it, so this is not for them to say.
+    let j = move_to(&c, to, &["--lose-processes"]);
+    assert_ok(&j, "without its memory");
+    assert!(j.stdout.contains("without memory"), "{}", j.stdout);
+    settle(&c, "without its memory");
+    assert_only_on(&c, to, false, None, "without its memory");
+}
+
+/// The target finds out only with the whole orb there that it cannot take its memory. Then the
+/// orb stays, or goes again without it if that is all right, unless someone cancels first.
+#[test]
+fn memory_found_unfit_after_the_copy_is_left_behind() {
+    let unfit = "fake::stage_import::memory=return(another machine)";
+    let c = asleep_on_a("", unfit);
+    give_payload(&c, 1);
+    let j = move_to(&c, B, &[]);
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("another machine") && j.stderr.contains("--lose-processes"),
+        "{}",
+        j.stderr
+    );
+    settle(&c, "refused");
+    assert_eq!(holders(&c, c.orb_id("amp-1")), [A]);
+    let j = move_to(&c, B, &["--lose-processes"]);
+    assert_ok(&j, "without its memory");
+    assert!(j.stdout.contains("without memory"), "{}", j.stdout);
+    settle(&c, "without its memory");
+    assert_only_on(&c, B, false, None, "without its memory");
+
+    let c = asleep_on_a("agent::move::unfenced=1*sleep(3000)", unfit);
+    let waiting = move_bg_with(&c, B, &["--lose-processes"]);
+    wait_until(Duration::from_secs(20), "the first try to fail", || {
+        moves(&c).iter().any(|m| m.1 == "aborting")
+    });
+    assert_ok(&c.admin(&["orb", "move", "amp-1", "--cancel"]), "cancel");
+    let j = waiting.join().unwrap();
+    assert!(j.stderr.contains("cancelled"), "{}{}", j.stdout, j.stderr);
+    settle(&c, "cancelled");
+    assert_only_on(&c, A, true, None, "cancelled");
+}
+
+/// A host that cannot load an orb's memory keeps it, and says what to do: the orb goes on
+/// where the memory can be loaded, or without it where an operator says so.
+#[test]
+fn memory_that_does_not_load_is_not_a_dead_end() {
+    for keep in [true, false] {
+        let c = asleep_on_a("", "fake::start::incompatible=return(bad section)");
+        assert_ok(&move_to(&c, B, &[]), "move");
+        settle(&c, "moved");
+        for _ in 0..2 {
+            let j = c.dispatch("spawn", "amp-1", &[]);
+            assert_ne!(j.code, 0);
+            let said = format!("{}{}", j.stdout, j.stderr);
+            for part in [
+                "bad section",
+                "memory is kept",
+                "orb move",
+                "--lose-processes",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
+        let how: &[&str] = if keep { &[] } else { &["--lose-processes"] };
+        let j = move_to(&c, A, how);
+        assert_ok(&j, "back");
+        assert_eq!(j.stdout.contains("with its memory"), keep, "{}", j.stdout);
+        settle(&c, "back");
+        assert_only_on(&c, A, keep, None, "back");
+    }
+}
+
+/// What an orb's agent alone can know: its disk is over a base that goes along, or its memory
+/// is of a machine that no agent would give it.
+#[test]
+fn what_the_source_says_of_an_orb_counts() {
+    let start = |points: &str| {
+        let mut c = asleep_on_a("", "");
+        // The fake runtime keeps nothing there, and that is what is measured.
+        let dir = state_dir(&c, A).join(format!("orbs/{}", c.orb_id("amp-1")));
+        c.kill_agent(A);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), vec![1; MIB as usize]).unwrap();
+        c.start_agent(A, points);
+        c.wait_connected(2);
+        wait_until(Duration::from_secs(20), "the orb to be measured", || {
+            let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+            let v: serde_json::Value = serde_json::from_str(&shown).unwrap_or_default();
+            v["disk_allocated_bytes"].as_u64() >= Some(MIB)
+        });
+        c
+    };
+    let refused = |c: &Cluster, how: &[&str], why: &str| {
+        let j = move_to(c, B, how);
+        assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+        assert!(j.stderr.contains(why), "{}", j.stderr);
+        j
+    };
+    let c = start("fake::base_bytes=return(2097152)");
+    let j = refused(&c, &[], "no room");
+    assert!(j.stderr.contains("it takes 2048"), "{}", j.stderr);
+
+    let c = start("fake::memory_stays=return");
+    let j = refused(&c, &[], "another machine");
+    assert!(j.stderr.contains("--lose-processes"), "{}", j.stderr);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let j = refused(&c, &["--running"], "another machine");
+    assert!(j.stderr.contains("orb pause"), "{}", j.stderr);
+    let k = c.fake_orb(A, "amp-1").counters;
+    assert_eq!(k.checkpoints, 1, "it was not put to sleep for that");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&move_to(&c, B, &["--lose-processes"]), "move");
+    settle(&c, "without its memory");
+    assert_only_on(&c, B, false, None, "without its memory");
 }
 
 /// The source is restored, state and all, from before the move: its copy is never used,

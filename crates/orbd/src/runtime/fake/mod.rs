@@ -25,7 +25,8 @@ use super::{
 use crate::bundle::{Header, Source};
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
-    OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
+    OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RestoreIdentity, RuntimeKind,
+    SleepCheckpointRef,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Failpoint `fake::base_bytes=return(MIB)`: as if an orb's disk were over a base it shares.
+fn shared_base() -> u64 {
+    fail::fail_point!("fake::base_bytes", |a| {
+        let mib = a.and_then(|a| a.parse::<u64>().ok());
+        mib.unwrap_or(0) * crate::model::MIB
+    });
+    0
+}
+
+/// Failpoint `fake::memory_stays=return`: as if orbs ran on another machine than they boot with.
+fn memory_stays() -> bool {
+    fail::fail_point!("fake::memory_stays", |_| true);
+    false
+}
+
 pub struct FakeRuntime {
     state_dir: PathBuf,
     memory_preserving: bool,
@@ -134,7 +150,7 @@ pub struct FakeRuntime {
     egress_policy: bool,
     restore_keeps_checkpoint: bool,
     /// What [`Runtime::moves`] says.
-    moves: Option<String>,
+    moves: Option<RestoreIdentity>,
     /// Serializes read-modify-write of state files (held only for sync file IO).
     lock: Mutex<()>,
 }
@@ -148,9 +164,12 @@ impl FakeRuntime {
             arch: config.arch,
             egress_policy: config.egress_policy,
             restore_keeps_checkpoint: config.restore_keeps_checkpoint,
-            moves: (!config.no_moves).then(|| match config.restore_identity.as_str() {
-                "" => "fake".into(),
-                i => i.into(),
+            moves: (!config.no_moves).then(|| {
+                let identity = match config.restore_identity.as_str() {
+                    "" => "fake",
+                    i => i,
+                };
+                RestoreIdentity::of(vec![("fake CPU".into(), identity.into())], true)
             }),
             lock: Mutex::new(()),
         }
@@ -437,8 +456,19 @@ impl Runtime for FakeRuntime {
         Ok(ProjectSnapshotRef { key: key.clone() })
     }
 
-    fn moves(&self) -> Option<String> {
+    fn moves(&self) -> Option<RestoreIdentity> {
         self.moves.clone()
+    }
+
+    fn owns(&self, orb: OrbId) -> bool {
+        self.load(orb).is_ok_and(|st| st.disk || st.running)
+    }
+
+    fn move_facts(&self, _orb: OrbId) -> super::MoveFacts {
+        super::MoveFacts {
+            base_bytes: shared_base(),
+            memory_stays: memory_stays(),
+        }
     }
 
     async fn export(
@@ -500,6 +530,9 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::stage_import", |a| Err(RuntimeError::Other(
             injected(a)
         )));
+        fail::fail_point!("fake::stage_import::memory", checkpoint.is_some(), |a| Err(
+            RuntimeError::CheckpointIncompatible(injected(a))
+        ));
         let staged = || {
             let b = std::fs::read(dir.join("files/state.json"))?;
             let mut st: FakeOrbState = serde_json::from_slice(&b)?;

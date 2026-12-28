@@ -1291,7 +1291,19 @@ impl Run {
                 StartSource::MemoryCheckpoint(cp.clone()),
                 &self.ctx,
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // Its memory is never dropped unasked, so this will not pass by itself.
+                RuntimeError::CheckpointIncompatible(why) if self.rt.moves().is_some() => {
+                    RuntimeError::CheckpointIncompatible(format!(
+                        "{why}. The orb's memory is kept. `orbd orb move <orb> --to <agent>` \
+                         takes it along to an agent that can load it, such as the one it came \
+                         from; with --lose-processes the orb leaves it behind and boots there \
+                         from its disk"
+                    ))
+                }
+                e => e,
+            })?;
         crate::crash_point!("agent::spawn::after_start");
         self.rt.discard_checkpoint(orb_id, &cp).await?;
         Ok(held)

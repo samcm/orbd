@@ -8,6 +8,7 @@ use super::net::{self, NetAttachment};
 use super::{egress, io_err};
 use crate::model::{OrbDefinition, OrbId};
 use crate::runtime::RuntimeError;
+use orbd_vm::process::{CpuIdentity, VmmIdentity};
 use std::path::{Path, PathBuf};
 
 /// Whether `s` can only be a file name.
@@ -16,6 +17,17 @@ pub fn is_name(s: &str) -> bool {
         && s.len() <= 256
         && !s.starts_with('.')
         && !s.contains(|c: char| c == '/' || c == '\\' || c.is_control())
+}
+
+/// The parts of a [`RestoreIdentity`](crate::model::RestoreIdentity) that are the VMM's.
+pub fn vmm_parts(name: &str, vmm: &VmmIdentity, cpu: &CpuIdentity) -> Vec<(String, String)> {
+    vec![
+        (name.into(), vmm.version.clone()),
+        (format!("{name} binary"), vmm.sha256.clone()),
+        (format!("{name} path"), vmm.path.display().to_string()),
+        ("CPU".into(), cpu.model.clone()),
+        ("CPU flags".into(), cpu.flags_sha256.clone()),
+    ]
 }
 
 /// Takes the egress policy the orb last launched with, if `from` (what was received) has one,

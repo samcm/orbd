@@ -461,6 +461,14 @@ message MoveSupport {
   string restore_identity = 2;
   // The agent takes a ResumeAction: running orbs can be moved from and to it.
   bool resume = 3;
+  // What restore_identity is made of, to tell operators how two hosts differ. An older
+  // agent sends none.
+  repeated RestorePart restore_parts = 4;
+}
+
+message RestorePart {
+  string name = 1;
+  string value = 2;
 }
 
 message Hello {
@@ -536,6 +544,11 @@ message OrbDiskUsage {
   // Its disk is archived (compressed until its next wake); allocated_bytes is the
   // archive's.
   bool archived = 4;
+  // What a move sends besides: a base disk the orb shares with others here.
+  uint64 base_bytes = 5;
+  // Its memory moves nowhere: it was saved with, or runs on, another machine than this
+  // agent would boot it with now.
+  bool memory_stays = 6;
 }
 
 message CommandAccepted {

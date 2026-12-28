@@ -457,10 +457,9 @@ impl Core {
             return Ok(false);
         };
         let code = |r: &StoredResult| Some(r.outcome.as_ref()?.result.as_ref().err()?.code);
-        let hopeless = matches!(
-            failed.as_ref().and_then(code),
-            Some(FailureCode::CheckpointIncompatible | FailureCode::UnsupportedCapability)
-        );
+        let code_of = failed.as_ref().and_then(code);
+        let failed_to_load = code_of == Some(FailureCode::CheckpointIncompatible);
+        let hopeless = failed_to_load || code_of == Some(FailureCode::UnsupportedCapability);
         if failed.as_ref().and_then(code) == Some(FailureCode::StaleGeneration) {
             return self.outdated(orb.id).await;
         }
@@ -483,9 +482,12 @@ impl Core {
             let why = live.error.clone().unwrap_or_default();
             tracing::error!(orb = %orb.id, host = %at, error = %why, "an orb that ran before it was to be moved could not be woken");
             metrics::counter!("orbd_running_moves_total", "result" => "not_woken").increment(1);
-            let then = format!(
-                ". It ran before and could not be woken on {at} ({why}): its next message wakes it"
-            );
+            // Nor would it wake for a message then: the error says what to do.
+            let next = match failed_to_load {
+                true => "its memory is kept",
+                false => "its next message wakes it",
+            };
+            let then = format!(". It ran before and could not be woken on {at} ({why}): {next}");
             return self.end_running(row, &then).await;
         }
         live.answer_late();

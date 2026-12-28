@@ -48,24 +48,52 @@ pub struct CpuIdentity {
 }
 
 /// What else two hosts must share for one to restore a guest saved on the other: the
-/// kernel's release (its KVM) and the CPU's family, model, stepping and microcode. Not
-/// part of [`CpuIdentity`], which would make a host refuse its own checkpoints after an
-/// update.
-pub fn restore_host() -> Vec<String> {
-    let release = nix::sys::utsname::uname()
-        .map(|u| u.release().to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let field = |name: &str| {
-        cpuinfo
+/// kernel's release (its KVM) and the CPU's family, model, stepping and microcode, by name.
+/// Not part of [`CpuIdentity`], which would make a host refuse its own checkpoints after an
+/// update. `None` if this host does not say all of it.
+pub fn restore_host() -> Option<Vec<(String, String)>> {
+    let release = nix::sys::utsname::uname().ok()?;
+    let release = release.release().to_string_lossy().into_owned();
+    let cpu = cpu_parts(&std::fs::read_to_string("/proc/cpuinfo").ok()?)?;
+    Some(
+        std::iter::once(("host kernel".to_owned(), release))
+            .chain(cpu)
+            .collect(),
+    )
+}
+
+/// What tells one CPU from another in `/proc/cpuinfo` (x86 or ARM); of CPUs that are not all
+/// alike, every value. `None` if any of it is missing.
+fn cpu_parts(cpuinfo: &str) -> Option<Vec<(String, String)>> {
+    const X86: &[(&str, &str)] = &[
+        ("cpu family", "CPU family"),
+        ("model", "CPU model number"),
+        ("stepping", "CPU stepping"),
+        ("microcode", "CPU microcode"),
+    ];
+    const ARM: &[(&str, &str)] = &[
+        ("CPU implementer", "CPU implementer"),
+        ("CPU architecture", "CPU architecture"),
+        ("CPU variant", "CPU variant"),
+        ("CPU part", "CPU part"),
+        ("CPU revision", "CPU revision"),
+        ("Features", "CPU features"),
+    ];
+    let value = |field: &str| {
+        let all: std::collections::BTreeSet<&str> = cpuinfo
             .lines()
             .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.trim() == name)
-            .map(|(_, v)| v.trim().to_owned())
-            .unwrap_or_default()
+            .filter(|(k, v)| k.trim() == field && !v.trim().is_empty())
+            .map(|(_, v)| v.trim())
+            .collect();
+        (!all.is_empty()).then(|| all.into_iter().collect::<Vec<_>>().join(", "))
     };
-    let cpu = ["cpu family", "model", "stepping", "microcode"].map(field);
-    std::iter::once(release).chain(cpu).collect()
+    [X86, ARM].into_iter().find_map(|fields| {
+        let parts = fields.iter();
+        parts
+            .map(|(field, name)| Some(((*name).to_owned(), value(field)?)))
+            .collect()
+    })
 }
 
 impl CpuIdentity {
@@ -754,5 +782,43 @@ mod tests {
         other.kill().unwrap();
         other.wait().unwrap();
         assert!(kill_uid(0).is_err());
+    }
+
+    #[test]
+    fn a_cpu_is_known_by_all_its_parts_or_not_at_all() {
+        let x86 = "processor\t: 0\ncpu family\t: 6\nmodel\t\t: 183\nmodel name\t: A CPU\n\
+                   stepping\t: 1\nmicrocode\t: 0x12f\ncpu MHz\t\t: 800.000\n\n";
+        let two = format!("{x86}{}", x86.replace("processor\t: 0", "processor\t: 1"));
+        let names = |text: &str| -> Vec<String> {
+            let parts = cpu_parts(text).expect("all there");
+            parts.iter().map(|(n, v)| format!("{n}={v}")).collect()
+        };
+        let all = [
+            "CPU family=6",
+            "CPU model number=183",
+            "CPU stepping=1",
+            "CPU microcode=0x12f",
+        ];
+        assert_eq!(names(x86), all);
+        assert_eq!(names(&two), all, "alike CPUs count once");
+        let mixed = two.replacen("0x12f", "0x130", 1);
+        assert_eq!(names(&mixed)[3], "CPU microcode=0x12f, 0x130");
+
+        let arm = "processor\t: 0\nBogoMIPS\t: 243.75\nFeatures\t: fp asimd\n\
+                   CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x3\n\
+                   CPU part\t: 0xd0c\nCPU revision\t: 1\n";
+        assert_eq!(names(arm).len(), 6);
+        assert_ne!(names(arm), names(&arm.replace("0xd0c", "0xd40")));
+
+        // Two hosts that say nothing are not alike.
+        for (text, field) in [(x86, "microcode"), (x86, "stepping"), (arm, "CPU part")] {
+            let less: String = (text.lines())
+                .filter(|l| !l.starts_with(field))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert_eq!(cpu_parts(&less), None, "without {field}");
+        }
+        assert_eq!(cpu_parts(&x86.replace("0x12f", "")), None);
+        assert_eq!(cpu_parts(""), None);
     }
 }

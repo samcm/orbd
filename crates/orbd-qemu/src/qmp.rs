@@ -121,6 +121,8 @@ command!(Migrate, "migrate", qapi::Empty);
 #[derive(Serialize)]
 struct MigrateIncoming {
     channels: [Channel; 1],
+    #[serde(rename = "exit-on-error", skip_serializing_if = "Option::is_none")]
+    exit_on_error: Option<bool>,
 }
 command!(MigrateIncoming, "migrate-incoming", qapi::Empty);
 /// A `file` migration channel: structured, so the path needs no URI escaping.
@@ -419,13 +421,22 @@ impl Qmp {
         .map(drop)
     }
 
-    /// Loads the VM from `path` (QEMU started with `-incoming defer`).
+    /// Loads the VM from `path` (QEMU started with `-incoming defer`). If that fails, QEMU
+    /// stays and says why (`query-migrate`); before 9.1 it exits, having logged it.
     pub async fn migrate_incoming_file(&self, path: &Path) -> Result<(), QmpError> {
-        self.run(MigrateIncoming {
-            channels: Channel::file(path),
-        })
-        .await
-        .map(drop)
+        let load = |exit_on_error| {
+            self.run(MigrateIncoming {
+                channels: Channel::file(path),
+                exit_on_error,
+            })
+        };
+        match load(Some(false)).await {
+            // An older QEMU does not know the argument, and has done nothing.
+            Err(QmpError::Command { desc, .. }) if desc.contains("exit-on-error") => {
+                load(None).await.map(drop)
+            }
+            r => r.map(drop),
+        }
     }
 
     pub async fn migrate_cancel(&self) -> Result<(), QmpError> {
@@ -702,6 +713,54 @@ mod tests {
                 status: "completed".into()
             })
         );
+    }
+
+    /// A QMP server that takes the arguments of `migrate-incoming` that its version has;
+    /// returns those of each try.
+    async fn loads(knows_exit_on_error: bool) -> Vec<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qmp.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let greeting = br#"{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0},"package":""},"capabilities":[]}}"#;
+            w.write_all(greeting).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            let mut lines = BufReader::new(r).lines();
+            let mut tries = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let cmd: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let mut answer: &[u8] = b"{\"return\":{}}\n";
+                if cmd["execute"] == "migrate-incoming" {
+                    let args = cmd["arguments"].clone();
+                    if args.get("exit-on-error").is_some() && !knows_exit_on_error {
+                        answer = b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"Parameter 'exit-on-error' is unexpected\"}}\n";
+                    }
+                    tries.push(args);
+                }
+                w.write_all(answer).await.unwrap();
+            }
+            tries
+        });
+        let qmp = Qmp::connect(&path, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        qmp.migrate_incoming_file(Path::new("/m")).await.unwrap();
+        drop(qmp);
+        server.await.unwrap()
+    }
+
+    /// QEMU is to outlive a load that fails, to say why; one before 9.1 cannot.
+    #[tokio::test]
+    async fn a_failed_load_can_be_asked_about() {
+        let new = loads(true).await;
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0]["exit-on-error"], false);
+        let old = loads(false).await;
+        assert_eq!(old.len(), 2);
+        assert_eq!(old[1].get("exit-on-error"), None);
+        assert_eq!(old[0]["channels"], old[1]["channels"]);
     }
 
     /// n100 lost an orb's checkpoint to a non-greeting first line (`missing field QMP

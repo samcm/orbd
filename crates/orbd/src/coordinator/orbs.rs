@@ -193,7 +193,7 @@ impl Orbs for OrbsService {
             how: super::moves::How {
                 lose_processes: r.lose_processes,
                 running: r.running,
-                paused: false,
+                ..Default::default()
             },
             reply,
         })

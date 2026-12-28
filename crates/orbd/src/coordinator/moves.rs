@@ -153,6 +153,8 @@ pub struct How {
     pub running: bool,
     /// It ran, and is asleep only for this move ([`Core::pause_to_move`]).
     pub(super) paused: bool,
+    /// Losing them is all right, and the target would not take its memory.
+    pub(super) no_memory: bool,
 }
 
 /// What this process knows of a move besides its row.
@@ -196,6 +198,10 @@ pub(super) struct Live {
     /// Why it cannot go on.
     problem: Option<String>,
     reply: Option<MoveReply>,
+    /// The orb may go without its memory if the target does not take that.
+    expendable: bool,
+    /// Once it is given up: who waits for the orb to move without its memory instead.
+    again: Option<MoveReply>,
 }
 
 impl Live {
@@ -224,6 +230,8 @@ impl Live {
             error: None,
             problem: None,
             reply,
+            expendable: false,
+            again: None,
         }
     }
 
@@ -259,6 +267,14 @@ pub(super) struct Vetted {
     estimate: u64,
 }
 
+/// Whether its host tried last to wake the orb from its memory, and could not load it.
+fn failed_to_load(c: &Connection, orb: &OrbRecord) -> Result<bool> {
+    let last = store::orb_commands(c, orb.id, 1)?.pop();
+    let failure = last.and_then(|cmd| cmd.outcome?.result.err());
+    Ok(asleep_on(&orb.observation.state).is_some()
+        && failure.is_some_and(|f| f.code == FailureCode::CheckpointIncompatible))
+}
+
 fn is_running(state: &OrbState) -> bool {
     *state == OrbState::known(StableOrbState::Running)
 }
@@ -292,6 +308,7 @@ impl Core {
         let id = MoveId::generate();
         let live = Live {
             memory: v.memory,
+            expendable: v.memory && how.lose_processes && !is_running(&v.orb.observation.state),
             how,
             checking: true,
             busy: true,
@@ -330,12 +347,13 @@ impl Core {
                         || !store::queued_for(c, ep.as_str(), id.as_str())?.is_empty();
                     let deleting = store::is_tombstoned(c, o.id)?;
                     let moving = holding_move(c, o.id)?;
-                    out.push((o, busy, deleting, moving));
+                    let unloadable = failed_to_load(c, &o)?;
+                    out.push((o, busy, deleting, moving, unloadable));
                 }
                 Ok(out)
             })
             .await?;
-        let (orb, busy, deleting, moving) = match <[_; 1]>::try_from(found) {
+        let (orb, busy, deleting, moving, unloadable) = match <[_; 1]>::try_from(found) {
             Ok([one]) => one,
             Err(v) if v.is_empty() => {
                 return Ok(Err(GrpcStatus::not_found(format!("no orb {amp_orb_id}"))));
@@ -499,13 +517,25 @@ impl Core {
         }
         let running = is_running(state);
         let asleep = running || asleep_on(state).is_some();
-        let memory =
-            asleep && !a.restore_identity.is_empty() && a.restore_identity == b.restore_identity;
+        let disk = backend
+            .orb_disk(&orb.location)
+            .and_then(|d| d.get(&orb.id).copied())
+            .unwrap_or_default();
+        // Memory its host failed to load goes to another like it only if it must be kept.
+        let left = how.no_memory || (how.lose_processes && unloadable);
+        let memory = asleep && !left && !disk.memory_stays && a.restores(b);
+        let why = || match disk.memory_stays {
+            true => {
+                "orbd gives the orb another machine now than the one it last booted with".into()
+            }
+            false => a.differences(from.as_str(), b, to.as_str()),
+        };
         if runs && !memory {
             return no(format!(
-                "{amp_orb_id} is running, and {to} cannot restore its memory (another CPU, VMM or \
-                 directory layout than {from}): it cannot go on there. To move it without its \
-                 processes, pause it (`orbd orb pause`) and pass --lose-processes"
+                "{amp_orb_id} is running, and {to} cannot restore its memory ({}): it cannot go \
+                 on there. To move it without its processes, pause it (`orbd orb pause`) and pass \
+                 --lose-processes",
+                why()
             ));
         }
         if running {
@@ -549,24 +579,23 @@ impl Core {
         if asleep && !memory && !how.lose_processes {
             return no(format!(
                 "{amp_orb_id} is asleep with its processes in memory, which {to} cannot restore \
-                 (another CPU, VMM or directory layout than {from}): moving it loses them, and it \
-                 boots from its disk on its next wake. Pass --lose-processes to move it anyway"
+                 ({}): moving it loses them, and it boots from its disk on its next wake. Pass \
+                 --lose-processes to move it anyway",
+                why()
             ));
         }
         let held = used.held.disk_bytes;
-        let used = backend
-            .orb_disk(&orb.location)
-            .and_then(|d| d.get(&orb.id).copied())
-            .unwrap_or_default();
         let bytes = match memory {
             // The checkpoint is still to be written.
-            true if running => used.allocated_bytes.saturating_add(need.memory_bytes),
-            true => used.allocated_bytes,
-            false => used.allocated_bytes.saturating_sub(used.checkpoint_bytes),
+            true if running => disk.allocated_bytes.saturating_add(need.memory_bytes),
+            true => disk.allocated_bytes,
+            false => disk.allocated_bytes.saturating_sub(disk.checkpoint_bytes),
         };
+        // The target gets a base of its own.
+        let bytes = bytes.saturating_add(disk.base_bytes);
         // An archive is unpacked before the orb boots. How much of the disk it fills only the
         // source says, so there must be room for all of it.
-        let unpacked = if used.archived { need.disk_bytes } else { 0 };
+        let unpacked = if disk.archived { need.disk_bytes } else { 0 };
         let spare = unpacked.saturating_add(self.wake_headroom(&orb));
         let room = cand.disk.map(|d| {
             let limit = cap.disk_bytes.saturating_sub(d.allocated_bytes);
@@ -860,7 +889,16 @@ impl Core {
                 self.commit_move(m, orb).await
             }
             (Phase::Copying, MoveStepKind::Import, Err(f)) if at_target && !recovered => {
-                let why = format!("{}: {}", name(&m.target), f.message);
+                let mut why = format!("{}: {}", name(&m.target), f.message);
+                if f.code == FailureCode::CheckpointIncompatible
+                    && let Some(l) = self.moves.get_mut(&m.id)
+                    && l.memory
+                {
+                    match l.how.lose_processes {
+                        true => l.again = l.reply.take(),
+                        false => why += " (--lose-processes moves it without its memory)",
+                    }
+                }
                 self.abort_move(&m, &why).await
             }
             // Its import just ended for that; or thrown away, or not yet.
@@ -919,6 +957,19 @@ impl Core {
             return Ok(());
         };
         if let Err(f) = r.result {
+            if l.expendable {
+                // It may take the orb without its memory. If not, it says why again.
+                let (amp, how) = (l.amp_orb_id.clone(), l.how);
+                tracing::info!(orb = %amp, %to, error = %f.message, "asking for an orb to be taken without its memory");
+                if let Some(reply) = self.moves.remove(&r.id).and_then(|l| l.reply) {
+                    let how = How {
+                        no_memory: true,
+                        ..how
+                    };
+                    return self.start_move(amp, to, how, reply).await;
+                }
+                return Ok(());
+            }
             let m = format!("{to} does not take the orb: {}", f.message);
             self.answer(r.id, Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
@@ -1211,10 +1262,21 @@ impl Core {
                 store::get_orb(c, orb)
             })
             .await?;
+        let again = self.moves.get_mut(&id).and_then(|l| {
+            let how = How {
+                no_memory: true,
+                ..l.how
+            };
+            Some((l.amp_orb_id.clone(), how, l.again.take()?))
+        });
         self.over(id, "the move ended meanwhile");
         if let Some(orb) = orb {
             self.stray_over(orb.id, &m.source, id);
             self.resolve_stray(orb.id).await?;
+            if let (Some((amp, how, reply)), Location::Fleet { agent_id, .. }) = (again, &m.target)
+            {
+                self.start_move(amp, agent_id.clone(), how, reply).await?;
+            }
             self.evaluate_orb(&orb).await;
             self.drive_running(orb.id).await;
         }
@@ -1655,9 +1717,19 @@ impl Core {
                     .await?;
                 Ok(format!("cancelled; the orb stays on {from}"))
             }
-            Phase::Aborting => refuse(format!(
-                "the move is given up already: waiting for {from} to take the orb back"
-            )),
+            Phase::Aborting => {
+                let again = self.moves.get_mut(&m.id).and_then(|l| l.again.take());
+                match again {
+                    Some(waiting) => {
+                        let why = "an operator cancelled the move";
+                        let _ = waiting.send(Err(GrpcStatus::aborted(why)));
+                        Ok(format!("cancelled; the orb stays on {from}"))
+                    }
+                    None => refuse(format!(
+                        "the move is given up already: waiting for {from} to take the orb back"
+                    )),
+                }
+            }
             Phase::Releasing if !self.move_host(&orb.location, &orb).removed => refuse(format!(
                 "the orb is on {holder} already; move it back with `orbd orb move`"
             )),
@@ -1852,7 +1924,7 @@ impl Core {
         let Some(l) = self.moves.remove(&id) else {
             return;
         };
-        for reply in [l.reply, l.back.and_then(|b| b.reply)]
+        for reply in [l.reply, l.again, l.back.and_then(|b| b.reply)]
             .into_iter()
             .flatten()
         {

@@ -440,6 +440,52 @@ mod tests {
         assert!(check_qcow2(&link).is_err(), "not through a link");
     }
 
+    /// Whatever `qemu-img` made of a disk from another host, its header must name the base
+    /// it was given and no other file before QEMU opens it.
+    #[tokio::test]
+    async fn an_adopted_overlay_names_its_base_only() {
+        use std::os::unix::fs::PermissionsExt;
+        const SIZE: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, base) = (dir.path().join("disk.qcow2"), dir.path().join("base.raw"));
+        let overlay = |backing: &Path, features: u64| {
+            let name = backing.to_str().unwrap().as_bytes();
+            let mut h = vec![0u8; 104];
+            h[..4].copy_from_slice(&0x5146_49fbu32.to_be_bytes());
+            h[4..8].copy_from_slice(&3u32.to_be_bytes());
+            h[8..16].copy_from_slice(&104u64.to_be_bytes());
+            h[16..20].copy_from_slice(&(name.len() as u32).to_be_bytes());
+            h[24..32].copy_from_slice(&SIZE.to_be_bytes());
+            h[72..80].copy_from_slice(&features.to_be_bytes());
+            h.extend_from_slice(name);
+            h
+        };
+        let made = dir.path().join("made.qcow2");
+        let adopt = async |script: &str, size: u64| {
+            let tool = dir.path().join("qemu-img");
+            // Its last argument is the disk.
+            let text = format!("#!/bin/sh\nfor disk; do :; done\n{script}\n");
+            std::fs::write(&tool, text).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(&disk, overlay(Path::new("/etc/shadow"), 0)).unwrap();
+            let tools = DiskTools::new(None);
+            let r = adopt_qcow2(&tools, &ctx(), &tool, &disk, &base, size).await;
+            r.map_err(|e| e.to_string())
+        };
+        let put = format!("cat {} >\"$disk\"", made.display());
+        std::fs::write(&made, overlay(&base, 0)).unwrap();
+        adopt(&put, SIZE).await.unwrap();
+        let e = adopt(&put, 2 * SIZE).await.unwrap_err();
+        assert!(e.contains("an overlay of"), "another size: {e}");
+        let e = adopt("exit 0", SIZE).await.unwrap_err();
+        assert!(e.contains("/etc/shadow"), "not rebased: {e}");
+        let e = adopt("exit 1", SIZE).await.unwrap_err();
+        assert!(e.contains("rebase: exit"), "failed: {e}");
+        std::fs::write(&made, overlay(&base, QCOW2_EXTERNAL_DATA_FILE)).unwrap();
+        let e = adopt(&put, SIZE).await.unwrap_err();
+        assert!(e.contains("external data file"), "{e}");
+    }
+
     fn ctx() -> OpContext {
         let (log, _rx) = tokio::sync::mpsc::channel(16);
         let later = std::time::Instant::now() + std::time::Duration::from_secs(120);

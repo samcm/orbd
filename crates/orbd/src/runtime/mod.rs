@@ -48,6 +48,15 @@ pub(crate) fn orb_hostname(orb: &OrbDefinition) -> String {
 pub(crate) const NESTED_KVM_REFUSED: &str = "this orb's type has kvm, and this agent runs \
      no orbs with /dev/kvm: start it with ORBD_NESTED_KVM=true to run them";
 
+/// See [`Runtime::move_facts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoveFacts {
+    /// What an export holds besides what is in the orb's own directory.
+    pub base_bytes: u64,
+    /// An export with the orb's memory would be refused.
+    pub memory_stays: bool,
+}
+
 /// Whether `orb` gets `/dev/kvm` inside it (its type has `kvm`).
 pub(crate) fn needs_nested_kvm(orb: &OrbDefinition) -> bool {
     orb.spec.template.requirements.nested_kvm != crate::model::NestedKvmRequirement::NotRequired
@@ -345,11 +354,21 @@ pub trait Runtime: Send + Sync {
     ) -> Result<ProjectSnapshotRef, RuntimeError>;
 
     /// Whether the runtime can hand its orbs to other agents and take theirs
-    /// ([`export`](Self::export) and the imports below): `Some` of an identity, equal
-    /// between two hosts that can restore each other's memory checkpoints (empty: none
-    /// can).
-    fn moves(&self) -> Option<String> {
+    /// ([`export`](Self::export) and the imports below): `Some` of what another host must
+    /// share to restore its memory checkpoints.
+    fn moves(&self) -> Option<crate::model::RestoreIdentity> {
         None
+    }
+
+    /// Whether files of the orb here are this runtime's; no other can judge them.
+    fn owns(&self, _orb: OrbId) -> bool {
+        true
+    }
+
+    /// What to know of an orb here before it is moved. Reads a few small files, without the
+    /// orb's lock.
+    fn move_facts(&self, _orb: OrbId) -> MoveFacts {
+        MoveFacts::default()
     }
 
     /// Whether the orb's disk itself is there, whole, and not only what is kept beside it:

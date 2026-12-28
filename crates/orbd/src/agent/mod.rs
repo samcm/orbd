@@ -500,18 +500,27 @@ async fn measure_disk(sh: &Arc<Shared>) {
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
     sh.archive_restore_max
         .store(used.archive_restore_max, Ordering::Relaxed);
-    *sh.orb_disk.lock().unwrap() = used
-        .orbs
-        .into_iter()
-        .map(
-            |(orb_id, allocated_bytes, checkpoint_bytes, archived)| pb::OrbDiskUsage {
+    let movers = sh.runtimes.values().filter(|r| r.moves().is_some());
+    let movers: Vec<_> = movers.cloned().collect();
+    let orbs = tokio::task::spawn_blocking(move || {
+        let facts = |id: &str| {
+            let id = crate::model::OrbId::parse(id).ok()?;
+            Some(movers.iter().find(|r| r.owns(id))?.move_facts(id))
+        };
+        let usage = |(orb_id, allocated_bytes, checkpoint_bytes, archived): (String, _, _, _)| {
+            let facts = facts(&orb_id).unwrap_or_default();
+            pb::OrbDiskUsage {
                 orb_id,
                 allocated_bytes,
                 checkpoint_bytes,
                 archived,
-            },
-        )
-        .collect();
+                base_bytes: facts.base_bytes,
+                memory_stays: facts.memory_stays,
+            }
+        };
+        used.orbs.into_iter().map(usage).collect()
+    });
+    *sh.orb_disk.lock().unwrap() = orbs.await.unwrap_or_default();
     let releases = disk_wake_releases(sh).await;
     *sh.disk_wake_releases.lock().unwrap() = releases;
 }

@@ -1209,6 +1209,7 @@ mod tests {
             support: moves.then(|| MoveSupport {
                 format: 1,
                 restore_identity: String::new(),
+                restore_parts: Vec::new(),
                 resume: true,
             }),
         };
