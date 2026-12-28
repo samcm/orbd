@@ -936,9 +936,18 @@ pub fn prune_moves(conn: &Connection) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
-/// Whether the orb was moved away: the row of it left here says nothing about it.
+/// Whether the orb was moved away: the row of it left here says nothing about it, also
+/// while a copy of it is on its way back.
 pub fn moved_away(conn: &Connection, orb: OrbId) -> rusqlite::Result<bool> {
-    Ok(last_move_of(conn, orb)?.is_some_and(|m| m.state == MoveState::Released))
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT state FROM moves WHERE orb_id = ?1 AND state IN ('released', 'active')
+             ORDER BY rowid DESC LIMIT 1",
+            [orb.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(last.as_deref() == Some(MoveState::Released.as_str()))
 }
 
 /// What the records here say this agent holds of `orb` (the files are not looked at), and
@@ -970,6 +979,10 @@ pub fn held(conn: &Connection, orb: OrbId, about: Option<MoveId>) -> rusqlite::R
         [orb.to_string()],
         |r| r.get(0),
     )?;
+    let asked = match about {
+        Some(id) => get_move(conn, id)?.map(|m| m.state),
+        None => None,
+    };
     Ok(Held {
         holding,
         move_id: last.as_ref().map(|m| m.id),
@@ -978,11 +991,12 @@ pub fn held(conn: &Connection, orb: OrbId, about: Option<MoveId>) -> rusqlite::R
             .map(|m| m.peer().to_owned())
             .unwrap_or_default(),
         generation: arriving.unwrap_or(row.as_ref().map_or(0, |r| r.highest_generation)),
-        state: row.and_then(|r| r.last_state),
-        took: match about {
-            Some(id) => get_move(conn, id)?.is_some_and(|m| m.state == MoveState::Active),
-            None => false,
-        },
+        // The row, if any, is from before that orb left.
+        state: row
+            .filter(|_| arriving.is_none())
+            .and_then(|r| r.last_state),
+        took: asked == Some(MoveState::Active),
+        dropped: asked == Some(MoveState::Discarded),
         checked: false,
         last_used_ms: last_used.unwrap_or(0).max(0) as u64,
     })
@@ -1330,5 +1344,17 @@ mod tests {
         };
         assert_eq!(f.code, FailureCode::BackendUnavailable);
         assert!(f.message.contains("agent-b"), "{}", f.message);
+
+        // On its way back the row here still says nothing of it.
+        let again = MoveId::generate();
+        begin_import(&mut c, again, &moved, &import, 12_000)
+            .unwrap()
+            .unwrap();
+        let h = held(&c, orb, None).unwrap();
+        assert_eq!((h.holding, h.state), (Holding::Partial, None));
+        assert!(moved_away(&c, orb).unwrap());
+        assert!(advance_move(&c, again, MoveState::Receiving, MoveState::Staged).unwrap());
+        activate_import(&mut c, again, &moved, &import, 13_000).unwrap();
+        assert!(!moved_away(&c, orb).unwrap());
     }
 }

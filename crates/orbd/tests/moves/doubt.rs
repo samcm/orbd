@@ -427,6 +427,35 @@ fn an_orb_that_went_through_a_retired_agent() {
     assert_eq!(agent_of(&c), C);
 }
 
+/// The coordinator is set back to before the orb left A, which is getting it back just now.
+/// That A deleted its copy then does not mean that the orb is deleted.
+#[test]
+fn an_orb_on_its_way_back_is_not_deleted() {
+    let mut c = asleep_on_a("", "");
+    give_payload(&c, 8);
+    let id = c.orb_id("amp-1");
+    let old = backup(&c, "coordinator");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    c.kill_agent(B);
+    c.start_agent(B, "agent::move::part_ms=return(1000)");
+    c.wait_connected(2);
+    let job = move_bg(&c, A);
+    wait_phase(&c, "copying");
+    c.kill_coordinator();
+    let _ = job.join();
+    restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    refused(&c);
+    assert_eq!(c.orb_id("amp-1"), id, "the same orb");
+    assert_ok(&locate(&c, B, true), "locate");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!((c.orb_id("amp-1"), running(&c, id)), (id, vec![B]));
+}
+
 /// The orb's agent is asked while it deletes the orb.
 #[test]
 fn a_question_during_a_delete_blocks_nothing() {

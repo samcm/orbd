@@ -652,8 +652,10 @@ enum MoveHolding {
   MOVE_HOLDING_STAGED = 6;
   // As source: the orb moved to `peer` and the copy here is deleted.
   MOVE_HOLDING_RELEASED = 7;
-  // Its records and its files do not agree.
+  // Files that its records do not explain.
   MOVE_HOLDING_UNCLEAR = 8;
+  // A record of the orb, but not its disk.
+  MOVE_HOLDING_NO_DISK = 9;
 }
 
 message MoveHeld {
@@ -669,6 +671,8 @@ message MoveHeld {
   bool checked = 6;
   // When the orb last did something there (0: not known).
   uint64 last_used_unix_ms = 7;
+  // Whether it threw away what it got by the move it was asked about.
+  bool dropped = 8;
 }
 
 message MoveOrder {

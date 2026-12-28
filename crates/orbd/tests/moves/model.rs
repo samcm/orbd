@@ -375,6 +375,94 @@ impl World {
     }
 }
 
+const HOLDS: [(&str, &str); 8] = [
+    ("", ""),
+    ("agent::move::fenced=1*sleep(1500)", ""),
+    ("", "agent::move::staged=1*sleep(1500)"),
+    ("", "fake::publish_import=return(broken)"),
+    ("agent::move::releasing=1*sleep(1500)", ""),
+    ("agent::move::releasing=return", ""),
+    ("agent::move::deleted=return", ""),
+    ("fake::delete=return(busy)", ""),
+];
+
+impl World {
+    /// One of the agents is removed for good somewhere in a move. The orb is never said to be
+    /// where it is not, and what the other one has can still be had.
+    fn remove_one(&mut self) {
+        self.job("pause");
+        let from = agent_of(&self.c);
+        let source = AGENTS.iter().position(|a| *a == from).unwrap();
+        let (at_source, at_target) = self.r.of(&HOLDS);
+        for (a, points) in [(source, at_source), (1 - source, at_target)] {
+            self.c.kill_agent(AGENTS[a]);
+            self.c.start_agent(
+                AGENTS[a],
+                &format!("agent::move::part_ms=return(20);{points}"),
+            );
+        }
+        self.c.wait_connected(2);
+        let job = move_bg(&self.c, AGENTS[1 - source]);
+        let ms = self.r.of(&[0, 100, 300, 600, 1000, 2000, 3500]);
+        std::thread::sleep(Duration::from_millis(ms));
+        let (gone, left) = match self.r.below(3) {
+            0 => (source, 1 - source),
+            _ => (1 - source, source),
+        };
+        let restarted = self.r.below(3) == 0;
+        if restarted {
+            self.c.kill_coordinator();
+            self.c.start_coordinator("");
+            // Not for the agents: a failpoint may have ended one.
+            wait_until(Duration::from_secs(20), "the coordinator", || {
+                self.c.admin(&["orb", "list"]).code == 0
+            });
+        }
+        let phases: Vec<_> = moves(&self.c).into_iter().map(|m| m.1).collect();
+        let j = self.c.admin(&["agent", "remove", AGENTS[gone]]);
+        self.log.push(format!(
+            "{from} with {at_source}, the other with {at_target}, {ms} ms: remove {} in {phases:?}, restarted: {restarted}: {} {}",
+            AGENTS[gone],
+            j.code,
+            j.stderr.trim()
+        ));
+        assert_eq!(j.code, 0, "{}", self.log.join("\n"));
+        self.c.kill_agent(AGENTS[gone]);
+        let _ = job.join().unwrap();
+        self.c.kill_agent(AGENTS[left]);
+        self.c.start_agent(AGENTS[left], "");
+        self.c.wait_connected(1);
+        std::thread::sleep(Duration::from_secs(3));
+
+        let left = AGENTS[left];
+        let has = self.has_all(left);
+        let mut spawn = self.job("spawn");
+        if spawn.code != 0 && has {
+            let args = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
+            let j = self.c.admin(&args);
+            let said = format!(
+                "old copy: {} {}{}",
+                j.code,
+                j.stdout.trim(),
+                j.stderr.trim()
+            );
+            self.log.push(said);
+            if j.code != 0 {
+                let j = locate(&self.c, left, true);
+                self.log
+                    .push(format!("locate: {} {}", j.code, j.stderr.trim()));
+            }
+            spawn = self.job("spawn");
+        }
+        let log = self.log.join("\n");
+        self.check("spawn with one agent left");
+        assert_eq!(spawn.code == 0, has, "{left} has it: {has}\n{log}");
+        if !has {
+            assert_ne!(agent_of(&self.c), left, "nothing of it is there\n{log}");
+        }
+    }
+}
+
 fn stopped(c: &Cluster, agent: &str, id: OrbId) {
     let file = state_dir(c, agent).join(format!("fake/{id}.json"));
     if let Ok(b) = std::fs::read(&file) {
@@ -420,6 +508,9 @@ fn random_moves_keep_one_orb() {
             }
             w.heal();
             eprintln!("{}\nends on {}", w.log.join("\n"), agent_of(&w.c));
+            let n = w.log.len();
+            w.remove_one();
+            eprintln!("removal: {}", w.log[n..].join(" | "));
         }
     });
 }

@@ -726,7 +726,7 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
     }
 }
 
-const HOLDINGS: [(Holding, pb::MoveHolding); 8] = [
+const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [
     (Holding::Nothing, pb::MoveHolding::Nothing),
     (Holding::Orb, pb::MoveHolding::Orb),
     (Holding::Deleted, pb::MoveHolding::Deleted),
@@ -735,6 +735,7 @@ const HOLDINGS: [(Holding, pb::MoveHolding); 8] = [
     (Holding::Staged, pb::MoveHolding::Staged),
     (Holding::Released, pb::MoveHolding::Released),
     (Holding::Unclear, pb::MoveHolding::Unclear),
+    (Holding::NoDisk, pb::MoveHolding::NoDisk),
 ];
 
 fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
@@ -751,6 +752,7 @@ fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
         took: h.took,
         checked: h.checked,
         last_used_unix_ms: h.last_used_ms,
+        dropped: h.dropped,
     }
 }
 
@@ -774,6 +776,7 @@ fn held(h: &pb::MoveHeld) -> Result<Held, WireError> {
         took: h.took,
         checked: h.checked,
         last_used_ms: h.last_used_unix_ms,
+        dropped: h.dropped,
     })
 }
 

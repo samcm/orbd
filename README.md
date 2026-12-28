@@ -516,7 +516,8 @@ The old agent deletes its copy once the new one has looked at its files and said
 the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was
 used since the move or the coordinator restarted: then the copy is kept, the orb gets no
 commands, and `orbd orb move <amp orb id> --cancel --old-copy` goes back to it, without what
-the orb did since.
+the orb did since. An orb goes back only once the old agent has looked and said that it still
+has the copy; once it was told to delete it, never by itself.
 
 **Trust.** A move trusts the old agent with what is in the orb, and the new one with the
 orb's secrets. An agent checks everything it receives (names, sizes, the recipe, the egress

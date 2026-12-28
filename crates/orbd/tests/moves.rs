@@ -4,6 +4,8 @@
 //! `--features failpoints`.
 #![cfg(feature = "failpoints")]
 
+#[path = "moves/attack.rs"]
+mod attack;
 mod common;
 #[path = "moves/doubt.rs"]
 mod doubt;

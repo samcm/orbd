@@ -136,6 +136,16 @@ impl Held {
         )
     }
 
+    /// There is no orb to start there, and it was not to go.
+    fn is_lost(&self) -> bool {
+        matches!(self.holding, Holding::Nothing | Holding::NoDisk)
+    }
+
+    /// Asked again later: it may be in the middle of a delete.
+    fn may_change(&self) -> bool {
+        matches!(self.holding, Holding::Unclear | Holding::NoDisk)
+    }
+
     fn runs(&self) -> bool {
         let state = self.state.as_ref().map(OrbState::last_known);
         self.holding == Holding::Orb && matches!(state, Some(StableOrbState::Running))
@@ -153,7 +163,8 @@ impl Held {
             Holding::Staged => format!("has a copy from {peer} that it was never told to use"),
             Holding::Released => return format!("moved the orb to {peer}"),
             Holding::Nothing => return "has nothing of the orb".into(),
-            Holding::Unclear => "has files of the orb that do not fit its records".into(),
+            Holding::Unclear => "has files of the orb that its records do not explain".into(),
+            Holding::NoDisk => "has a record of the orb, but not its disk".into(),
         };
         match self.last_used_ms {
             0 => format!("{what} (command {})", self.generation),
@@ -170,7 +181,7 @@ impl Held {
 /// here explains. `exists`: the orb has been started before.
 fn doubt(at: &Location, h: &Held, rows: &[MoveRow], exists: bool) -> Option<String> {
     if matches!(h.holding, Holding::Orb | Holding::Deleted)
-        || (h.holding == Holding::Nothing && !exists)
+        || (h.is_lost() && !exists)
         || rows.iter().any(|m| m.phase.holds())
     {
         return None;
@@ -181,7 +192,7 @@ fn doubt(at: &Location, h: &Held, rows: &[MoveRow], exists: bool) -> Option<Stri
         name(at),
         h.says()
     );
-    if h.holding == Holding::Nothing {
+    if h.is_lost() {
         why += NOBODY;
     }
     Some(why)
@@ -235,12 +246,8 @@ fn locate(
         chosen.holding,
         Holding::Orb | Holding::Fenced | Holding::Staged
     ) {
-        let has = |h: &Held| {
-            !matches!(
-                h.holding,
-                Holding::Nothing | Holding::Released | Holding::Deleted
-            )
-        };
+        let has =
+            |h: &Held| !h.is_lost() && !matches!(h.holding, Holding::Released | Holding::Deleted);
         let nobody = silent.is_empty() && !held.values().any(has);
         let way_out = if nobody { NOBODY } else { "" };
         return Err(format!("{to} does not have the orb{way_out}. {all}"));
@@ -331,7 +338,7 @@ impl Core {
             .strays
             .get(&orb.id)
             .and_then(|s| s.held.get(&orb.location));
-        own.is_some_and(|h| h.holding == Holding::Nothing)
+        own.is_some_and(Held::is_lost)
     }
 
     fn reach(&self, at: &Location, orb: &OrbRecord) -> Reach {
@@ -352,12 +359,14 @@ impl Core {
                     s.held.insert(from.clone(), h);
                 }
                 let said_why = r.step != MoveStepKind::Query;
+                // Of any other agent, that counts as no answer.
+                let needed = |o: &Order| o.wish == Wish::Delete || o.at == from;
+                let asked = asked && s.order.as_ref().is_some_and(needed);
                 if (ordered && said_why) || (asked && !said_why) {
                     s.answer(Err(format!("{}: {}", name(&from), f.message)));
                 }
             }
-            // Asked again, but not at once: it may be in the middle of a delete.
-            (Ok(_), Some(h)) if h.holding == Holding::Unclear => {
+            (Ok(_), Some(h)) if h.may_change() => {
                 (s.sent, s.wait) = (Some(Instant::now()), (s.wait * 2).min(RESEND_MAX));
                 s.held.insert(from.clone(), h);
             }
@@ -386,6 +395,23 @@ impl Core {
             }
         }
         self.resolve_stray(r.orb).await
+    }
+
+    /// A move's row handles `at`'s answer to a delete: so does an operator who ordered it.
+    pub(super) fn copy_released(
+        &mut self,
+        orb: OrbId,
+        at: &Location,
+        r: &std::result::Result<Fenced, CommandFailure>,
+    ) {
+        if let Some(s) = self.strays.get_mut(&orb)
+            && s.order.as_ref().is_some_and(|o| o.sent && o.at == *at)
+        {
+            s.answer(match r {
+                Ok(_) => Ok(format!("the copy on {} is deleted", name(at))),
+                Err(f) => Err(format!("{}: {}", name(at), f.message)),
+            });
+        }
     }
 
     /// The orb's agent is to say what it has: a move of this database that it finished, or
@@ -476,7 +502,7 @@ impl Core {
         let exists = store::has_disk(&orb);
         let own = s.held.get(&orb.location);
         let problem = own.and_then(|h| doubt(&orb.location, h, &rows, exists));
-        let checked = own.is_some_and(|h| h.checked && h.holding != Holding::Unclear);
+        let checked = own.is_some_and(|h| h.checked && !h.may_change());
         let certain = own.filter(|h| h.checked && h.has_orb()).is_some() && problem.is_none();
         let changed = s.problem != problem;
         if let (true, Some(why)) = (changed, &problem) {
@@ -872,7 +898,7 @@ mod tests {
         for fine in [Orb, Deleted] {
             assert!(!of(fine, true));
         }
-        for bad in [Fenced, Released, Partial, Staged, Unclear, Nothing] {
+        for bad in [Fenced, Released, Partial, Staged, Unclear, NoDisk, Nothing] {
             assert!(of(bad, true), "{bad:?}");
         }
         assert!(!of(Nothing, false), "never started");
@@ -958,7 +984,7 @@ mod tests {
         assert!(try_it(true, true, own.clone(), has(Orb, 6, "")).is_err());
         assert!(try_it(true, true, own, unchecked.clone()).is_err());
         assert!(try_it(true, true, unchecked, has(Orb, 5, "")).is_err());
-        for h in [Fenced, Released, Partial, Staged, Unclear, Nothing] {
+        for h in [Fenced, Released, Partial, Staged, Unclear, NoDisk, Nothing] {
             assert!(try_it(true, true, has(h, 5, ""), has(Orb, 5, "")).is_err());
         }
     }

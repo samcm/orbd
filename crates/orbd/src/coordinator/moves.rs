@@ -128,12 +128,16 @@ pub struct MoveRow {
     pub created_ms: u64,
 }
 
-/// An operator's `--cancel` that waits for the source's answer.
-struct Asked {
+/// A way back to the source, which waits for its answer: only while it still has the orb, set
+/// aside for this move, may the target's copy go, or be left behind.
+struct Back {
+    /// The question it answers: an answer to an earlier one does not count.
+    query: MoveId,
     since: Instant,
-    /// `--old-copy`: also without the target's word.
-    old_copy: bool,
-    reply: MoveReply,
+    why: String,
+    /// By an operator, and then whether also without the target's word (`--old-copy`).
+    old_copy: Option<bool>,
+    reply: Option<MoveReply>,
 }
 
 /// What this process knows of a move besides its row.
@@ -152,8 +156,10 @@ pub(super) struct Live {
     recovered: bool,
     /// An operator wants it back though it is committed.
     cancelling: bool,
-    /// An operator wants the source's copy back, and the source is asked whether it has it.
-    asked: Option<Asked>,
+    /// Until it is settled nothing is ordered, least of all that the source deletes its copy.
+    back: Option<Back>,
+    /// The source was told to delete its copy, which may be gone.
+    release_sent: bool,
     /// A job waits for it.
     urgent: bool,
     /// When this phase began, or data last passed.
@@ -189,7 +195,8 @@ impl Live {
             busy: false,
             recovered: false,
             cancelling: false,
-            asked: None,
+            back: None,
+            release_sent: false,
             urgent: false,
             since: Instant::now(),
             phase_since: Instant::now(),
@@ -531,6 +538,11 @@ impl Core {
             return;
         };
         let kind = step.kind();
+        if kind == MoveStepKind::Release
+            && let Some(l) = self.moves.get_mut(&id)
+        {
+            l.release_sent = true;
+        }
         let order = MoveOrder {
             id,
             orb: orb.id,
@@ -602,6 +614,13 @@ impl Core {
                 _ => Ok(()),
             };
         }
+        let asks = |l: &Live| l.back.as_ref().is_some_and(|b| b.query == r.id);
+        if let Some(id) = self.moves.iter().find(|(_, l)| asks(l)).map(|(id, _)| *id) {
+            return match self.load(id).await?.filter(|(m, _)| m.source == from) {
+                Some((m, orb)) => self.source_answered(m, orb, r).await,
+                None => Ok(()),
+            };
+        }
         let Some((m, orb)) = self.load(r.id).await?.filter(|(m, _)| m.orb == r.orb) else {
             return self.stray_reported(from, r).await;
         };
@@ -640,16 +659,22 @@ impl Core {
             ) if at_target && recovered && !had_it && f.code == FailureCode::OperationConflict => {
                 self.row_outdated(m).await
             }
-            (Phase::Aborting, MoveStepKind::Unfence, Err(_))
+            (Phase::Aborting, MoveStepKind::Unfence, Err(f))
                 if at_source
-                    && r.held
-                        .as_ref()
-                        .is_some_and(|h| h.holding == Holding::Released) =>
+                    && (f.code == FailureCode::OrbDeleted
+                        || r.held
+                            .as_ref()
+                            .is_some_and(|h| h.holding == Holding::Released)) =>
             {
                 self.row_outdated(m).await
             }
             (Phase::Committed, MoveStepKind::Discard, Ok(_)) if at_target => {
-                self.revert_move(m, "an operator cancelled the move").await
+                let why = "an operator cancelled the move";
+                // The source had the orb when this was ordered.
+                match self.moves.get(&m.id).is_some_and(|l| l.cancelling) {
+                    true => self.revert_move(m, why).await,
+                    false => self.ask_source(&m, &orb, why, None, None).await,
+                }
             }
             (Phase::Committed, MoveStepKind::Discard | MoveStepKind::Activate, Err(_))
                 if at_target && had_it =>
@@ -663,6 +688,9 @@ impl Core {
                 };
                 if h.has_orb() {
                     self.catch_up(&orb, &h).await?;
+                    if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) {
+                        return Ok(());
+                    }
                     self.order(m.id, &orb, &m.source, MoveStep::Release { leftover: None });
                     return Ok(());
                 }
@@ -679,15 +707,6 @@ impl Core {
                     ..r
                 };
                 self.stray_reported(from, r).await
-            }
-            (_, MoveStepKind::Query, result)
-                if at_source
-                    && self
-                        .moves
-                        .get(&m.id)
-                        .is_some_and(|l| l.asked.is_some() || l.cancelling) =>
-            {
-                self.source_answered(m, orb, result, r.held).await
             }
             // Of another part it had in moving the orb, or what it says as it connects.
             (_, MoveStepKind::Query, Ok(_)) => Ok(()),
@@ -751,9 +770,12 @@ impl Core {
             (Phase::Committed, MoveStepKind::Activate, Err(f))
                 if at_target && f.code == FailureCode::OrbDeleted =>
             {
-                // It staged the orb before the commit: if that is not the last it knows of the
-                // orb, this database or its own is an old one.
-                let knows = r.held.as_ref().is_some_and(|h| h.move_id == Some(m.id));
+                // It staged the orb before the commit, and may have thrown it away for an
+                // operator since: if it knows neither, this database or its own is an old one.
+                let knows = r
+                    .held
+                    .as_ref()
+                    .is_some_and(|h| h.dropped || h.move_id == Some(m.id));
                 if recovered && !knows {
                     return self.row_outdated(m).await;
                 }
@@ -761,14 +783,16 @@ impl Core {
                 if let Some(h) = r.held.filter(|h| h.holding == Holding::Partial) {
                     self.note_stray(orb.id, &m.target, m.id, h.peer);
                 }
-                self.revert_move(m, &f.message).await
+                self.ask_source(&m, &orb, &f.message, None, None).await
             }
-            (Phase::Aborting, MoveStepKind::Unfence, Ok(_))
-            | (Phase::Releasing, MoveStepKind::Release, Ok(_))
-                if at_source =>
-            {
-                self.end_move(m).await
+            (Phase::Releasing, MoveStepKind::Release, result) if at_source => {
+                self.copy_released(orb.id, &from, &result);
+                match result {
+                    Ok(_) => self.end_move(m).await,
+                    Err(_) => Ok(()),
+                }
             }
+            (Phase::Aborting, MoveStepKind::Unfence, Ok(_)) if at_source => self.end_move(m).await,
             _ => Ok(()),
         }
     }
@@ -1044,6 +1068,7 @@ impl Core {
 
     /// The source has answered last: nothing is left to do.
     async fn end_move(&mut self, m: MoveRow) -> Result<()> {
+        self.stays(&m, "the move ended meanwhile");
         crate::crash_point!("coordinator::move::ending");
         let (id, orb) = (m.id, m.orb);
         let orb = self
@@ -1066,6 +1091,7 @@ impl Core {
     /// backup from before. The row says nothing any more; the orb's agent has to.
     async fn row_outdated(&mut self, m: MoveRow) -> Result<()> {
         tracing::warn!(move_id = %m.id, orb = %m.orb, phase = m.phase.as_str(), "what an agent has does not fit an unfinished move recorded here: an old database was put back");
+        self.stays(&m, "the move is not as recorded here");
         let id = m.id;
         self.db.call(move |c| forget_move(c, id)).await?;
         self.moves.remove(&id);
@@ -1079,18 +1105,20 @@ impl Core {
         let live = self.moves.get(&m.id);
         let recovered = live.is_none_or(|l| l.recovered);
         let cancelling = live.is_some_and(|l| l.cancelling);
+        if live.is_some_and(|l| l.back.is_some()) {
+            return Ok(());
+        }
         let (at, step) = match m.phase {
             Phase::Fencing | Phase::Copying if recovered => (&m.target, MoveStep::Discard),
             Phase::Fencing | Phase::Copying => return Ok(()),
             Phase::Aborting => (&m.source, MoveStep::Unfence),
-            // Nothing goes there while it is not certain that the source still has the orb.
-            Phase::Committed if cancelling => (&m.source, MoveStep::Query),
+            Phase::Committed if cancelling => (&m.target, MoveStep::Discard),
             Phase::Committed => (&m.target, MoveStep::Activate),
             Phase::Releasing => return self.drive_release(m, orb).await,
         };
         let host = self.move_host(at, orb);
-        if host.removed && cancelling {
-            return self.not_cancelled(m, &format!("{} was removed", name(at)));
+        if host.removed && m.phase == Phase::Committed && self.move_host(&m.source, orb).removed {
+            return self.end_move(m.clone()).await; // neither can say anything any more
         }
         if host.removed {
             // Whether the orb went there, and ran there, only the process that moved it knows:
@@ -1112,7 +1140,7 @@ impl Core {
                         .await
                 }
                 // No command for the orb has gone there.
-                Phase::Committed => self.revert_move_boxed(m.clone(), "it was removed").await,
+                Phase::Committed => self.ask_source(m, orb, "it was removed", None, None).await,
                 // Its fence went with it.
                 _ => self.end_move(m.clone()).await,
             };
@@ -1142,6 +1170,11 @@ impl Core {
         if let Some(l) = self.moves.get_mut(&m.id) {
             l.problem = None;
         }
+        // Each time before the target is told to throw its copy away.
+        if step.kind() == MoveStepKind::Discard && m.phase == Phase::Committed {
+            let why = "an operator cancelled the move";
+            return self.ask_source(m, orb, why, Some(false), None).await;
+        }
         let at = at.clone();
         self.order(m.id, orb, &at, step);
         Ok(())
@@ -1150,6 +1183,9 @@ impl Core {
     /// Asks the orb's agent whether it has the orb, before the source's copy goes. The copy
     /// is the orb itself again if that agent was removed and never sent a command.
     async fn drive_release(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
+        if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) {
+            return Ok(());
+        }
         let source = self.move_host(&m.source, orb);
         if source.removed {
             return self.end_move(m.clone()).await;
@@ -1158,17 +1194,14 @@ impl Core {
         let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
         let mut problem = None;
         if at.removed && !deleted {
-            let recovered = self.moves.get(&m.id).is_none_or(|l| l.recovered);
-            if !recovered
-                && orb.location == m.target
-                && m.generation == Some(orb.last_issued_generation)
-            {
+            if self.goes_back_itself(m, orb) {
                 let why = "it was removed before the orb was used there";
-                return self.revert_move_boxed(m.clone(), why).await;
+                return self.ask_source(m, orb, why, None, None).await;
             }
             problem = Some(format!(
                 "{} has the orb and was removed. The copy on {} is from before the orb moved \
-                 there; `orbd orb move <orb> --cancel --old-copy` goes back to it",
+                 there, and may be deleted already; `orbd orb move <orb> --cancel --old-copy` \
+                 goes back to it if it is still there",
                 name(&orb.location),
                 name(&m.source)
             ));
@@ -1207,14 +1240,6 @@ impl Core {
         Box::pin(async move { self.abort_move(&m, why).await })
     }
 
-    fn revert_move_boxed<'a>(
-        &'a mut self,
-        m: MoveRow,
-        why: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<()>> {
-        Box::pin(self.revert_move(m, why))
-    }
-
     /// A host connected, went away, started to shut down or was removed. A copy does not
     /// outlive either agent's session; every other phase goes on once the agent it waits
     /// for is back.
@@ -1249,6 +1274,9 @@ impl Core {
         }
         if let Some(l) = live {
             l.wait = RESEND;
+            if m.source == *at && l.back.is_some() {
+                self.stays(m, &format!("{} disconnected", name(at)));
+            }
         }
         match self.load(m.id).await? {
             Some((m, orb)) => self.drive_move(&m, &orb).await,
@@ -1268,12 +1296,6 @@ impl Core {
         for id in late {
             let m = "the target did not answer in time";
             self.answer(id, Err(GrpcStatus::unavailable(m)));
-        }
-        for l in self.moves.values_mut() {
-            if let Some(a) = l.asked.take_if(|a| a.since.elapsed() > CHECK_TIMEOUT) {
-                let m = "the agent it moved from does not say what it has: nothing was changed";
-                let _ = a.reply.send(Err(GrpcStatus::unavailable(m)));
-            }
         }
         let rows = self.db.call(|c| all_moves(c)).await.unwrap_or_else(|e| {
             tracing::error!(error = %format!("{e:#}"), "reading moves");
@@ -1296,6 +1318,10 @@ impl Core {
     }
 
     async fn tick_move(&mut self, m: &MoveRow) -> Result<()> {
+        let back = self.moves.get(&m.id).and_then(|l| l.back.as_ref());
+        if back.is_some_and(|b| b.since.elapsed() > CHECK_TIMEOUT) {
+            self.stays(m, &format!("{} does not say what it has", name(&m.source)));
+        }
         let (bytes, parts) = self
             .backend_of(&m.source)
             .map(|b| b.transfer_progress(m.id))
@@ -1505,23 +1531,17 @@ impl Core {
                      is lost"
                 ))
             }
-            // The copy to go back to may be gone.
-            _ if !self.move_host(&m.source, &orb).connected => refuse(format!(
-                "{from} is not connected to say that it still has its copy, and the one on {to} \
-                 may be the only other: nothing was changed"
-            )),
+            _ if self.moves.get(&m.id).is_none_or(|l| l.back.is_some()) => {
+                refuse("already being cancelled".into())
+            }
             _ => {
-                let Some(l) = self.moves.get_mut(&m.id).filter(|l| l.asked.is_none()) else {
-                    let _ = reply.send(refuse("already being cancelled".into()));
-                    return Ok(());
+                let why = match old_copy {
+                    true => "an operator chose the old copy",
+                    false => "an operator cancelled the move",
                 };
-                l.asked = Some(Asked {
-                    since: Instant::now(),
-                    old_copy,
-                    reply,
-                });
-                self.order(m.id, &orb, &m.source.clone(), MoveStep::Query);
-                return Ok(());
+                return self
+                    .ask_source(&m, &orb, why, Some(old_copy), Some(reply))
+                    .await;
             }
         };
         let _ = reply.send(r);
@@ -1536,72 +1556,123 @@ impl Core {
         host.removed || !host.connected || (old_copy && failing)
     }
 
-    /// The source of a move to be cancelled says what it has: only if that is the orb, set
-    /// aside for this move, the copy at the target may go, or be left behind.
-    async fn source_answered(
+    /// Whether the orb is to go back though its new agent took it over: that one was removed
+    /// and never sent a command, and the source not told to delete its copy. An earlier
+    /// process may have done either.
+    fn goes_back_itself(&self, m: &MoveRow, orb: &OrbRecord) -> bool {
+        let l = self.moves.get(&m.id);
+        l.is_some_and(|l| !l.recovered && !l.release_sent)
+            && orb.location == m.target
+            && self.move_host(&m.target, orb).removed
+            && m.generation == Some(orb.last_issued_generation)
+    }
+
+    /// The only way back once a move is committed: asks the source whether it still has the
+    /// orb, set aside for this move. What follows is up to [`Self::source_answered`].
+    async fn ask_source(
         &mut self,
-        m: MoveRow,
-        orb: OrbRecord,
-        result: std::result::Result<Fenced, CommandFailure>,
-        held: Option<Held>,
+        m: &MoveRow,
+        orb: &OrbRecord,
+        why: &str,
+        old_copy: Option<bool>,
+        reply: Option<MoveReply>,
     ) -> Result<()> {
+        let host = self.move_host(&m.source, orb);
+        let query = MoveId::generate();
+        let Some(l) = self.moves.get_mut(&m.id) else {
+            return Ok(());
+        };
+        (l.sent, l.problem) = (Some(Instant::now()), None);
+        l.back = Some(Back {
+            query,
+            since: Instant::now(),
+            why: why.to_owned(),
+            old_copy,
+            reply,
+        });
+        if !host.connected || host.support.is_none() {
+            let what = match host.removed {
+                true => "was removed",
+                false => "is not connected to say that it still has its copy",
+            };
+            self.stays(m, &format!("{} {what}", name(&m.source)));
+            return Ok(());
+        }
+        self.order(query, orb, &m.source, MoveStep::Query);
+        Ok(())
+    }
+
+    /// The source said what it has: the orb goes back, or not.
+    async fn source_answered(&mut self, m: MoveRow, orb: OrbRecord, r: MoveReport) -> Result<()> {
         let from = name(&m.source);
-        let has = match (result, held) {
+        let committed = m.phase == Phase::Committed;
+        let has = match (r.result, r.held.filter(|h| h.checked)) {
             (Err(f), _) => Err(f.message),
-            (_, Some(h)) if !h.checked => return Ok(()), // from its records alone
+            (_, None) => Err("does not say what it has".into()),
             (_, Some(h)) => {
                 let fenced = h.holding == Holding::Fenced && h.move_id == Some(m.id);
                 // Before the commit it may not have set it aside yet.
                 let early = matches!(m.phase, Phase::Fencing | Phase::Copying);
                 match fenced || (early && h.holding == Holding::Orb) {
                     true => Ok(()),
-                    false => Err(h.says()),
+                    false => {
+                        let old = self
+                            .moves
+                            .get(&m.id)
+                            .and_then(|l| l.back.as_ref()?.old_copy);
+                        let gone = old.is_none() || self.move_host(&m.target, &orb).removed;
+                        self.stays(&m, &format!("{from} {}", h.says()));
+                        // Neither has it: the row is of no more use.
+                        return match committed && gone {
+                            true => self.row_outdated(m).await,
+                            false => Ok(()),
+                        };
+                    }
                 }
             }
-            (_, None) => Err("does not say what it has".into()),
         };
         if let Err(why) = has {
-            return self.not_cancelled(&m, &format!("{from} {why}"));
-        }
-        let Some(l) = self.moves.get_mut(&m.id) else {
+            self.stays(&m, &format!("{from}: {why}"));
             return Ok(());
-        };
-        let Some(a) = l.asked.take() else {
-            // Cancelling: asked before each try.
-            if m.phase == Phase::Committed {
-                self.order(m.id, &orb, &m.target, MoveStep::Discard);
-            }
+        }
+        let Some(b) = self.moves.get_mut(&m.id).and_then(|l| l.back.take()) else {
             return Ok(());
         };
         let (id, to) = (m.id, name(&m.target));
-        if m.phase == Phase::Committed && !self.silent(&m, &orb, a.old_copy) {
-            let status = GrpcStatus::aborted("an operator cancelled the move");
-            self.answer(id, Err(status));
-            if let Some(l) = self.moves.get_mut(&id) {
-                l.enter();
-                (l.cancelling, l.reply) = (true, Some(a.reply));
+        if let Some(old_copy) = b.old_copy
+            && committed
+            && !self.silent(&m, &orb, old_copy)
+        {
+            if let Some(reply) = b.reply {
+                let status = GrpcStatus::aborted("an operator cancelled the move");
+                self.answer(id, Err(status));
+                if let Some(l) = self.moves.get_mut(&id) {
+                    l.enter();
+                    (l.cancelling, l.reply) = (true, Some(reply));
+                }
             }
             self.order(id, &orb, &m.target, MoveStep::Discard);
             return Ok(());
         }
-        // As it is now: the move may have gone on, or an agent come or gone, since the order.
-        let back = a.old_copy
-            && match m.phase {
-                Phase::Fencing | Phase::Copying | Phase::Committed => self.silent(&m, &orb, true),
-                Phase::Releasing => self.move_host(&orb.location, &orb).removed,
-                Phase::Aborting => false,
-            };
+        // As it is now: the move may have gone on, or an agent come or gone, since.
+        let back = match (m.phase, b.old_copy) {
+            (Phase::Aborting, _) | (_, Some(false)) => false,
+            (Phase::Releasing, Some(true)) => self.move_host(&orb.location, &orb).removed,
+            (_, Some(true)) => self.silent(&m, &orb, true),
+            (Phase::Releasing, None) => self.goes_back_itself(&m, &orb),
+            (_, None) => committed,
+        };
         if !back {
-            let m = "the move went on, or its agents changed, meanwhile: nothing was changed";
-            let _ = a.reply.send(Err(GrpcStatus::failed_precondition(m)));
+            if let Some(reply) = b.reply {
+                let m = "the move went on, or its agents changed, meanwhile: nothing was changed";
+                let _ = reply.send(Err(GrpcStatus::failed_precondition(m)));
+            }
             return Ok(());
         }
-        let why = "an operator chose the old copy";
-        tracing::warn!(move_id = %id, orb = %orb.id, "{why}");
-        match m.phase {
-            Phase::Fencing | Phase::Copying => self.abort_move(&m, why).await?,
-            Phase::Committed => self.revert_move(m, why).await?,
-            _ => {
+        match (m.phase, b.old_copy) {
+            (Phase::Fencing | Phase::Copying, _) => self.abort_move(&m, &b.why).await?,
+            (Phase::Releasing, Some(_)) => {
+                tracing::warn!(move_id = %id, orb = %orb.id, "an operator chose the copy from before the orb ran on a removed host");
                 self.db.call(move |c| revert(c, id, true)).await?;
                 if let Some(l) = self.moves.get_mut(&id) {
                     l.enter();
@@ -1610,31 +1681,43 @@ impl Core {
                     self.drive_move(&m, &orb).await?;
                 }
             }
+            _ => self.revert_move(m, &b.why).await?,
         }
-        let lost = format!("what the orb did on {to}, if it ran there, is lost");
-        let _ = a
-            .reply
-            .send(Ok(format!("back to the copy on {from}; {lost}")));
+        if let Some(reply) = b.reply {
+            let lost = format!("what the orb did on {to}, if it ran there, is lost");
+            let _ = reply.send(Ok(format!("back to the copy on {from}; {lost}")));
+        }
         Ok(())
     }
 
-    /// The move `m` goes on: the source does not have what it would go back to.
-    fn not_cancelled(&mut self, m: &MoveRow, why: &str) -> Result<()> {
+    /// The way back is dropped: the source does not have what the orb would go back to, or
+    /// does not say so.
+    fn stays(&mut self, m: &MoveRow, why: &str) {
         let to = name(&m.target);
-        tracing::warn!(move_id = %m.id, orb = %m.orb, reason = %why, "a move is not cancelled");
+        tracing::warn!(move_id = %m.id, orb = %m.orb, reason = %why, "an orb does not go back to its old host");
+        let Some(l) = self.moves.get_mut(&m.id) else {
+            return;
+        };
+        let Some(b) = l.back.take() else {
+            return;
+        };
         let status = GrpcStatus::failed_precondition(format!(
             "not cancelled: {why}. The copy on {to} may be the only one; nothing was changed"
         ));
-        let Some(l) = self.moves.get_mut(&m.id) else {
-            return Ok(());
-        };
-        if let Some(a) = l.asked.take() {
-            let _ = a.reply.send(Err(status));
-        } else if std::mem::take(&mut l.cancelling) {
-            l.enter();
-            self.answer(m.id, Err(status));
+        match (b.reply, b.old_copy) {
+            (Some(reply), _) => {
+                let _ = reply.send(Err(status));
+            }
+            (None, Some(_)) => {
+                l.enter();
+                l.cancelling = false;
+                self.answer(m.id, Err(status));
+            }
+            (None, None) => {
+                l.wait = (l.wait * 2).min(RESEND_MAX);
+                l.problem = Some(format!("{to}: {}; to go back, {why}", b.why));
+            }
         }
-        Ok(())
     }
 
     /// Answers whoever asked for the move; a check without a row ends with it.

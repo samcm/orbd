@@ -151,6 +151,8 @@ pub struct Held {
     pub state: Option<OrbState>,
     /// Whether the orb came there by the move it was asked about.
     pub took: bool,
+    /// Whether it threw away what it got by that move.
+    pub dropped: bool,
     /// It looked at its files too, for this answer.
     pub checked: bool,
     /// When the orb last did something there; 0 if not known.
@@ -166,6 +168,7 @@ impl Held {
             generation: 0,
             state: None,
             took: false,
+            dropped: false,
             checked: false,
             last_used_ms: 0,
         }
@@ -187,8 +190,10 @@ pub enum Holding {
     Staged,
     /// Nothing: the orb went to `peer`.
     Released,
-    /// Its records and its files do not agree.
+    /// Files that its records do not explain.
     Unclear,
+    /// A record of the orb, but not its disk.
+    NoDisk,
 }
 
 /// What a fenced source says of the orb (zero in the answers to other steps).

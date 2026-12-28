@@ -1033,7 +1033,7 @@ pub async fn moves_of_agent(socket: &Path, agent: &str) -> Result<Vec<String>, C
                 format!("its move from {from} to {to} is given up{restarted}")
             }
             "committed" if to == agent => {
-                format!("it goes back to {from}, which still has it{restarted}")
+                format!("it goes back to {from}, if that says that it still has it{restarted}")
             }
             "committed" if from == agent => format!(
                 "it is moving to {to}, which has not taken it over yet; the copy here, the only \
@@ -1041,7 +1041,7 @@ pub async fn moves_of_agent(socket: &Path, agent: &str) -> Result<Vec<String>, C
             ),
             "aborting" if from == agent => "it was to stay on this agent, and is lost".into(),
             "releasing" if here => format!(
-                "it is on this agent; {from} still has a copy from before the move, which it goes back to if the orb was not used, and the coordinator not restarted, since (else `orbd orb move <id> --cancel --old-copy`)"
+                "it is on this agent; {from} may still have a copy from before the move, or have deleted it already. If the orb was not used, {from} not told to delete the copy, and the coordinator not restarted since, it goes back to that by itself; else `orbd orb move <id> --cancel --old-copy` does, if the copy is still there"
             ),
             "releasing" if from == agent => {
                 format!("it is on {to}; the old copy here is left behind")

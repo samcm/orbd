@@ -298,13 +298,12 @@ async fn query(sh: &Shared, id: MoveId, orb: OrbId) -> Result<Held, CommandFailu
         return Ok(held);
     }
     let found = files_of(sh, orb, definition.as_ref()).await?;
-    let fits = match held.holding {
-        Holding::Orb | Holding::Fenced => found == Found::Disk,
-        _ => found == Found::Nothing,
+    held.holding = match held.holding {
+        Holding::Orb | Holding::Fenced if found != Found::Disk => Holding::NoDisk,
+        Holding::Orb | Holding::Fenced => held.holding,
+        _ if found != Found::Nothing => Holding::Unclear,
+        _ => held.holding,
     };
-    if !fits {
-        held.holding = Holding::Unclear;
-    }
     held.checked = true;
     Ok(held)
 }
@@ -476,15 +475,17 @@ pub(super) async fn handle(sh: &Arc<Shared>, m: pb::MoveOrder) -> anyhow::Result
                 report(&sh, o.id, o.orb, MoveStepKind::Check, r).await;
             });
         }
-        // Not on the actor, where it would wait for whatever the orb is doing.
+        // Not on the actor, where it would wait for whatever the orb is doing. But that this
+        // agent has a copy set aside is said behind any order to delete it.
         MoveStep::Query => {
             let sh = sh.clone();
             tokio::spawn(async move {
-                let (held, r) = match query(&sh, o.id, o.orb).await {
-                    Ok(h) => (Some(h), Ok(Fenced::default())),
-                    Err(e) => (None, Err(e)),
-                };
-                send_report(&sh, o.id, o.orb, MoveStepKind::Query, r, held);
+                let orb = o.orb;
+                let held = sh.db.call(move |c| db::held(c, orb, None)).await;
+                match held.is_ok_and(|h| h.holding == Holding::Fenced) {
+                    true => executor::enqueue_work(&sh, orb, executor::Work::Move(Box::new(o))),
+                    false => answer_query(&sh, &o).await,
+                }
             });
         }
         MoveStep::Export => start_export(sh, &o).await?,
@@ -521,11 +522,18 @@ pub(super) async fn run(sh: &Arc<Shared>, o: &MoveOrder) {
         MoveStep::Release { leftover } => release(sh, o, leftover.as_deref()).await,
         MoveStep::Activate => activate(sh, o).await,
         MoveStep::Discard => discard(sh, o).await,
-        MoveStep::Check { .. } | MoveStep::Export | MoveStep::Import(_) | MoveStep::Query => {
-            return;
-        }
+        MoveStep::Query => return answer_query(sh, o).await,
+        MoveStep::Check { .. } | MoveStep::Export | MoveStep::Import(_) => return,
     };
     report(sh, o.id, o.orb, o.step.kind(), r).await;
+}
+
+async fn answer_query(sh: &Shared, o: &MoveOrder) {
+    let (held, r) = match query(sh, o.id, o.orb).await {
+        Ok(h) => (Some(h), Ok(Fenced::default())),
+        Err(e) => (None, Err(e)),
+    };
+    send_report(sh, o.id, o.orb, MoveStepKind::Query, r, held);
 }
 
 async fn row(sh: &Shared, id: MoveId) -> Result<Option<MoveRow>, CommandFailure> {
@@ -695,7 +703,16 @@ async fn unfence(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
             .map_err(failed)?,
     }
     crate::crash_point!("agent::move::unfenced");
-    Ok(Fenced::default())
+    // The coordinator takes this for the orb being here.
+    let definition = sh
+        .db
+        .call(move |c| db::get_orb_definition(c, orb))
+        .await
+        .map_err(failed)?;
+    match files_of(sh, orb, definition.as_ref()).await? {
+        Found::Disk => Ok(Fenced::default()),
+        _ => refuse(FailureCode::OrbDeleted, "the orb's disk is not here"),
+    }
 }
 
 async fn release(sh: &Arc<Shared>, o: &MoveOrder, leftover: Option<&str>) -> Answer {

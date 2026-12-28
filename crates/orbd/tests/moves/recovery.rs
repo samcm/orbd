@@ -323,7 +323,7 @@ fn the_last_copy_outlives_a_removed_target() {
         let removed = c.admin(&["agent", "remove", B]);
         assert_ok(&removed, "agent remove");
         assert!(
-            removed.stderr.contains("amp-1") && removed.stderr.contains("still has a copy"),
+            removed.stderr.contains("amp-1") && removed.stderr.contains("may still have a copy"),
             "{}",
             removed.stderr
         );
