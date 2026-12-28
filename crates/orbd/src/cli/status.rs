@@ -275,6 +275,10 @@ impl Default for Thresholds {
 }
 
 /// Everything wrong with the fleet, worst first.
+/// A move this old is worth a look, and one that cannot go on earlier.
+const MOVE_TAKES_LONG: Duration = Duration::from_secs(600);
+const MOVE_WAITS: Duration = Duration::from_secs(60);
+
 pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64) -> Vec<Problem> {
     let mut out = Vec::new();
     let idle_ms = t.idle.as_millis() as u64;
@@ -286,6 +290,58 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             && o.failures_since_success == 0
             && now.saturating_sub(o.last_active_unix_ms) < idle_ms
     };
+    for o in orbs {
+        let (id, host) = (o.amp_orb_id.as_str(), o.host());
+        let Some(m) = &o.r#move else { continue };
+        let old = m.phase.is_some() && m.age(now) > MOVE_TAKES_LONG;
+        // An agent that restarts is back sooner.
+        let stuck = m.phase.is_none() || m.age(now) > MOVE_WAITS;
+        if let Some(why) = m.problem.as_ref().filter(|_| stuck) {
+            out.push(
+                Problem::new(
+                    Severity::Error,
+                    "orb_move_stuck",
+                    match &m.phase {
+                        Some(p) => format!(
+                            "{id}: its move has been {p} for {}: {why}",
+                            age(m.age(now).as_millis() as u64)
+                        ),
+                        None => format!("{id} gets no commands: {why}"),
+                    },
+                )
+                .agent(host)
+                .orbs([id])
+                .hint(format!("`orbd orb show {id}`")),
+            );
+        } else if old {
+            out.push(
+                Problem::new(
+                    Severity::Warning,
+                    "orb_move_slow",
+                    format!("{id}: moving {}", m.line(now)),
+                )
+                .agent(host)
+                .orbs([id])
+                .hint(format!(
+                    "`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"
+                )),
+            );
+        }
+        for at in o.stray_copies() {
+            out.push(
+                Problem::new(
+                    Severity::Warning,
+                    "orb_copy",
+                    format!("{id} is on {host}; {at} also has a copy of it, which is never used"),
+                )
+                .agent(at)
+                .orbs([id])
+                .hint(format!(
+                    "see that the orb on {host} is the one you want, then delete the other: `orbd orb delete-copy {id} --on {at}` (it asks {host} first)"
+                )),
+            );
+        }
+    }
     for a in agents.iter().filter(|a| a.state != "removed") {
         let id = a.agent_id.as_str();
         let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == id).collect();
@@ -732,6 +788,7 @@ mod tests {
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
             moving_to: None,
+            r#move: None,
             backend_id: None,
             overflow_agent: false,
             orb_type: "4vcpu-8gb".into(),
@@ -899,5 +956,74 @@ mod tests {
         let undriven = got.iter().find(|p| p.kind == "orb_undriven").unwrap();
         assert!(undriven.message.contains("for 2d"), "{}", undriven.message);
         assert!(undriven.hint.as_ref().unwrap().contains("delete --force"));
+    }
+
+    /// Moves that wait, and copies left somewhere: which of them is the orb, and how the
+    /// other goes.
+    #[test]
+    fn stuck_moves_and_copies_are_problems() {
+        use crate::cli::orbs::{CopyJson, MoveJson};
+        let with = |m: MoveJson| {
+            let mut o = orb("amp-1", "agent-a", "asleep", NOW - 1000, NOW - 1000);
+            o.r#move = Some(m);
+            problems(&[], &[o], Thresholds::default(), NOW)
+        };
+        let base = |phase: Option<&str>, secs: u64| MoveJson {
+            phase: phase.map(Into::into),
+            from: Some("agent-a".into()),
+            to: Some("agent-b".into()),
+            bytes: G,
+            total_bytes: 4 * G,
+            began_unix_ms: NOW - secs * 1000,
+            last_error: None,
+            next_try_unix_ms: None,
+            problem: None,
+            copies: vec![],
+        };
+        assert!(with(base(Some("copying"), 60)).is_empty(), "just moving");
+        let p = with(MoveJson {
+            last_error: Some("agent-b: disk full".into()),
+            next_try_unix_ms: Some(NOW + 30_000),
+            ..base(Some("committed"), 3600)
+        });
+        assert_eq!((p.len(), p[0].kind), (1, "orb_move_slow"));
+        for part in ["waiting for agent-b", "disk full", "next try in 30s"] {
+            assert!(p[0].message.contains(part), "{}", p[0].message);
+        }
+        assert!(p[0].hint.as_ref().unwrap().contains("--cancel"));
+        // Refused commands are worth saying at once.
+        let p = with(MoveJson {
+            problem: Some("agent-b is not connected".into()),
+            ..base(None, 1)
+        });
+        assert_eq!((p.len(), p[0].kind), (1, "orb_move_stuck"));
+        assert!(p[0].message.contains("gets no commands"));
+        for (secs, shown) in [(30, 0), (90, 1)] {
+            let p = with(MoveJson {
+                problem: Some("agent-b is not connected".into()),
+                ..base(Some("releasing"), secs)
+            });
+            assert_eq!(p.len(), shown);
+        }
+        let copy = |stray| MoveJson {
+            copies: vec![CopyJson {
+                agent_id: "agent-b".into(),
+                what: "a copy".into(),
+                stray,
+            }],
+            ..base(None, 1)
+        };
+        assert!(with(copy(false)).is_empty(), "goes by itself");
+        let p = with(copy(true));
+        assert_eq!((p.len(), p[0].kind), (1, "orb_copy"));
+        assert!(
+            p[0].message
+                .starts_with("amp-1 is on agent-a; agent-b also")
+        );
+        let hint = p[0].hint.as_ref().unwrap();
+        assert!(
+            hint.contains("`orbd orb delete-copy amp-1 --on agent-b`"),
+            "{hint}"
+        );
     }
 }

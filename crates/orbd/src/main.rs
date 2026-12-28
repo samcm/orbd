@@ -197,12 +197,34 @@ enum OrbCommand {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
         orb: String,
         /// The agent to move it to (`orbd agent list`).
-        #[arg(long, value_name = "AGENT")]
-        to: String,
+        #[arg(long, value_name = "AGENT", required_unless_present = "cancel")]
+        to: Option<String>,
         /// Move it even if its memory checkpoint cannot move along: its processes are
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
+        /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
+        /// where it is; after, it goes back once the new agent has confirmed that it threw
+        /// its copy away. Refused once the orb is there.
+        #[arg(long, conflicts_with_all = ["to", "lose_processes"])]
+        cancel: bool,
+        /// With `--cancel`, when the agent the orb moved to was removed after the orb ran
+        /// there: go back to the old agent's copy. What the orb did since is lost.
+        #[arg(long, requires = "cancel")]
+        old_copy: bool,
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
+    /// Delete a copy of an orb on another agent than the orb's (`orbd status` names them:
+    /// an agent whose state was restored from a backup can still have an orb that moved
+    /// away). Refused unless the orb's own agent confirms that it has the orb.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    DeleteCopy {
+        /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
+        orb: String,
+        /// The agent with the copy to delete.
+        #[arg(long, value_name = "AGENT")]
+        on: String,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -280,6 +302,14 @@ struct AgentArgs {
     /// archives [default: 24].
     #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
     archive_after_hours: Option<u64>,
+    /// MiB/s that moves of orbs to and from this agent take of its network, together. 0: no
+    /// limit [default: 80, two thirds of a 1 Gb/s link].
+    #[arg(long, env = "ORBD_MOVE_MIB_S")]
+    move_mib_s: Option<u32>,
+    /// Memory of orbs moved here asleep: `accept` or `refuse` it. An orb whose memory is
+    /// refused moves only with --lose-processes.
+    #[arg(long, env = "ORBD_MOVE_MEMORY", value_enum, default_value_t)]
+    move_memory: orbd::config::agent::MoveMemory,
     /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
     /// fill the host's connection table for the others. 0: no limit [default: 8192].
     #[arg(long, env = "ORBD_ORB_MAX_CONNECTIONS")]
@@ -492,7 +522,16 @@ fn main() -> anyhow::Result<()> {
                     coordinator,
                 }),
             ..
-        } => rt.block_on(admin::cli_remove(&admin_socket(&coordinator)?, &agent_id)),
+        } => rt.block_on(async {
+            let socket = admin_socket(&coordinator)?;
+            for l in orbd::cli::orbs::moves_of_agent(&socket, &agent_id)
+                .await
+                .unwrap_or_default()
+            {
+                eprintln!("{l}");
+            }
+            admin::cli_remove(&socket, &agent_id).await
+        }),
         Command::Status {
             check,
             idle_days,
@@ -542,16 +581,20 @@ fn main() -> anyhow::Result<()> {
             orb,
             to,
             lose_processes,
+            cancel: _,
+            old_copy,
             op,
         }) => run_cli(&rt, op.json, async {
-            orbd::cli::orbs::move_to(
-                &socket(&op.coordinator)?,
-                &orb,
-                &to,
-                lose_processes,
-                op.json,
-            )
-            .await
+            let socket = socket(&op.coordinator)?;
+            match to {
+                Some(to) => {
+                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose_processes, op.json).await
+                }
+                None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
+            }
+        }),
+        Command::Orb(OrbCommand::DeleteCopy { orb, on, op }) => run_cli(&rt, op.json, async {
+            orbd::cli::orbs::delete_copy(&socket(&op.coordinator)?, &orb, &on, op.json).await
         }),
         Command::Orb(OrbCommand::Delete {
             orb,
@@ -612,6 +655,8 @@ fn main() -> anyhow::Result<()> {
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
             s.archive_after =
                 orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
+            s.move_rate = orbd::config::agent::AgentSection::move_rate_mib(a.move_mib_s);
+            s.move_memory = a.move_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,
                 a.orb_network_mib_s,
