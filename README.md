@@ -609,17 +609,29 @@ type the spawn names, with that type's size, architecture and egress and a fresh
 whichever agent has room, which need not be the old one's. The old orb's room is free by
 then.
 
-**Only Git work moves.** By Amp's docs, Amp restores no changes when they are over 50 MB
-in total, skips a changed file over 16 MB, and brings unpushed commits back as
-uncommitted edits. It never saves `.amp/in/orb-backup/` from a self-hosted orb. That
-folder, files Git ignores, installed packages, anything outside the repository and
-running processes are gone with the old orb.
+**Only Git work moves.** By Amp's docs (the page above and
+[Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup)), Amp
+restores no changes when they are over 50 MB in total, skips a changed file over 16 MB,
+and brings unpushed commits back as uncommitted edits on the default branch. A thread with
+No Project has no Git changes to restore. Amp never saves `.amp/in/orb-backup/` from a
+self-hosted orb. That folder, files Git ignores, installed packages, anything outside the
+repository and running processes are gone with the old orb.
 
-The new orb starts only once the old one is deleted: a spawn that arrives during the
-delete waits for it, and one that arrives after a failed delete deletes the old orb first
-(the spawn fails if that fails too; the next one tries again). While the old orb's agent
-is down orbd refuses both jobs and keeps the orb: once the agent is back, a spawn with no
-new delete before it wakes that orb as it was.
+The new orb starts only once the old one is deleted, and a spawn that arrives during the
+delete waits for it. When a delete fails, what the thread's next message does depends on
+who asked for that delete:
+
+- **Amp, and the orb was not paused since:** the spawn deletes the old orb first, files and
+  all, then starts the new one. It tries once; if that fails too, the spawn fails and the
+  next message tries again.
+- **Anything else** (it was paused since, so it may hold newer work; the delete came from
+  `orbd orb delete` or the idle TTL; or an older orbd did not record who asked): orbd
+  refuses the spawn and keeps the orb and its disk, until `orbd orb delete --force <id>`.
+
+`orbd orb show <id>` says which of the two it is and why the delete failed. If the old
+orb's agent is already down when the delete arrives, orbd refuses it and nothing is
+deleted: once the agent is back, the next spawn wakes that orb as it was. If the agent
+goes away after that, the delete has started, and the rules above apply.
 
 ### Host storage
 
