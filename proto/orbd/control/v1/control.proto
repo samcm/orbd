@@ -1058,7 +1058,7 @@ message DeleteOrbRequest {
   uint64 min_asleep_secs = 2;
   // Delete whatever the orb's state; min_asleep_secs is ignored.
   bool force = 3;
-  // With force, for an orb that its agent moved on to one that is gone: also while agents
+  // With force, for an orb that its agent moved on to another: also while agents
   // that may have it cannot be asked.
   bool give_up = 4;
 }

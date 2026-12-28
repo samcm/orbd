@@ -554,8 +554,9 @@ and before you remove an agent: each says what it has as it connects.
   which the orb left there: that may be the only copy.
 - An orb whose agent has nothing of it any more is not started on an empty disk. If no other
   agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over. So
-  does `orbd orb delete --force` if its agent says that it moved the orb to one that was removed,
-  once every other agent has said that it does not have it. `--give-up` with it goes ahead though
+  does `orbd orb delete --force` if its agent says that it moved the orb to another, once every
+  other agent that is not removed has said that it does not have it, or that it deleted it.
+  `--give-up` with it goes ahead though
   some of them cannot be asked, or the one it went to is not known in this database: if one of
   them has the orb, it may still run there.
 - `orbd status` says that the coordinator's database is from a backup, if agents know of a later
@@ -568,9 +569,11 @@ and before you remove an agent: each says what it has as it connects.
   ahead before. `orbd status` names them. If no other coordinator runs, `orbd agent take-over`,
   then a restart of the coordinator, has them accept it. orbd does not do so by itself, as two
   running coordinators would then take the agents from each other in turn. An epoch more than a
-  year ahead is not a clock's: `take-over` leaves such an agent out, whose own record is wrong.
-  To correct it, stop the agent and run `sqlite3 agent.sqlite "UPDATE meta SET value = '0' WHERE
-  key = 'controller_epoch'"` in its state directory.
+  year ahead is not a clock's: `take-over` leaves such an agent out. Its own record is wrong, or
+  the clock of the coordinator's host is wrong. Check that clock first; if it was far behind,
+  set it right and restart the coordinator. Only otherwise correct the agent's record: stop the
+  agent and run `sqlite3 agent.sqlite "UPDATE meta SET value = '0' WHERE key =
+  'controller_epoch'"` in its state directory.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
   after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`

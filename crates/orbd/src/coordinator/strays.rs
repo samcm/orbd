@@ -344,7 +344,7 @@ fn delete(location: &Location, o: &Order, held: &Answers) -> std::result::Result
     Ok(MoveStep::Release { leftover: Some(at) })
 }
 
-/// An orb that went to an agent which is gone.
+/// An orb that went to another agent, none of which is known to have it.
 struct Gone {
     peer: String,
     /// Why it is not certain that nobody has it.
@@ -353,11 +353,23 @@ struct Gone {
     ask: Vec<Location>,
 }
 
+/// Why an agent that did not say whether it has an orb may have it; None if it cannot. `to`: the
+/// orb went to that one.
+fn unsaid(reach: Reach, to: bool) -> Option<&'static str> {
+    match reach {
+        Reach::Removed => None,
+        Reach::Unfit if !to => None,
+        Reach::Unfit => Some("does not run orbs of this type now, so it cannot say if it has it"),
+        Reach::Here => Some("has not said yet whether it has it"),
+        Reach::Old => Some("runs an orbd too old to say whether it has it"),
+        Reach::Away => Some("is not connected, and may have it"),
+    }
+}
+
 impl Gone {
     fn refusal(&self) -> String {
         format!(
-            "it went to {}, which is not there any more, but {}. If none of them has it, or it \
-             does not matter, `orbd orb delete --force --give-up <orb>` lets its thread start over",
+            "it went to {}, but {}. If no agent has it, or it does not matter, `orbd orb delete --force --give-up <orb>` lets its thread start over",
             self.peer,
             self.why_not.join(", and ")
         )
@@ -386,9 +398,9 @@ impl Core {
         own.is_some_and(Held::is_lost)
     }
 
-    /// Whether the agent that the orb went to, by its own agent's word, is gone, or not known
-    /// here: then only a delete makes sense. None while that one is only away, or another
-    /// agent has something of the orb.
+    /// Where the orb went by its own agent's word, if no agent says that it has something of it:
+    /// then only a delete makes sense. With who has yet to say so; one that is gone for good
+    /// cannot, and one that deleted the orb on command has.
     fn went_with(&self, orb: &OrbRecord) -> Option<Gone> {
         let held = &self.strays.get(&orb.id)?.held;
         let own = held.get(&orb.location)?;
@@ -396,17 +408,14 @@ impl Core {
         let target = &orb.spec.template.target;
         let backend = self.backend_of(&peer)?;
         let host = backend.move_host(&peer, target);
+        let over = |h: &Held| matches!(h.holding, Holding::Released | Holding::Deleted);
         let elsewhere = held
             .iter()
-            .any(|(at, h)| *at != orb.location && !h.is_lost() && h.holding != Holding::Released);
-        if !own.checked
-            || own.holding != Holding::Released
-            || host.as_ref().is_some_and(|h| !h.removed)
-            || elsewhere
-        {
+            .any(|(at, h)| *at != orb.location && !h.is_lost() && !over(h));
+        if !own.checked || own.holding != Holding::Released || elsewhere {
             return None;
         }
-        let peer = name(&peer);
+        let (to, peer) = (peer.clone(), name(&peer));
         let mut why_not = Vec::new();
         if host.is_none() {
             why_not.push(format!(
@@ -420,17 +429,13 @@ impl Core {
         for (at, h) in hosts {
             let answered = held.get(&at).is_some_and(|h| h.checked);
             let reach = Reach::of(&h);
-            if at == orb.location || answered || matches!(reach, Reach::Removed | Reach::Unfit) {
+            let Some(why) = unsaid(reach, at == to) else {
+                continue;
+            };
+            if at == orb.location || answered {
                 continue;
             }
-            why_not.push(match reach {
-                Reach::Here => format!("{} has not said yet whether it has it", name(&at)),
-                Reach::Old => format!(
-                    "{} runs an orbd too old to say whether it has it",
-                    name(&at)
-                ),
-                _ => format!("{} is not connected, and may have it", name(&at)),
-            });
+            why_not.push(format!("{} {why}", name(&at)));
             if reach == Reach::Here {
                 ask.push(at);
             }
@@ -438,8 +443,8 @@ impl Core {
         Some(Gone { peer, why_not, ask })
     }
 
-    /// An operator's delete of an orb that went to an agent which is gone: its own agent has
-    /// nothing to delete, and would refuse. Returns that agent. `give_up`: also if agents that
+    /// An operator's delete of an orb that went to another agent and is not there any more: its
+    /// own agent has nothing to delete, and would refuse. Returns that agent. `give_up`: also if agents that
     /// may have the orb cannot be asked.
     pub(super) async fn delete_gone(
         &mut self,
@@ -447,11 +452,13 @@ impl Core {
         give_up: bool,
     ) -> Result<Option<String>> {
         let gone = self.went_with(orb);
-        let Some(g) = gone.filter(|g| give_up || g.why_not.is_empty()) else {
+        // One that can be asked is waited for in any case.
+        let sure = |g: &Gone| g.why_not.is_empty() || (give_up && g.ask.is_empty());
+        let Some(g) = gone.filter(sure) else {
             return Ok(None);
         };
         let id = orb.id;
-        tracing::warn!(orb = %id, peer = %g.peer, not_certain = ?g.why_not, "an operator gives up an orb that went to an agent which is gone");
+        tracing::warn!(orb = %id, peer = %g.peer, not_certain = ?g.why_not, "an operator gives up an orb that its agent moved on");
         self.db
             .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
             .await?;
@@ -1170,6 +1177,16 @@ mod tests {
             assert!(e.contains(why) && e.contains("--force"), "{e}");
             assert!(try_it(true, hosts, &said).is_ok());
         }
+    }
+
+    /// Without a word from it, the agent that an orb went to may have it, whatever it runs now.
+    #[test]
+    fn an_agent_that_did_not_say_may_have_the_orb() {
+        for reach in [Reach::Here, Reach::Away, Reach::Old, Reach::Unfit] {
+            assert!(unsaid(reach, true).is_some(), "{reach:?}");
+            assert_eq!(unsaid(reach, false).is_none(), reach == Reach::Unfit);
+        }
+        assert!(unsaid(Reach::Removed, true).is_none());
     }
 
     /// An agent that has no use for such orbs counts only if it has listed this one.

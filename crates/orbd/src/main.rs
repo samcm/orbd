@@ -284,7 +284,7 @@ enum OrbCommand {
         /// is interrupted.
         #[arg(long, conflicts_with = "min_asleep_mins")]
         force: bool,
-        /// With --force, for an orb that its agent moved on to one that is gone, by its own
+        /// With --force, for an orb that its agent moved on to another, by its own
         /// word: also while agents that may have it are away, or not known here. If one of
         /// them has it, that copy is given up, and may still run.
         #[arg(long, requires = "force")]

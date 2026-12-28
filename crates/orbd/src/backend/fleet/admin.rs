@@ -143,7 +143,7 @@ impl Admin for AdminService {
                 true => "no agent refuses this coordinator: nothing was changed".into(),
                 false => format!(
                     "nothing was changed: {} for an epoch that no coordinator's clock can have \
-                     given; the agent's own record is wrong (README, \"Restored backups\")",
+                     given: the agent's own record is wrong, or this host's clock is (README, \"Restored backups\")",
                     match wrong.len() {
                         1 => format!("only {} refuses this coordinator,", wrong[0]),
                         _ => format!("{} refuse this coordinator, each", wrong.join(", ")),
@@ -242,7 +242,8 @@ pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
     );
     if !r.implausible_agent_ids.is_empty() {
         out += &format!(
-            ". Still not: {}, with an epoch that no coordinator's clock can have given",
+            ". Still not: {}, with an epoch that no coordinator's clock can have given, or this host's \
+             clock is wrong",
             r.implausible_agent_ids.join(", ")
         );
     }

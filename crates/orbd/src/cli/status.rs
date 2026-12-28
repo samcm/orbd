@@ -409,12 +409,13 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                     "agent_refuses",
                     format!(
                         "{id} refuses this coordinator for a higher epoch ({seen}) that no \
-                         coordinator's clock can have given: its own record is wrong"
+                         coordinator's clock can have given: its own record is wrong, or this \
+                         host's clock is wrong"
                     ),
                 )
                 .agent(id)
                 .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
-                .hint("`orbd agent take-over` leaves it out; README, \"Restored backups\", says how to correct it".into()),
+                .hint("`orbd agent take-over` leaves it out; README, \"Restored backups\", says what to do".into()),
             );
             continue;
         }

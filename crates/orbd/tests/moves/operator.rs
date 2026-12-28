@@ -273,6 +273,74 @@ fn an_orb_that_another_agent_may_have_is_not_given_up() {
     });
 }
 
+/// Amp deleted the orb where it went, after the backup: nobody has it, and all say so.
+#[test]
+fn an_orb_deleted_where_it_went_can_be_given_up() {
+    each(&[false, true], |&third| {
+        let mut c = asleep_on_a_with(Cluster::new(&[A, B, C], 4), "", "");
+        if third {
+            c.start_agent(C, "");
+            c.wait_connected(3);
+        }
+        let id = c.orb_id("amp-1");
+        let old = backup(&c, "coordinator");
+        for to in &[B, C][..1 + usize::from(third)] {
+            assert_ok(&move_to(&c, to, &[]), "move");
+            settle(&c, "moved");
+        }
+        assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+        if third {
+            c.kill_agent(B);
+        }
+        set_back(&mut c, &old, 2);
+        refused(&c);
+        if third {
+            assert_ok(&remove(&c, B, &["--force"]), "remove B");
+        }
+        wait_show(&c, "`orbd orb delete --force <orb>` lets");
+        assert_ok(&c.admin(&DELETE[..4]), "delete");
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        assert_ne!(c.orb_id("amp-1"), id, "a new orb");
+        assert_eq!(agent_of(&c), A);
+    });
+}
+
+/// The agent that the orb went to has it: while that one is there nothing gives the orb up, and
+/// while it is away only `--give-up` would.
+#[test]
+fn an_orb_is_not_given_up_while_it_is_where_it_went() {
+    let mut c = asleep_on_a("", "");
+    let old = backup(&c, "coordinator");
+    let id = c.orb_id("amp-1");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    set_back(&mut c, &old, 2);
+    let kept = |c: &Cluster, args: &[&str]| {
+        let j = c.admin(args);
+        assert_ne!(j.code, 0, "{args:?}: {}", j.stdout);
+        assert_eq!(c.orb_id("amp-1"), id);
+        assert_eq!(holders(c, id), [B]);
+        j.stderr
+    };
+    // From the start, before anyone was asked.
+    for _ in 0..10 {
+        kept(&c, &DELETE[..4]);
+        kept(&c, &DELETE);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    c.kill_agent(B);
+    c.wait_connected(1);
+    wait_show(&c, "agent-b is not connected, and may have it");
+    let why = kept(&c, &DELETE[..4]);
+    assert!(why.contains("went to agent-b, but agent-b is not"), "{why}");
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    kept(&c, &DELETE[..4]);
+    assert_ok(&locate(&c, B, true), "locate");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(running(&c, id), [B]);
+}
+
 /// B was enrolled after the backup: this database does not know it, but it runs the orb.
 #[test]
 fn an_unknown_agent_is_not_taken_for_gone() {
