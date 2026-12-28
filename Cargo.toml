@@ -6,6 +6,7 @@ members = [
     "crates/orbd-guest",
     "crates/orbd-vm",
     "crates/orbd-qemu",
+    "crates/orbd-store",
 ]
 
 [workspace.package]
@@ -13,13 +14,14 @@ version = "0.5.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/samcm/orbd"
-rust-version = "1.90"
+rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
 orbd-proto = { path = "crates/orbd-proto", default-features = false }
 orbd-vm = { path = "crates/orbd-vm" }
 orbd-qemu = { path = "crates/orbd-qemu" }
+orbd-store = { path = "crates/orbd-store" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -80,6 +82,12 @@ x509-parser = "0.18"
 # The Public Suffix List, compiled in (no dependencies but its types): orb types' egress
 # wildcards over a public suffix are refused.
 psl = "2.1.261"
+# The shared store: chunk ids, sealing (AES-NI, unlike the ChaCha20 orbd uses for small
+# secrets), compression and the folder or S3 bucket behind it, on the same ring and reqwest.
+blake3 = "1.8"
+ring = "0.17"
+zstd = { version = "0.14", default-features = false }
+object_store = { version = "0.14.3", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 
 [profile.release]
 lto = "thin"
