@@ -234,7 +234,9 @@ async fn space_is_reclaimed() {
         let size = |p: &PathBuf| std::fs::metadata(p).unwrap().len();
         most = most.max(e.files("packs/a").iter().map(size).sum());
     }
-    assert!(most < 2 * 40 * CHUNK as u64, "{most} bytes");
+    // Which chunks share a pack depends on timing: 1.8 to 2.0 times the disk, and 2.6 to
+    // 2.8 times without repacking.
+    assert!(most < 40 * CHUNK as u64 * 23 / 10, "{most} bytes");
     e.check("a", &a).await;
 }
 
