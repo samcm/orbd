@@ -124,6 +124,9 @@ pub(crate) fn is_data(part: &[u8]) -> bool {
     part.first() == Some(&DATA)
 }
 
+/// How much is read without anything to send before the reader hears that it goes on.
+const QUIET: u64 = 1 << 30;
+
 /// The most bytes the reader of an export of `files` will write.
 pub fn data_bytes(files: &[Source]) -> Result<u64> {
     let mut total = 0u64;
@@ -135,8 +138,8 @@ pub fn data_bytes(files: &[Source]) -> Result<u64> {
     Ok(total)
 }
 
-/// Writes `files` as one stream, handing `out` pieces of up to about 1 MiB. An error from
-/// `out` ends it.
+/// Writes `files` as one stream, handing `out` pieces of up to about 1 MiB, and an empty one
+/// for every [`QUIET`] bytes of zeros it reads and leaves out. An error from `out` ends it.
 pub fn write(
     orb: crate::model::OrbId,
     runtime: crate::model::RuntimeKind,
@@ -178,6 +181,7 @@ pub fn write(
     out(first)?;
 
     let mut buf = vec![0u8; CHUNK];
+    let mut quiet = 0;
     let mut packed = vec![0u8; lz4_flex::block::get_maximum_output_size(CHUNK)];
     for (i, (f, size)) in opened.iter().enumerate() {
         for (mut at, end) in extents(f, *size) {
@@ -200,6 +204,13 @@ pub fn write(
                     rec.extend_from_slice(&(stored.len() as u32).to_le_bytes());
                     rec.extend_from_slice(stored);
                     out(rec)?;
+                    quiet = 0;
+                } else {
+                    quiet += n as u64;
+                    if quiet >= QUIET {
+                        out(Vec::new())?;
+                        quiet = 0;
+                    }
                 }
                 at += n as u64;
             }

@@ -107,7 +107,8 @@ impl Transfers {
                     data: part.data,
                 };
                 tx.send(Ok(data)).await.map_err(|_| gone())?;
-                bytes.fetch_add(len, Ordering::Relaxed);
+                // An empty part says that the source reads on, through zeros.
+                bytes.fetch_add(len.max(1), Ordering::Relaxed);
                 part = match from.message().await {
                     Ok(Some(p)) => p,
                     Ok(None) => return Ok(()),
