@@ -246,30 +246,41 @@ fn send_report(
         result,
         held,
     };
-    sh.send_control(pb::AgentEvent {
-        event: Some(pb::agent_event::Event::Move((&r).into())),
-    });
+    sh.send_control(move_event(&r));
 }
 
-/// What this agent holds of every orb it had a part in moving, or of `only` that one, as
+/// What this agent holds of unfinished moves, or, of the orb `only`, whatever it has, as
 /// answers to queries.
 pub(super) async fn reports(sh: &Shared, only: Option<OrbId>) -> anyhow::Result<()> {
     let all = sh
         .db
         .call(move |c| {
-            db::moved_orbs(c)?
-                .into_iter()
-                .filter(|o| only.is_none_or(|only| only == *o))
+            let orbs: Vec<OrbId> = match only {
+                Some(orb) => vec![orb],
+                None => db::open_moves(c)?.into_iter().map(|m| m.orb_id).collect(),
+            };
+            orbs.into_iter()
                 .map(|o| Ok((o, db::held(c, o, None)?)))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .await?;
     for (orb, held) in all {
-        let Some(id) = held.move_id else { continue };
-        let (step, ok) = (MoveStepKind::Query, Ok(Fenced::default()));
-        send_report(sh, id, orb, step, ok, Some(held));
+        let r = MoveReport {
+            id: held.move_id.unwrap_or_else(MoveId::generate),
+            orb,
+            step: MoveStepKind::Query,
+            result: Ok(Fenced::default()),
+            held: Some(held),
+        };
+        sh.send_control_wait(move_event(&r)).await;
     }
     Ok(())
+}
+
+fn move_event(r: &MoveReport) -> pb::AgentEvent {
+    pb::AgentEvent {
+        event: Some(pb::agent_event::Event::Move(r.into())),
+    }
 }
 
 /// Answers a query: the records, checked against what the runtime finds.
@@ -281,29 +292,58 @@ async fn query(sh: &Shared, id: MoveId, orb: OrbId) -> Result<Held, CommandFailu
         .map_err(failed)?;
     if !matches!(
         held.holding,
-        Holding::Orb | Holding::Nothing | Holding::Deleted | Holding::Released
+        Holding::Orb | Holding::Nothing | Holding::Deleted | Holding::Released | Holding::Fenced
     ) {
         held.checked = true;
         return Ok(held);
     }
-    // Without a definition any runtime here may have it.
-    let runtimes: Vec<Arc<dyn Runtime>> = match &definition {
-        Some(d) => executor::runtime_for(sh, d).into_iter().collect(),
-        None => sh.runtimes.values().cloned().collect(),
-    };
-    let mut there = false;
-    for rt in runtimes.iter().filter(|r| r.moves().is_some()) {
-        match rt.inspect(orb).await {
-            Ok(RuntimeObservation::Absent) => {}
-            Ok(_) => there = true,
-            Err(e) => return Err(runtime_failure(e)),
-        }
-    }
-    if there != (held.holding == Holding::Orb) {
+    let there = files_of(sh, orb, definition.as_ref()).await?;
+    if there != matches!(held.holding, Holding::Orb | Holding::Fenced) {
         held.holding = Holding::Unclear;
     }
     held.checked = true;
     Ok(held)
+}
+
+/// Whether a runtime here has anything of the orb; any may, without a definition.
+async fn files_of(
+    sh: &Shared,
+    orb: OrbId,
+    definition: Option<&OrbDefinition>,
+) -> Result<bool, CommandFailure> {
+    let runtimes: Vec<Arc<dyn Runtime>> = match definition {
+        Some(d) => executor::runtime_for(sh, d).into_iter().collect(),
+        None => sh.runtimes.values().cloned().collect(),
+    };
+    for rt in runtimes.iter().filter(|r| r.moves().is_some()) {
+        if rt.inspect(orb).await.map_err(runtime_failure)? != RuntimeObservation::Absent {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Before this agent says that it has nothing of an orb that is not in its records: they may
+/// be older than its files.
+async fn nothing_here(sh: &Shared, orb: OrbId) -> Result<(), CommandFailure> {
+    let known = sh
+        .db
+        .call(move |c| Ok(db::get_orb(c, orb)?.is_some_and(|r| r.created)))
+        .await
+        .map_err(failed)?;
+    match !known && files_of(sh, orb, None).await? {
+        true => refuse(
+            FailureCode::OperationConflict,
+            "there are files of the orb here that no record explains: kept",
+        ),
+        false => Ok(()),
+    }
+}
+
+/// There from just before an import is put in place, until the move is over: what is in the
+/// orb's place then came with it. Without it, whatever is there is not this move's.
+fn placing(sh: &Shared, id: MoveId) -> PathBuf {
+    dir(sh, id).join("placing")
 }
 
 fn dir(sh: &Shared, id: MoveId) -> PathBuf {
@@ -319,6 +359,7 @@ async fn remove_dir(path: PathBuf) -> std::io::Result<()> {
 /// At startup, before any order: what an interrupted import left goes; so does what
 /// belongs to no open move.
 pub(super) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
+    sh.db.call(|c| db::prune_moves(c)).await?;
     let open = sh.db.call(|c| db::open_moves(c)).await?;
     for m in &open {
         if m.state == MoveState::Receiving
@@ -352,20 +393,22 @@ async fn abandon(sh: &Shared, m: &MoveRow) -> Result<(), CommandFailure> {
         .call(move |c| Ok((db::open_move_of(c, orb)?, db::get_orb(c, orb)?)))
         .await
         .map_err(failed)?;
-    // What the runtime has of the orb is this import's (perhaps renamed into place, but
-    // never made the orb), unless the orb is here, or on its way, by another move.
+    // Nor is it this import's if the orb is here, or on its way, by another move.
     let ours = other.is_none_or(|o| o == id) && !row.is_some_and(|r| r.created && !r.is_deleted());
     let mut left = Ok(());
     if ours
         && let Some(orb) = &m.orb
         && let Some(rt) = executor::runtime_for(sh, orb)
-        && let Err(e) = rt.discard_import(orb.id).await
+        && let Err(e) = rt.discard_import(orb.id, placing(sh, id).exists()).await
     {
         left = Err(runtime_failure(e));
     }
-    match remove_dir(dir(sh, id)).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => left = Err(failed(e)),
-        _ => {}
+    // Last, and not if that failed: it says what is to be removed.
+    if left.is_ok() {
+        match remove_dir(dir(sh, id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => left = Err(failed(e)),
+            _ => {}
+        }
     }
     sh.db
         .call(move |c| db::advance_move(c, id, MoveState::Receiving, MoveState::Failed))
@@ -668,7 +711,9 @@ async fn release(sh: &Arc<Shared>, o: &MoveOrder, leftover: Option<&str>) -> Ans
                 }
                 Some(_) => {}
             }
-            let Some(to) = leftover.filter(|_| open.is_none()) else {
+            // Whoever has the orb never deletes it as what is left of it.
+            let to = leftover.filter(|to| *to != sh.identity.agent_id.as_str());
+            let Some(to) = to.filter(|_| open.is_none()) else {
                 return refuse(
                     FailureCode::OperationConflict,
                     "the orb is here and was never fenced: not deleting it",
@@ -1127,6 +1172,7 @@ async fn activate(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
         )
     };
     let Some(m) = row(sh, id).await? else {
+        nothing_here(sh, o.orb).await?;
         return gone();
     };
     let (import, orb) = match (m.state, m.part, m.orb) {
@@ -1144,13 +1190,29 @@ async fn activate(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
                 _ => Ok(Fenced::default()),
             };
         }
-        (MoveState::Failed | MoveState::Discarded, ..) => return gone(),
+        (MoveState::Failed | MoveState::Discarded, ..) => {
+            nothing_here(sh, o.orb).await?;
+            return gone();
+        }
         (s, ..) => return over(s),
     };
     let rt = mover(sh, &orb)?;
+    if dir(sh, id).is_dir() {
+        let mark = placing(sh, id);
+        tokio::task::spawn_blocking(move || {
+            std::fs::File::create(&mark)?.sync_all()?;
+            std::fs::File::open(mark.parent().expect("in a directory"))?.sync_all()
+        })
+        .await
+        .map_err(failed)?
+        .map_err(failed)?;
+    }
     match rt.publish_import(orb.id, &dir(sh, id)).await {
         Ok(()) => {}
-        Err(RuntimeError::NotFound(_)) => return gone(),
+        Err(RuntimeError::NotFound(_)) => {
+            nothing_here(sh, orb.id).await?;
+            return gone();
+        }
         Err(e) => return Err(runtime_failure(e)),
     }
     crate::crash_point!("agent::move::published");
@@ -1179,7 +1241,10 @@ async fn discard(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
                 .await
                 .map_err(failed)?;
         }
-        Some(MoveState::Discarded) => return Ok(Fenced::default()),
+        Some(MoveState::Discarded) => {
+            nothing_here(sh, orb).await?;
+            return Ok(Fenced::default());
+        }
         Some(s) => return over(s),
         None => sh
             .db
@@ -1196,6 +1261,7 @@ async fn discard(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
             .map_err(failed)?;
     }
     crate::crash_point!("agent::move::discarded");
+    nothing_here(sh, orb).await?;
     remeasure(sh);
     Ok(Fenced::default())
 }

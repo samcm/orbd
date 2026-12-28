@@ -15,7 +15,7 @@ use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use secrecy::SecretString;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -62,15 +62,24 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
 
 // --- connection loop --------------------------------------------------------
 
+/// A session that lasts this long was a good one.
+const SESSION_LASTS: Duration = Duration::from_secs(10);
+
 pub(super) async fn run_loop(sh: &Arc<Shared>) {
     let mut attempt: u32 = 0;
     let mut first = true;
+    let mut since = None;
     while !sh.shutdown.is_cancelled() {
         if !first {
             metrics::counter!("orbd_agent_reconnects_total").increment(1);
         }
         first = false;
-        match connect_once(sh, &mut attempt).await {
+        let ended = connect_once(sh, &mut since).await;
+        // One that ends as soon as it begins would otherwise be tried again at once, forever.
+        if since.take().is_some_and(|t| t.elapsed() > SESSION_LASTS) {
+            attempt = 0;
+        }
+        match ended {
             Ok(()) => {}
             Err(e) => tracing::warn!(
                 coordinator = %sh.identity.coordinator_url,
@@ -202,7 +211,8 @@ fn wake_releases(sh: &Shared) -> Vec<pb::WakeRelease> {
     out
 }
 
-async fn connect_once(sh: &Arc<Shared>, attempt: &mut u32) -> anyhow::Result<()> {
+/// Runs one session; `since` is when it was established, if it was.
+async fn connect_once(sh: &Arc<Shared>, since: &mut Option<Instant>) -> anyhow::Result<()> {
     let channel = tokio::select! {
         _ = sh.shutdown.cancelled() => return Ok(()),
         c = sh.identity.mtls_channel() => c?,
@@ -231,7 +241,7 @@ async fn connect_once(sh: &Arc<Shared>, attempt: &mut u32) -> anyhow::Result<()>
     if !sh.db.call(move |c| db::observe_epoch(c, epoch)).await? {
         anyhow::bail!("coordinator epoch {epoch} is stale");
     }
-    *attempt = 0;
+    *since = Some(Instant::now());
     tracing::info!(session_id = %welcome.session_id, epoch, "control session established");
 
     let kill = sh.shutdown.child_token();
@@ -286,7 +296,8 @@ async fn session_loop(
     kill: &CancellationToken,
 ) -> anyhow::Result<()> {
     for r in sh.db.call(|c| db::list_unacked(c)).await? {
-        sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
+        sh.send_control_wait(completed_event(&r.command.key(), &outcome_of(&r)))
+            .await;
     }
     super::moves::reports(sh, None).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(50)));
@@ -470,6 +481,7 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let new = NewReceipt {
         command: p.command,
         orb: p.orb,
+        orb_exists: d.orb_exists,
         sealed_env,
         work_deadline_unix_ms: work,
         cleanup_deadline_unix_ms: cleanup,
@@ -629,6 +641,13 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
                 }
                 rows.extend(listed.into_iter().take(RECONCILE_PAGE));
             }
+            // That it is deleted here says nothing of an orb that went to another agent.
+            let mut away = Vec::new();
+            for r in &rows {
+                away.push(db::moved_away(c, r.orb_id)?);
+            }
+            let mut away = away.into_iter();
+            rows.retain(|_| !away.next().expect("one each"));
             Ok((reports, rows, next))
         })
         .await?;

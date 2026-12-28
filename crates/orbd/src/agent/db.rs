@@ -274,6 +274,8 @@ pub fn observe_epoch(conn: &mut Connection, epoch: u64) -> rusqlite::Result<bool
 pub struct NewReceipt {
     pub command: Command,
     pub orb: OrbDefinition,
+    /// The coordinator says that the orb was started before.
+    pub orb_exists: bool,
     pub sealed_env: Vec<u8>,
     pub work_deadline_unix_ms: u64,
     pub cleanup_deadline_unix_ms: u64,
@@ -358,6 +360,17 @@ pub fn decide_delivery(
         return Ok(reject(
             FailureCode::BackendUnavailable,
             format!("the orb was moved to {to}; this agent no longer has it"),
+        ));
+    }
+    // A new disk in place of one that is elsewhere, or lost, would pass for the orb.
+    if new.orb_exists
+        && matches!(new.command.action, crate::model::Action::Spawn)
+        && !get_orb(&tx, new.command.orb_id)?.is_some_and(|r| r.created && !r.is_deleted())
+    {
+        tx.commit()?;
+        return Ok(reject(
+            FailureCode::BackendUnavailable,
+            "the orb exists, but this agent has no disk of it: not starting an empty one",
         ));
     }
     let highest: Option<i64> = tx
@@ -902,13 +915,30 @@ pub fn last_move_of(conn: &Connection, orb: OrbId) -> rusqlite::Result<Option<Mo
     .optional()
 }
 
-/// Every orb this agent had a part in moving.
-pub fn moved_orbs(conn: &Connection) -> rusqlite::Result<Vec<OrbId>> {
-    let mut st = conn.prepare(
-        "SELECT DISTINCT orb_id FROM moves WHERE state NOT IN ('unfenced', 'discarded')",
-    )?;
-    let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    Ok(ids.iter().filter_map(|i| OrbId::parse(i).ok()).collect())
+/// Forgets the finished moves of orbs deleted here. Of those that went to another agent it
+/// stays known where they went.
+pub fn prune_moves(conn: &Connection) -> rusqlite::Result<usize> {
+    let st = conn.prepare(&format!(
+        "SELECT move_id, orb_id FROM moves WHERE NOT ({OPEN}) AND state <> 'released'"
+    ));
+    let rows: Vec<(String, String)> = st?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for (id, orb) in rows {
+        let Ok(orb) = OrbId::parse(&orb) else {
+            continue;
+        };
+        if get_orb(conn, orb)?.is_some_and(|r| r.is_deleted()) {
+            n += conn.execute("DELETE FROM moves WHERE move_id = ?1", [id])?;
+        }
+    }
+    Ok(n)
+}
+
+/// Whether the orb was moved away: the row of it left here says nothing about it.
+pub fn moved_away(conn: &Connection, orb: OrbId) -> rusqlite::Result<bool> {
+    Ok(last_move_of(conn, orb)?.is_some_and(|m| m.state == MoveState::Released))
 }
 
 /// What the records here say this agent holds of `orb` (the files are not looked at), and
@@ -927,6 +957,19 @@ pub fn held(conn: &Connection, orb: OrbId, about: Option<MoveId>) -> rusqlite::R
             _ => Holding::Nothing,
         },
     };
+    // Of an orb that is not one here yet, what came with it says how recent it is.
+    let arriving = match (holding, last.as_ref().map(|m| &m.part)) {
+        (Holding::Partial | Holding::Staged, Some(MovePart::Target(i))) => Some(i.generation),
+        _ => None,
+    };
+    let last_used: Option<i64> = conn.query_row(
+        "SELECT MAX(at) FROM (
+            SELECT MAX(accepted_at_unix_ms, COALESCE(completed_at_unix_ms, 0)) AS at
+                FROM receipts WHERE orb_id = ?1
+            UNION ALL SELECT at_unix_ms FROM imported_orbs WHERE orb_id = ?1)",
+        [orb.to_string()],
+        |r| r.get(0),
+    )?;
     Ok(Held {
         holding,
         move_id: last.as_ref().map(|m| m.id),
@@ -934,14 +977,14 @@ pub fn held(conn: &Connection, orb: OrbId, about: Option<MoveId>) -> rusqlite::R
             .as_ref()
             .map(|m| m.peer().to_owned())
             .unwrap_or_default(),
-        generation: row.as_ref().map_or(0, |r| r.highest_generation),
+        generation: arriving.unwrap_or(row.as_ref().map_or(0, |r| r.highest_generation)),
         state: row.and_then(|r| r.last_state),
         took: match about {
             Some(id) => get_move(conn, id)?.is_some_and(|m| m.state == MoveState::Active),
             None => false,
         },
-        about,
         checked: false,
+        last_used_ms: last_used.unwrap_or(0).max(0) as u64,
     })
 }
 
@@ -1220,6 +1263,7 @@ mod tests {
                 action: Action::Spawn,
             },
             orb: orb.clone(),
+            orb_exists: false,
             sealed_env: Vec::new(),
             work_deadline_unix_ms: 1,
             cleanup_deadline_unix_ms: 1,

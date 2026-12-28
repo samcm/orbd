@@ -652,6 +652,7 @@ impl ComputeBackend for FleetBackend {
             }),
         };
         let msg = pb::CommandDelivery {
+            orb_exists: delivery.orb_exists,
             command: Some((&delivery.command).into()),
             controller_epoch: delivery.controller_epoch,
             orb: Some((&delivery.orb).try_into().map_err(to_bytes_err)?),
@@ -815,6 +816,17 @@ impl ComputeBackend for FleetBackend {
                     restore_identity: m.restore_identity.clone(),
                 }),
         })
+    }
+
+    fn move_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::MoveHost)> {
+        let agents: Vec<AgentId> = self.inner.lock().agents.keys().cloned().collect();
+        let at = |agent_id| Location::Fleet {
+            backend_id: self.id().clone(),
+            agent_id,
+        };
+        let all = agents.into_iter().map(at);
+        all.filter_map(|l| self.move_host(&l, target).map(|h| (l, h)))
+            .collect()
     }
 
     fn move_order(

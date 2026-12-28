@@ -4,7 +4,9 @@
 //!
 //! `ORBD_MOVE_MODEL_SEEDS=100..200` runs others than the usual ones; a failure names its
 //! seed. Timing is not fixed, so a seed may need a few runs to fail again.
-use super::recovery::{backup, delete_files, files_of, restore, running};
+use super::recovery::{
+    backup, delete_copy, delete_files, files_of, locate, problems, restore, running,
+};
 use super::*;
 
 struct Random(u64);
@@ -181,7 +183,9 @@ impl World {
                 format!("cancel: {} {}{}", j.code, j.stdout.trim(), j.stderr.trim())
             }
             12 => {
-                let j = self.c.admin(&["orb", "delete-copy", "amp-1", "--on", name]);
+                let args = ["orb", "delete-copy", "amp-1", "--on", name, "--force"];
+                let n = 5 + self.r.below(2) as usize;
+                let j = self.c.admin(&args[..n]);
                 format!("delete-copy on {name}: {} {}", j.code, j.stderr.trim())
             }
             13 | 14 => {
@@ -298,11 +302,47 @@ impl World {
         for m in self.moves.drain(..) {
             let _ = m.join().unwrap();
         }
-        settle(&self.c, &self.log.join("\n"));
-        let j = self.job("spawn");
+        self.quiet();
+        let mut j = self.job("spawn");
         self.check("spawn after everything is back");
+        // After a restored database: an operator, who sees which copy is the newest, says so.
+        if j.code != 0 && j.stderr.contains("orbd orb locate") {
+            let on = AGENTS.into_iter().find(|a| self.has_all(a));
+            let on = on.unwrap_or_else(|| panic!("the work is gone\n{}", self.log.join("\n")));
+            let l = locate(&self.c, on, true);
+            self.log
+                .push(format!("locate {on}: {} {}", l.code, l.stderr.trim()));
+            assert_eq!(l.code, 0, "{}", self.log.join("\n"));
+            j = self.job("spawn");
+            self.check("spawn where it was located");
+        }
         assert_eq!(j.code, 0, "{}\n{}", j.stderr, self.log.join("\n"));
-        assert_eq!(running(&self.c, self.id), [agent_of(&self.c)]);
+        let on = agent_of(&self.c);
+        assert_eq!(running(&self.c, self.id), [on.as_str()]);
+        for other in AGENTS.into_iter().filter(|a| *a != on) {
+            if holders(&self.c, self.id).contains(&other) {
+                let d = delete_copy(&self.c, other, true);
+                self.log.push(format!(
+                    "delete-copy on {other}: {} {}",
+                    d.code,
+                    d.stderr.trim()
+                ));
+            }
+        }
+        settle(&self.c, &self.log.join("\n"));
+        assert_eq!(
+            holders(&self.c, self.id),
+            [on.as_str()],
+            "{}",
+            self.log.join("\n")
+        );
+    }
+
+    /// Waits until the moves are over, or say that they need an operator.
+    fn quiet(&self) {
+        wait_until(Duration::from_secs(60), &self.log.join("\n"), || {
+            moves(&self.c).is_empty() || problems(&self.c).iter().any(|p| p.0 == "orb_move_stuck")
+        });
     }
 
     /// An agent restored from a backup from before the orb left it. (One from before the

@@ -750,6 +750,7 @@ fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
         }),
         took: h.took,
         checked: h.checked,
+        last_used_unix_ms: h.last_used_ms,
     }
 }
 
@@ -771,8 +772,8 @@ fn held(h: &pb::MoveHeld) -> Result<Held, WireError> {
             .map(TryInto::try_into)
             .transpose()?,
         took: h.took,
-        about: None,
         checked: h.checked,
+        last_used_ms: h.last_used_unix_ms,
     })
 }
 

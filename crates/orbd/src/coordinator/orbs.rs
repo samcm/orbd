@@ -206,16 +206,16 @@ impl Orbs for OrbsService {
 
     async fn delete_copy(
         &self,
-        request: Request<pb::DeleteCopyRequest>,
+        request: Request<pb::CopyRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        let r = request.into_inner();
-        let amp_orb_id = self.named(&r.amp_orb_id).await?;
-        self.ask(|reply| Msg::DeleteCopy {
-            amp_orb_id,
-            agent: crate::model::AgentId::new(r.agent_id),
-            reply,
-        })
-        .await
+        self.copy(request.into_inner(), true).await
+    }
+
+    async fn locate(
+        &self,
+        request: Request<pb::CopyRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        self.copy(request.into_inner(), false).await
     }
 }
 
@@ -666,6 +666,22 @@ impl OrbsService {
             )
         })??;
         Ok(Response::new(pb::MoveOrbResponse { message }))
+    }
+
+    async fn copy(
+        &self,
+        r: pb::CopyRequest,
+        delete: bool,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::Copy {
+            amp_orb_id,
+            agent: crate::model::AgentId::new(r.agent_id),
+            delete,
+            force: r.force,
+            reply,
+        })
+        .await
     }
 
     /// The Amp id of the orb named exactly by `query` (see [`resolve_exact`]).

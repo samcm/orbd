@@ -214,7 +214,9 @@ impl OrbJson {
     /// Copies of it that only an operator can say may go, by agent.
     pub fn stray_copies(&self) -> impl Iterator<Item = &str> {
         let copies = self.r#move.iter().flat_map(|m| &m.copies);
-        copies.filter(|c| c.stray).map(|c| c.agent_id.as_str())
+        copies
+            .filter(|c| c.stray && c.agent_id != self.host())
+            .map(|c| c.agent_id.as_str())
     }
 
     /// Its agent, or its backend outside the agent fleet.
@@ -983,20 +985,26 @@ pub async fn cancel_move(
     done(orb, "move", r.into_inner().message, json)
 }
 
-pub async fn delete_copy(
+/// Says that `orb` is on the agent `on`, or (`delete`) deletes the copy there.
+pub async fn copy(
     socket: &Path,
     orb: &str,
     on: &str,
+    delete: bool,
+    force: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let r = orbs_client(socket)
-        .await?
-        .delete_copy(pb::DeleteCopyRequest {
-            amp_orb_id: orb.to_owned(),
-            agent_id: on.to_owned(),
-        })
-        .await
-        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: copy not deleted"))))?;
+    let mut c = orbs_client(socket).await?;
+    let request = pb::CopyRequest {
+        amp_orb_id: orb.to_owned(),
+        agent_id: on.to_owned(),
+        force,
+    };
+    let (r, not) = match delete {
+        true => (c.delete_copy(request).await, "copy not deleted"),
+        false => (c.locate(request).await, "not changed"),
+    };
+    let r = r.map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: {not}"))))?;
     done(orb, "copy", r.into_inner().message, json)
 }
 

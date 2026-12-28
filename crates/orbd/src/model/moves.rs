@@ -149,11 +149,27 @@ pub struct Held {
     /// The last command the agent took for the orb, and the state it recorded.
     pub generation: u64,
     pub state: Option<OrbState>,
-    /// Whether the orb came there by the move `about`, which it was asked about.
+    /// Whether the orb came there by the move it was asked about.
     pub took: bool,
-    pub about: Option<MoveId>,
     /// It looked at its files too, for this answer.
     pub checked: bool,
+    /// When the orb last did something there; 0 if not known.
+    pub last_used_ms: u64,
+}
+
+impl Held {
+    pub fn new(holding: Holding) -> Self {
+        Self {
+            holding,
+            move_id: None,
+            peer: String::new(),
+            generation: 0,
+            state: None,
+            took: false,
+            checked: false,
+            last_used_ms: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

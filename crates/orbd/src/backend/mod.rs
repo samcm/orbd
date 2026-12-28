@@ -104,6 +104,8 @@ pub struct CommandDelivery {
     pub controller_epoch: u64,
     pub budget: ExecutionBudget,
     pub orb: OrbDefinition,
+    /// It was started before: its host is not to make a new disk for it.
+    pub orb_exists: bool,
     pub location: Location,
     pub secrets: CommandSecrets,
 }
@@ -295,6 +297,11 @@ pub trait ComputeBackend: Send + Sync {
     /// such host, or the backend cannot move orbs.
     fn move_host(&self, _location: &Location, _target: &ExecutionTarget) -> Option<MoveHost> {
         None
+    }
+
+    /// All of them.
+    fn move_hosts(&self, _target: &ExecutionTarget) -> Vec<(Location, MoveHost)> {
+        Vec::new()
     }
 
     /// Sends one step of a move to a host. Like `submit`, no proof that it arrived; it

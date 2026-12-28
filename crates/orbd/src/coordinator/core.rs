@@ -83,10 +83,12 @@ pub enum Msg {
         old_copy: bool,
         reply: super::moves::MoveReply,
     },
-    /// `orbd orb delete-copy`.
-    DeleteCopy {
+    /// `orbd orb locate`, or `delete-copy`.
+    Copy {
         amp_orb_id: AmpOrbId,
         agent: AgentId,
+        delete: bool,
+        force: bool,
         reply: super::moves::MoveReply,
     },
     HookFinished {
@@ -294,13 +296,15 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "cancelling a move failed");
                 }
             }
-            Msg::DeleteCopy {
+            Msg::Copy {
                 amp_orb_id,
                 agent,
+                delete,
+                force,
                 reply,
             } => {
                 let r = match self.orb_named(&amp_orb_id).await {
-                    Ok(Ok(orb)) => self.delete_copy(orb, agent, reply).await,
+                    Ok(Ok(orb)) => self.order_copy(orb, agent, delete, force, reply).await,
                     Ok(Err(status)) => {
                         let _ = reply.send(Err(status));
                         Ok(())
@@ -308,7 +312,7 @@ impl Core {
                     Err(e) => Err(e),
                 };
                 if let Err(err) = r {
-                    tracing::error!(error = %format!("{err:#}"), "deleting a copy of an orb failed");
+                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
                 }
             }
             Msg::HookFinished { hook, result } => {
@@ -1625,6 +1629,7 @@ impl Core {
                 cleanup_remaining_ms: cmd.cleanup_deadline_ms.saturating_sub(now),
             },
             orb: self.definition(&orb),
+            orb_exists: store::has_disk(&orb),
             location: orb.location.clone(),
             secrets,
         };
@@ -2253,7 +2258,11 @@ impl Core {
             .retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let idle = self.db.call(move |c| store::idle_orbs(c, cutoff)).await?;
         for orb in idle {
-            if self.last_reclaim.contains_key(&orb.id) {
+            let unclear = self
+                .strays
+                .get(&orb.id)
+                .is_some_and(|s| s.problem.is_some());
+            if unclear || self.last_reclaim.contains_key(&orb.id) {
                 continue;
             }
             self.last_reclaim.insert(orb.id, Instant::now());

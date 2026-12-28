@@ -217,7 +217,8 @@ enum OrbCommand {
     },
     /// Delete a copy of an orb on another agent than the orb's (`orbd status` names them:
     /// an agent whose state was restored from a backup can still have an orb that moved
-    /// away). Refused unless the orb's own agent confirms that it has the orb.
+    /// away). Refused unless the orb's own agent confirms that it has the orb, and, without
+    /// `--force`, unless the moves of the orb show that it left the other agent.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     DeleteCopy {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
@@ -225,6 +226,26 @@ enum OrbCommand {
         /// The agent with the copy to delete.
         #[arg(long, value_name = "AGENT")]
         on: String,
+        /// Delete it though nothing shows that the orb left that agent. It may be the only
+        /// copy of the orb's data: first see that the orb is the one you want.
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
+    /// Say which agent has an orb, when that is not certain (`orbd status` says so), as after
+    /// a database was put back from a backup. Asks every agent, prints what each says, and
+    /// changes where the orb is; other copies are kept, not used.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Locate {
+        /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
+        orb: String,
+        /// The agent that has the orb.
+        #[arg(long, value_name = "AGENT")]
+        on: String,
+        /// Even if another agent has a newer copy or runs the orb, or cannot be asked.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -593,8 +614,15 @@ fn main() -> anyhow::Result<()> {
                 None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
             }
         }),
-        Command::Orb(OrbCommand::DeleteCopy { orb, on, op }) => run_cli(&rt, op.json, async {
-            orbd::cli::orbs::delete_copy(&socket(&op.coordinator)?, &orb, &on, op.json).await
+        Command::Orb(OrbCommand::DeleteCopy { orb, on, force, op }) => {
+            run_cli(&rt, op.json, async {
+                let socket = socket(&op.coordinator)?;
+                orbd::cli::orbs::copy(&socket, &orb, &on, true, force, op.json).await
+            })
+        }
+        Command::Orb(OrbCommand::Locate { orb, on, force, op }) => run_cli(&rt, op.json, async {
+            let socket = socket(&op.coordinator)?;
+            orbd::cli::orbs::copy(&socket, &orb, &on, false, force, op.json).await
         }),
         Command::Orb(OrbCommand::Delete {
             orb,

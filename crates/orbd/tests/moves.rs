@@ -5,6 +5,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "moves/doubt.rs"]
+mod doubt;
 #[path = "moves/model.rs"]
 mod model;
 #[path = "moves/recovery.rs"]

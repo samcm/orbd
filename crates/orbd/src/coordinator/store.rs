@@ -608,6 +608,14 @@ pub fn retire_orb(c: &Connection, orb: OrbId) -> Result<()> {
     Ok(())
 }
 
+/// Whether the orb has been started: its agent has a disk for it, and is not to make one.
+pub fn has_disk(orb: &OrbRecord) -> bool {
+    !matches!(
+        orb.observation.state.last_known(),
+        StableOrbState::Uncreated | StableOrbState::Deleted
+    )
+}
+
 pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
     Ok(c.query_row(
         "SELECT 1 FROM delete_tombstones WHERE orb_id = ?1",

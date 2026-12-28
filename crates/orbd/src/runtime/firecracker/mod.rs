@@ -1820,9 +1820,9 @@ impl Runtime for FirecrackerRuntime {
         self.publish_moved(orb, dir)
     }
 
-    async fn discard_import(&self, orb: OrbId) -> Result<(), RuntimeError> {
+    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
         let _lock = self.locks.lock(orb).await;
-        self.discard_moved(orb).await
+        self.discard_moved(orb, placed).await
     }
 
     fn held(&self) -> Vec<HeldSleep> {

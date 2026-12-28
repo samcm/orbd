@@ -667,6 +667,8 @@ message MoveHeld {
   bool took = 5;
   // The agent looked at its files too, for this answer; else only at its records.
   bool checked = 6;
+  // When the orb last did something there (0: not known).
+  uint64 last_used_unix_ms = 7;
 }
 
 message MoveOrder {
@@ -729,6 +731,8 @@ message CommandDelivery {
   uint64 work_remaining_ms = 4;
   uint64 cleanup_remaining_ms = 5;
   CommandSecrets secrets = 6;
+  // The orb was started before: an agent without its disk refuses to make a new one.
+  bool orb_exists = 7;
 }
 
 message CancelCommand {
@@ -851,7 +855,9 @@ service Orbs {
   rpc CancelMove(CancelMoveRequest) returns (MoveOrbResponse);
   // Deletes a copy of an orb on an agent other than the orb's, once the orb's agent has
   // confirmed that it has the orb.
-  rpc DeleteCopy(DeleteCopyRequest) returns (MoveOrbResponse);
+  rpc DeleteCopy(CopyRequest) returns (MoveOrbResponse);
+  // Says that the orb is on that agent, as after a database was put back from a backup.
+  rpc Locate(CopyRequest) returns (MoveOrbResponse);
   // One orb in detail: its recent commands and Amp requests. NOT_FOUND for no match,
   // INVALID_ARGUMENT for a prefix that matches several orbs.
   rpc GetOrb(GetOrbRequest) returns (GetOrbResponse);
@@ -1050,9 +1056,12 @@ message CancelMoveRequest {
   bool old_copy = 2;
 }
 
-message DeleteCopyRequest {
+message CopyRequest {
   string amp_orb_id = 1;
   string agent_id = 2;
+  // DeleteCopy: though nothing shows that the orb left that agent.
+  // Locate: though another agent has a newer copy, or cannot be asked.
+  bool force = 3;
 }
 
 message MoveOrbResponse {

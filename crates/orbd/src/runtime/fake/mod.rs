@@ -530,10 +530,13 @@ impl Runtime for FakeRuntime {
         publish().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
     }
 
-    async fn discard_import(&self, orb: OrbId) -> Result<(), RuntimeError> {
+    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
         fail::fail_point!("fake::discard_import", |a| Err(RuntimeError::Other(
             injected(a)
         )));
+        if !placed {
+            return Ok(());
+        }
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         for f in [
             payload_file(&self.state_dir, orb),

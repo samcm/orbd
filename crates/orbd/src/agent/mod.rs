@@ -145,6 +145,17 @@ impl Shared {
         }
     }
 
+    /// The same for many at once: waits for room in the queue.
+    pub(crate) async fn send_control_wait(&self, ev: pb::AgentEvent) {
+        let ctrl = {
+            let g = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|s| s.ctrl.clone())
+        };
+        if let Some(ctrl) = ctrl {
+            let _ = ctrl.send(ev).await; // fails only once the session is over
+        }
+    }
+
     /// Notes project snapshots deleted (their records forgotten), for the next heartbeat.
     pub(crate) fn snapshots_deleted(&self, keys: impl IntoIterator<Item = String>) {
         let mut d = self

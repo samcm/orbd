@@ -400,9 +400,11 @@ pub trait Runtime: Send + Sync {
         Err(RuntimeError::Unsupported("moving orbs".into()))
     }
 
-    /// Gives up what [`stage_import`](Self::stage_import) claimed for an orb that was
-    /// not published. Idempotent; the caller removes `dir`.
-    async fn discard_import(&self, _orb: OrbId) -> Result<(), RuntimeError> {
+    /// Gives up what [`stage_import`](Self::stage_import) claimed for an orb that never
+    /// became one here. What is in the orb's place is removed only if it was put there by
+    /// [`publish_import`](Self::publish_import) (`placed`). Idempotent; the caller removes
+    /// `dir`.
+    async fn discard_import(&self, _orb: OrbId, _placed: bool) -> Result<(), RuntimeError> {
         Ok(())
     }
 

@@ -311,7 +311,13 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(host)
                 .orbs([id])
-                .hint(format!("`orbd orb show {id}`")),
+                .hint(match &m.phase {
+                    Some(_) => format!("`orbd orb show {id}`"),
+                    None => format!(
+                        "`orbd orb locate {id} --on <agent>`: it asks every agent, and prints \
+                         what each says"
+                    ),
+                }),
             );
         } else if old {
             out.push(
@@ -327,7 +333,30 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )),
             );
         }
-        for at in o.stray_copies() {
+        // While it is not certain where the orb is, no copy is called one to delete.
+        let gone = agents
+            .iter()
+            .any(|a| a.agent_id == host && ["disconnected", "removed"].contains(&&*a.state));
+        let unclear = gone || (m.phase.is_none() && m.problem.is_some());
+        for c in m.copies.iter().filter(|c| c.stray && c.agent_id != host) {
+            let at = c.agent_id.as_str();
+            if unclear {
+                let what = &c.what;
+                out.push(
+                    Problem::new(
+                        Severity::Error,
+                        "orb_copy",
+                        format!("{id} is recorded on {host}; {at} {what}. Nothing was changed"),
+                    )
+                    .agent(at)
+                    .orbs([id])
+                    .hint(format!(
+                        "`orbd orb locate {id} --on <agent>` prints what every agent says and \
+                         settles which one has the orb; delete nothing before that"
+                    )),
+                );
+                continue;
+            }
             out.push(
                 Problem::new(
                     Severity::Warning,

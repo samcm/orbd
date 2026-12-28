@@ -307,14 +307,20 @@ impl FirecrackerRuntime {
     }
 
     /// [`crate::runtime::Runtime::discard_import`], the caller holding the orb's lock.
-    pub(super) async fn discard_moved(&self, orb: OrbId) -> Result<(), RuntimeError> {
+    pub(super) async fn discard_moved(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
         let (state, dir, trash) = (
             self.state_dir.clone(),
             self.orb_paths(orb).dir,
             self.trash(),
         );
+        if !placed && dir.exists() {
+            // Not the import's, and the claims are its own.
+            return Ok(());
+        }
         tokio::task::spawn_blocking(move || {
-            remove_copy(&dir, &trash, orb)?;
+            if placed {
+                remove_copy(&dir, &trash, orb)?;
+            }
             net::release(orb, &state);
             jail::release(&state, orb);
             Ok(())
