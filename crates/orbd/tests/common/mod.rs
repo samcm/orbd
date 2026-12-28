@@ -450,6 +450,17 @@ offerings:
         }
     }
 
+    /// Whether the coordinator, and agent `id`, were started and have not ended since.
+    pub fn coordinator_runs(&mut self) -> bool {
+        let c = self.coordinator.as_mut();
+        c.is_some_and(|c| c.try_wait().unwrap().is_none())
+    }
+
+    pub fn agent_runs(&mut self, id: &str) -> bool {
+        let a = self.agents.get_mut(id).and_then(|a| a.as_mut());
+        a.is_some_and(|a| a.try_wait().unwrap().is_none())
+    }
+
     /// Waits for a process started with a crash failpoint to abort.
     pub fn wait_agent_crash(&mut self, id: &str, within: Duration) {
         let child = self.agents.get_mut(id).unwrap().as_mut().unwrap();

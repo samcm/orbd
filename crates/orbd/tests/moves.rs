@@ -5,6 +5,10 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "moves/model.rs"]
+mod model;
+#[path = "moves/recovery.rs"]
+mod recovery;
 use common::*;
 use orbd::model::OrbId;
 use orbd::runtime::fake::{load_orb_state, payload_file};
@@ -310,15 +314,7 @@ fn impossible_moves_are_refused() {
     refused(D, 4, "arm64");
     refused(E, 4, "ORBD_IMAGE_ALLOW");
     refused(F, 4, "too small");
-    // It looks at its disk itself too: the fake runtime reports no sizes to go by.
-    let j = move_to(&c, G, &[]);
-    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
-    assert!(
-        j.stderr.contains("free above the agent's reserve"),
-        "{}",
-        j.stderr
-    );
-    settle(&c, "no room");
+    refused(G, 4, "more to wake");
     let j = c.admin(&["orb", "move", "amp-2", "--to", B]);
     assert_eq!(j.code, 3, "{}", j.stderr);
     c.kill_agent(B);

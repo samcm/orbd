@@ -3072,3 +3072,74 @@ fn restricted_egress_reaches_only_its_allowlist() {
         assert!(!table().contains(": goto egress"), "{}", table());
     }
 }
+
+/// An archived disk needs the room of what it unpacks to, not only its own.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn an_archive_moves_only_where_it_fits_unpacked() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        return;
+    }
+    let mut c = cluster(2);
+    set_agent_env(&mut c, "ORBD_CHECKPOINT_MAX_AGE_HOURS", "1");
+    let second = SecondHost::new(&c);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    wait_marker(&on_a);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_agent("agent-a");
+    age_checkpoints(&on_a);
+    wait_until(Duration::from_secs(20), "session ended", || {
+        c.connected_agents() == Some(0)
+    });
+    c.start_agent(
+        "agent-a",
+        "agent::checkpoint_age::first_check_secs=return(1);\
+        agent::archive::first_check_secs=return(8);agent::archive::after_secs=return(0)",
+    );
+    c.wait_connected(1);
+    wait_until(Duration::from_secs(120), "the disk archived", || {
+        !on_a.join("disk.raw").exists() && on_a.join("disk.raw.zst").is_file()
+    });
+    wait_until(Duration::from_secs(20), "the archive reported", || {
+        c.admin(&["orb", "list"]).stdout.contains("disk archived")
+    });
+    let info: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(on_a.join("archive.json")).unwrap()).unwrap();
+    let packed = info["compressed_bytes"].as_u64().unwrap();
+    let unpacked = info["allocated_bytes"].as_u64().unwrap();
+    // 1 GiB reserve, 2 GiB to run an orb, the archive, half of what it unpacks to.
+    let own = c.root().join("agents/agent-b/state");
+    std::fs::create_dir_all(&own).unwrap();
+    let size = (3u64 << 30) + packed + (unpacked - packed) / 2;
+    assert!(
+        std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &format!("size={size}"), "tmpfs"])
+            .arg(&own)
+            .status()
+            .unwrap()
+            .success()
+    );
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(2);
+    let moved = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+    let other = c.dispatch("spawn", "amp-2", &[]);
+    c.kill_agent("agent-b");
+    let _ = std::process::Command::new("umount")
+        .arg("-l")
+        .arg(&own)
+        .status();
+    assert_eq!(moved.code, 4, "{}{}", moved.stdout, moved.stderr);
+    assert!(moved.stderr.contains("room"), "{}", moved.stderr);
+    assert!(on_a.join("disk.raw.zst").is_file(), "it stays");
+    assert_eq!(
+        other.code,
+        0,
+        "another orb still starts: {}",
+        output(&other)
+    );
+}

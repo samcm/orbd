@@ -1,0 +1,499 @@
+//! What the reviews of moves found (backups put back, orders that fail, targets lost).
+use super::*;
+
+fn db_of(c: &Cluster, who: &str) -> PathBuf {
+    match who {
+        "coordinator" => c.root().join("coordinator/coordinator.sqlite"),
+        a => state_dir(c, a).join("agent.sqlite"),
+    }
+}
+pub fn sql(c: &Cluster, who: &str, sql: &str) {
+    let db = rusqlite::Connection::open(db_of(c, who)).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+/// A consistent copy of a live database, as a backup job makes it.
+pub fn backup(c: &Cluster, who: &str) -> PathBuf {
+    let to = c.root().join(format!("{who}.backup"));
+    let _ = std::fs::remove_file(&to);
+    sql(c, who, &format!("VACUUM INTO '{}'", to.display()));
+    to
+}
+/// Puts a backup back; its process must be stopped.
+pub fn restore(c: &Cluster, who: &str, from: &PathBuf) {
+    let db = db_of(c, who);
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+    }
+    std::fs::copy(from, &db).unwrap();
+}
+const WORK: &[u8] = b"work done after the move";
+fn write_work(c: &Cluster, agent: &str, id: OrbId) {
+    let p = payload_file(&state_dir(c, agent), id);
+    let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.write_all_at(WORK, 4096).unwrap();
+}
+
+fn has_work(c: &Cluster, agent: &str, id: OrbId) -> bool {
+    let mut got = [0; WORK.len()];
+    let f = std::fs::File::open(payload_file(&state_dir(c, agent), id)).unwrap();
+    f.read_exact_at(&mut got, 4096).unwrap();
+    got == WORK
+}
+
+pub fn running(c: &Cluster, id: OrbId) -> Vec<&'static str> {
+    let runs = |a: &&str| {
+        let s = load_orb_state(&state_dir(c, a), id).unwrap();
+        s.is_some_and(|s| s.running)
+    };
+    [A, B].into_iter().filter(runs).collect()
+}
+
+/// The files of the fake runtime on `agent`.
+pub fn files_of(c: &Cluster, agent: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let Ok(dir) = std::fs::read_dir(state_dir(c, agent).join("fake")) else {
+        return Vec::new();
+    };
+    dir.map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect()
+}
+
+pub fn delete_files(c: &Cluster, agent: &str) {
+    for (p, _) in files_of(c, agent) {
+        std::fs::remove_file(p).unwrap();
+    }
+}
+
+/// The problems `orbd status` names, as (kind, message).
+fn problems(c: &Cluster) -> Vec<(String, String)> {
+    let j = c.admin(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&j.stdout).expect(&j.stderr);
+    let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap().to_owned();
+    let all = v["problems"].as_array().unwrap().iter();
+    all.map(|p| (text(p, "kind"), text(p, "message"))).collect()
+}
+
+fn wait_problem(c: &Cluster, kind: &str) -> String {
+    let mut found = None;
+    wait_until(Duration::from_secs(20), kind, || {
+        found = problems(c).into_iter().find(|(k, _)| k == kind);
+        found.is_some()
+    });
+    found.unwrap().1
+}
+
+/// A coordinator restored from a backup older than a move follows the orb to where it went.
+#[test]
+fn a_restored_coordinator_finds_a_moved_orb() {
+    let mut c = asleep_on_a("", "");
+    give_payload(&c, 1);
+    let id = c.orb_id("amp-1");
+    let old = backup(&c, "coordinator");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    write_work(&c, B, id);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause on B");
+    c.kill_coordinator();
+    restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    wait_until(Duration::from_secs(20), "the orb found", || {
+        agent_of(&c) == B
+    });
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(c.orb_id("amp-1"), id, "the same orb");
+    assert_eq!((running(&c, id), holders(&c, id)), (vec![B], vec![B]));
+    assert!(has_work(&c, B, id));
+}
+
+/// The same while the source still has its copy: it is not used, whether the target can be
+/// asked or not, and goes once the target has confirmed that it has the orb.
+#[test]
+fn a_restored_coordinator_does_not_use_the_old_copy() {
+    each(&[true, false], |target_there| {
+        let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+        give_payload(&c, 1);
+        let id = c.orb_id("amp-1");
+        let old = backup(&c, "coordinator");
+        let job = move_bg(&c, B);
+        wait_phase(&c, "committed");
+        c.kill_agent(A);
+        assert_ok(&job.join().unwrap(), "move");
+        c.wait_connected(1);
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+        write_work(&c, B, id);
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause on B");
+        c.kill_coordinator();
+        restore(&c, "coordinator", &old);
+        if !target_there {
+            c.kill_agent(B);
+        }
+        c.start_coordinator("");
+        c.start_agent(A, "");
+        if !target_there {
+            c.wait_connected(1);
+            let why = wait_problem(&c, "orb_move_stuck");
+            assert!(why.contains("agent-b is not connected"), "{why}");
+            let shown = c.admin(&["orb", "show", "amp-1"]);
+            assert!(shown.stdout.contains("move problem"), "{}", shown.stdout);
+            let early = c.dispatch("spawn", "amp-1", &[]);
+            assert_ne!(early.code, 0);
+            assert!(early.stderr.contains("agent-b"), "{}", early.stderr);
+            let elsewhere = move_to(&c, B, &[]);
+            assert_eq!(elsewhere.code, 4, "{}", elsewhere.stderr);
+            assert!(running(&c, id).is_empty());
+            assert_eq!(holders(&c, id), [A, B]);
+            c.start_agent(B, "");
+        }
+        c.wait_connected(2);
+        wait_until(Duration::from_secs(20), "the old copy gone", || {
+            holders(&c, id) == [B]
+        });
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        assert_eq!(running(&c, id), [B]);
+        assert!(has_work(&c, B, id));
+        wait_until(Duration::from_secs(5), "no problem left", || {
+            problems(&c).iter().all(|(k, _)| k != "orb_move_stuck")
+        });
+    });
+}
+
+/// A backup from during the copy: the move was committed since.
+#[test]
+fn a_coordinator_restored_to_during_the_copy_goes_forward() {
+    let mut c = asleep_on_a("agent::move::part_ms=return(150)", "");
+    give_payload(&c, 20);
+    let job = move_bg(&c, B);
+    wait_phase(&c, "copying");
+    let old = backup(&c, "coordinator");
+    assert_ok(&job.join().unwrap(), "move");
+    settle(&c, "moved");
+    c.kill_coordinator();
+    restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    settle(&c, "restored");
+    assert_only_on(&c, B, true, None, "restored");
+}
+
+/// Moves that wait for an agent that is away keep no other move from starting.
+#[test]
+fn committed_moves_take_no_slots() {
+    const C: &str = "agent-c";
+    let mut c = Cluster::new(&[A, B, C], 8);
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    for n in 1..=5 {
+        let o = format!("amp-{n}");
+        assert_ok(&c.dispatch("spawn", &o, &[]), "spawn");
+        assert_ok(&c.dispatch("pause", &o, &[]), "pause");
+    }
+    c.start_agent(B, "fake::publish_import=return(broken)");
+    c.start_agent(C, "");
+    c.wait_connected(3);
+    let jobs: Vec<_> = (1..=4)
+        .map(|n| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+                .args(["orb", "move", &format!("amp-{n}"), "--to", B, "--config"])
+                .arg(c.root().join("coordinator.yaml"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    wait_until(Duration::from_secs(20), "4 committed", || {
+        moves(&c).iter().filter(|(_, p)| p == "committed").count() == 4
+    });
+    for mut j in jobs {
+        j.kill().unwrap(); // whoever asked has given up
+        j.wait().unwrap();
+    }
+    c.kill_agent(B);
+    c.wait_connected(2);
+    let j = c.admin(&["orb", "move", "amp-5", "--to", C]);
+    assert_eq!(j.code, 0, "{}", j.stderr);
+}
+
+/// A target that could not throw its copy away does so later.
+#[test]
+fn a_failed_discard_is_repeated() {
+    let mut c = asleep_on_a("", "");
+    give_payload(&c, 20);
+    c.kill_coordinator();
+    c.start_coordinator("coordinator::move::staged=return");
+    c.wait_connected(2);
+    let job = move_bg(&c, B);
+    c.wait_coordinator_crash(CRASH);
+    let _ = job.join();
+    sql(
+        &c,
+        B,
+        "CREATE TRIGGER broken BEFORE UPDATE ON moves WHEN NEW.state = 'discarded'
+        BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    );
+    c.start_coordinator("");
+    c.wait_connected(2);
+    std::thread::sleep(Duration::from_secs(3));
+    sql(&c, B, "DROP TRIGGER broken");
+    std::thread::sleep(Duration::from_secs(40));
+    let j = move_to(&c, B, &[]);
+    assert_eq!(j.code, 0, "{}", j.stderr);
+    settle(&c, "moved");
+}
+
+/// A job does not wait for the next regular try.
+#[test]
+fn a_spawn_hurries_the_activation() {
+    let c = asleep_on_a("", "fake::publish_import=3*return(No space left on device)");
+    let started = std::time::Instant::now();
+    let _job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    let took = started.elapsed();
+    assert_ok(&j, "spawn");
+    assert!(took < Duration::from_secs(30), "after {took:?}");
+}
+
+/// The target is removed before the source deleted its copy: that is the orb again if it was
+/// not used since, else it is kept until an operator chooses it.
+#[test]
+fn the_last_copy_outlives_a_removed_target() {
+    each(&[false, true], |used| {
+        let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+        give_payload(&c, 1);
+        let id = c.orb_id("amp-1");
+        let job = move_bg(&c, B);
+        wait_phase(&c, "committed");
+        c.kill_agent(A);
+        assert_ok(&job.join().unwrap(), "move");
+        c.wait_connected(1);
+        if *used {
+            assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+        }
+        c.kill_agent(B);
+        std::fs::remove_dir_all(state_dir(&c, B)).unwrap();
+        c.wait_connected(0);
+        std::thread::sleep(Duration::from_secs(2));
+        let removed = c.admin(&["agent", "remove", B]);
+        assert_ok(&removed, "agent remove");
+        assert!(
+            removed.stderr.contains("amp-1") && removed.stderr.contains("still has a copy"),
+            "{}",
+            removed.stderr
+        );
+        c.start_agent(A, "");
+        c.wait_connected(1);
+        if *used {
+            std::thread::sleep(Duration::from_secs(4));
+            assert_eq!(holders(&c, id), [A]);
+            assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+            assert!(running(&c, id).is_empty());
+            let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+            assert_eq!(j.code, 4, "{}", j.stderr);
+            assert!(j.stderr.contains("--old-copy"), "{}", j.stderr);
+            let j = c.admin(&["orb", "move", "amp-1", "--cancel", "--old-copy"]);
+            assert_ok(&j, "back to the old copy");
+        }
+        wait_until(Duration::from_secs(20), "the move to end", || {
+            moves(&c).is_empty()
+        });
+        assert_only_on(&c, A, true, None, "back");
+    });
+}
+
+/// A target restored from a backup from before it was told that it has the orb.
+#[test]
+fn a_restored_target_still_has_the_orb() {
+    let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+    give_payload(&c, 1);
+    let id = c.orb_id("amp-1");
+    let job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    let old = backup(&c, B);
+    assert_ok(&job.join().unwrap(), "move");
+    settle(&c, "moved");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    write_work(&c, B, id);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause on B");
+    c.kill_agent(B);
+    restore(&c, B, &old);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    wait_until(Duration::from_secs(20), "the orb put back", || {
+        let db = rusqlite::Connection::open(db_of(&c, B)).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let state = "SELECT state FROM moves ORDER BY rowid DESC LIMIT 1";
+        db.query_row(state, [], |r| r.get::<_, String>(0)).unwrap() == "active"
+    });
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(running(&c, id), [B]);
+    assert!(has_work(&c, B, id));
+}
+
+/// A committed move the target cannot finish: whoever asked hears so soon, `orb show` says
+/// why, and an operator can have the orb back, whatever the target has got to.
+#[test]
+fn a_committed_move_can_be_cancelled() {
+    // The orb never put in place; and put in place, but never recorded as this agent's.
+    each(&["publish", "record"], |stuck| {
+        let points = match *stuck {
+            "publish" => "fake::publish_import=return(broken)",
+            _ => "",
+        };
+        let c = asleep_on_a("", points);
+        give_payload(&c, 1);
+        let id = c.orb_id("amp-1");
+        if *stuck == "record" {
+            sql(
+                &c,
+                B,
+                "CREATE TRIGGER broken BEFORE UPDATE ON moves WHEN NEW.state = 'active'
+                 BEGIN SELECT RAISE(ABORT, 'broken'); END",
+            );
+        }
+        let started = std::time::Instant::now();
+        let j = move_to(&c, B, &[]);
+        assert_ok(&j, "committed");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        for part in ["committed", "waiting for agent-b", "broken"] {
+            assert!(j.stdout.contains(part), "[{stuck}] {}", j.stdout);
+        }
+        let shown = c.admin(&["orb", "show", "amp-1"]).stdout;
+        for part in ["waiting for agent-b", "broken", "next try in"] {
+            assert!(shown.contains(part), "[{stuck}] {shown}");
+        }
+        assert_eq!(holders(&c, id).contains(&B), *stuck == "record");
+        let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+        assert_ok(&j, "cancel");
+        assert!(j.stdout.contains("agent-a again"), "{}", j.stdout);
+        settle(&c, stuck);
+        assert_only_on(&c, A, true, None, stuck);
+        let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+        assert_eq!(j.code, 4, "nothing to cancel: {}", j.stderr);
+    });
+}
+
+/// Processes may be lost, data not: a memory that holds writes the disk lacks stays.
+#[test]
+fn an_unsynced_memory_is_not_left_behind() {
+    let mut c = Cluster::new(&[A, B], 4);
+    c.set_agent_yaml(B, OTHER_CPU);
+    let c = asleep_on_a_with(c, "", "");
+    let id = c.orb_id("amp-1");
+    let file = state_dir(&c, A).join(format!("fake/{id}.json"));
+    let mut st: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    st["checkpoints_unsynced"] = st["checkpoints"].clone();
+    std::fs::write(&file, st.to_string()).unwrap();
+    let j = move_to(&c, B, &["--lose-processes"]);
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(j.stderr.contains("only in its memory"), "{}", j.stderr);
+    settle(&c, "unsynced");
+    assert_only_on(&c, A, true, None, "unsynced");
+}
+
+/// An agent can be told to restore no memory from others: it says so before anything moves.
+#[test]
+fn an_agent_may_refuse_memory_from_others() {
+    let mut c = Cluster::new(&[A, B], 4);
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.start_agent_with_env(B, &[("ORBD_MOVE_MEMORY", "refuse")]);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let (from, to) = match agent_of(&c).as_str() {
+        A => (A, B),
+        _ => {
+            // It started on the one that refuses, and may leave it.
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            assert_ok(&move_to(&c, A, &[]), "away");
+            settle(&c, "away");
+            assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+            (A, B)
+        }
+    };
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let j = move_to(&c, to, &[]);
+    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+    assert!(j.stderr.contains("ORBD_MOVE_MEMORY"), "{}", j.stderr);
+    assert!(moves(&c).is_empty());
+    assert_only_on(&c, from, true, None, "refused");
+}
+
+/// The source is restored, state and all, from before the move: its copy is never used,
+/// `orbd status` names it, and it goes only when the orb's agent says that it has the orb.
+#[test]
+fn a_copy_from_a_backup_is_shown_and_deleted_on_request() {
+    let mut c = asleep_on_a("", "");
+    give_payload(&c, 1);
+    let id = c.orb_id("amp-1");
+    let old = backup(&c, A);
+    let files = files_of(&c, A);
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    write_work(&c, B, id);
+    c.kill_agent(A);
+    restore(&c, A, &old);
+    for (path, bytes) in &files {
+        std::fs::write(path, bytes).unwrap();
+    }
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    let what = wait_problem(&c, "orb_copy");
+    assert!(what.contains("agent-a also has a copy"), "{what}");
+    assert_eq!(holders(&c, id), [A, B]);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(running(&c, id), [B]);
+
+    let delete = |c: &Cluster, on: &str| c.admin(&["orb", "delete-copy", "amp-1", "--on", on]);
+    let j = delete(&c, B);
+    assert_eq!(j.code, 4, "the orb itself: {}", j.stderr);
+    c.kill_agent(B);
+    c.wait_connected(1);
+    let j = delete(&c, A);
+    assert_eq!(j.code, 5, "nobody to ask: {}", j.stderr);
+    assert_eq!(holders(&c, id), [A, B]);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    assert_ok(&delete(&c, A), "delete the copy");
+    assert_eq!(holders(&c, id), [B]);
+    assert!(has_work(&c, B, id));
+    wait_until(Duration::from_secs(10), "no copy named", || {
+        problems(&c).iter().all(|(k, _)| k != "orb_copy")
+    });
+}
+
+/// A move whose rows cannot be written keeps no other from finishing.
+#[test]
+fn one_failing_move_does_not_stop_the_others() {
+    let mut c = Cluster::new(&[A, B], 8);
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    for o in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", o, &[]), "spawn");
+        assert_ok(&c.dispatch("pause", o, &[]), "pause");
+    }
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    let broken = format!(
+        "CREATE TRIGGER broken BEFORE UPDATE ON moves
+         WHEN OLD.orb_id = '{}' AND NEW.phase = 'releasing'
+         BEGIN SELECT RAISE(ABORT, 'broken'); END",
+        c.orb_id("amp-1")
+    );
+    sql(&c, "coordinator", &broken);
+    assert_ok(&move_to(&c, B, &[]), "committed");
+    assert_eq!(moves(&c)[0].1, "committed");
+    let j = c.admin(&["orb", "move", "amp-2", "--to", B]);
+    assert_ok(&j, "the other");
+    assert!(j.stdout.contains("with its memory"), "{}", j.stdout);
+    sql(&c, "coordinator", "DROP TRIGGER broken");
+    settle(&c, "both");
+    assert_only_on(&c, B, true, None, "repaired");
+}
