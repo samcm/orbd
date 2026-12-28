@@ -200,3 +200,137 @@ fn y21_old_copy_that_is_not_there() {
         "said to be back on A, which has none"
     );
 }
+
+const OLD: [&str; 5] = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
+
+/// B's last move: its state, and whether its files are there.
+fn staged_on_b(c: &Cluster) -> (String, bool) {
+    let db = rusqlite::Connection::open(db_of(c, B)).unwrap();
+    let (id, st): (String, String) = db
+        .query_row(
+            "SELECT move_id, state FROM moves ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (st, state_dir(c, B).join("moves").join(id).is_dir())
+}
+
+#[test]
+fn z1_target_copy_kept_until_the_source_took_the_orb_back() {
+    let mut c = asleep_on_a(
+        "agent::move::unfenced=return",
+        "fake::publish_import=return(broken)",
+    );
+    give_payload(&c, 1);
+    let _job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_agent(B);
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = c.admin(&OLD);
+    c.wait_agent_crash(A, CRASH);
+    delete_files(&c, A);
+    c.start_agent(B, "");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        staged_on_b(&c),
+        ("staged".to_string(), true),
+        "the only copy was thrown away"
+    );
+}
+
+#[test]
+fn z2_a_cancel_overtaken_by_locate_is_answered() {
+    let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+    give_payload(&c, 1);
+    let job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_agent(A);
+    assert_ok(&job.join().unwrap(), "move");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    c.kill_agent(B);
+    c.wait_connected(0);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_ok(&c.admin(&["agent", "remove", B]), "agent remove");
+    c.start_agent(A, "fake::inspect=sleep(2500)");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut done = false;
+    std::thread::scope(|s| {
+        s.spawn(|| locate(&c, A, true));
+        std::thread::sleep(Duration::from_millis(700));
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+            .args(OLD)
+            .arg("--config")
+            .arg(c.root().join("coordinator.yaml"))
+            .spawn()
+            .unwrap();
+        for _ in 0..450 {
+            if child.try_wait().unwrap().is_some() {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    assert!(done, "no answer within 45 s");
+}
+
+#[test]
+fn z4_nobody_has_it_and_the_thread_can_start_over() {
+    let mut c = asleep_on_a("", "fake::publish_import=return(broken)");
+    give_payload(&c, 1);
+    let _job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_agent(A);
+    c.wait_connected(1);
+    assert_ok(&c.admin(&["agent", "remove", A]), "remove A");
+    c.kill_agent(B);
+    delete_files(&c, B);
+    let _ = std::fs::remove_dir_all(state_dir(&c, B).join("moves"));
+    sql(
+        &c,
+        B,
+        "DELETE FROM moves; DELETE FROM orbs; DELETE FROM imported_orbs",
+    );
+    c.start_agent(B, "");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(5));
+    let d = c.admin(&["orb", "delete", "amp-1", "--force"]);
+    let k = c.dispatch("spawn", "amp-1", &[]);
+    assert_eq!((d.code, k.code), (0, 0), "{} {}", d.stderr, k.stderr);
+}
+
+#[test]
+fn z7_a_failing_target_left_behind_is_cleaned_up() {
+    let c = asleep_on_a("", "fake::publish_import=2*return(broken)");
+    give_payload(&c, 1);
+    let _job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_ok(&c.admin(&OLD), "old copy");
+    wait_until(Duration::from_secs(40), "B's copy to go", || {
+        !staged_on_b(&c).1
+    });
+    assert_eq!(agent_of(&c), A);
+}
+
+#[test]
+fn z8_old_copy_waits_behind_a_release() {
+    let c = asleep_on_a("agent::move::releasing=1*sleep(5000)", "");
+    give_payload(&c, 1);
+    let id = c.orb_id("amp-1");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ok(&c.admin(&["agent", "remove", B]), "remove B");
+    let j = c.admin(&OLD);
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(holders(&c, id), [B], "A has deleted its copy");
+    assert_ne!(j.code, 0, "said to be back on A, which has none");
+    assert_eq!(agent_of(&c), B);
+}

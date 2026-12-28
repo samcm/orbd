@@ -1039,7 +1039,9 @@ pub async fn moves_of_agent(socket: &Path, agent: &str) -> Result<Vec<String>, C
                 "it is moving to {to}, which has not taken it over yet; the copy here, the only \
                  other one, is given up"
             ),
-            "aborting" if from == agent => "it was to stay on this agent, and is lost".into(),
+            "aborting" if from == agent => {
+                format!("it was to stay on this agent; {to} may still have a copy, or nobody")
+            }
             "releasing" if here => format!(
                 "it is on this agent; {from} may still have a copy from before the move, or have deleted it already. If the orb was not used, {from} not told to delete the copy, and the coordinator not restarted since, it goes back to that by itself; else `orbd orb move <id> --cancel --old-copy` does, if the copy is still there"
             ),

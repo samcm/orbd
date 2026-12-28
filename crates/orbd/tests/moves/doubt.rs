@@ -77,7 +77,7 @@ fn a_cancel_asks_the_source_first() {
     for args in [&cancel[..4], &cancel[..]] {
         let j = c.admin(args);
         assert_eq!(j.code, 4, "{}", j.stdout);
-        assert!(j.stderr.contains("not cancelled"), "{}", j.stderr);
+        assert!(j.stderr.contains("move not cancelled"), "{}", j.stderr);
     }
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "the target finishes");

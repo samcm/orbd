@@ -688,7 +688,10 @@ impl Core {
                 };
                 if h.has_orb() {
                     self.catch_up(&orb, &h).await?;
-                    if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) {
+                    // Nor while an operator decides about a copy, maybe that one.
+                    if self.moves.get(&m.id).is_some_and(|l| l.back.is_some())
+                        || self.ordered(orb.id)
+                    {
                         return Ok(());
                     }
                     self.order(m.id, &orb, &m.source, MoveStep::Release { leftover: None });
@@ -1068,7 +1071,6 @@ impl Core {
 
     /// The source has answered last: nothing is left to do.
     async fn end_move(&mut self, m: MoveRow) -> Result<()> {
-        self.stays(&m, "the move ended meanwhile");
         crate::crash_point!("coordinator::move::ending");
         let (id, orb) = (m.id, m.orb);
         let orb = self
@@ -1078,7 +1080,7 @@ impl Core {
                 store::get_orb(c, orb)
             })
             .await?;
-        self.moves.remove(&id);
+        self.over(id, "the move ended meanwhile");
         if let Some(orb) = orb {
             self.stray_over(orb.id, &m.source, id);
             self.resolve_stray(orb.id).await?;
@@ -1091,10 +1093,9 @@ impl Core {
     /// backup from before. The row says nothing any more; the orb's agent has to.
     async fn row_outdated(&mut self, m: MoveRow) -> Result<()> {
         tracing::warn!(move_id = %m.id, orb = %m.orb, phase = m.phase.as_str(), "what an agent has does not fit an unfinished move recorded here: an old database was put back");
-        self.stays(&m, "the move is not as recorded here");
         let id = m.id;
         self.db.call(move |c| forget_move(c, id)).await?;
-        self.moves.remove(&id);
+        self.over(id, "the move is not as recorded here");
         self.ask_agent(m.orb).await
     }
 
@@ -1183,7 +1184,7 @@ impl Core {
     /// Asks the orb's agent whether it has the orb, before the source's copy goes. The copy
     /// is the orb itself again if that agent was removed and never sent a command.
     async fn drive_release(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
-        if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) {
+        if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) || self.ordered(orb.id) {
             return Ok(());
         }
         let source = self.move_host(&m.source, orb);
@@ -1578,6 +1579,9 @@ impl Core {
         reply: Option<MoveReply>,
     ) -> Result<()> {
         let host = self.move_host(&m.source, orb);
+        if host.removed && old_copy.is_none() {
+            return self.row_outdated(m.clone()).await; // nor has the target anything
+        }
         let query = MoveId::generate();
         // One at a time: an operator waits for the answer of the first.
         let Some(l) = self.moves.get_mut(&m.id).filter(|l| l.back.is_none()) else {
@@ -1682,13 +1686,32 @@ impl Core {
                     self.drive_move(&m, &orb).await?;
                 }
             }
-            _ => self.revert_move(m, &b.why).await?,
+            (_, old_copy) => {
+                // One that only fails still has its copy, which goes once the orb is back.
+                if old_copy.is_some() && !self.move_host(&m.target, &orb).removed {
+                    self.note_stray(orb.id, &m.target, id, from.clone());
+                }
+                self.revert_move(m, &b.why).await?
+            }
         }
         if let Some(reply) = b.reply {
             let lost = format!("what the orb did on {to}, if it ran there, is lost");
             let _ = reply.send(Ok(format!("back to the copy on {from}; {lost}")));
         }
         Ok(())
+    }
+
+    /// The move has no row any more: whoever still waits for it, or for a way back, hears `why`.
+    pub(super) fn over(&mut self, id: MoveId, why: &str) {
+        let Some(l) = self.moves.remove(&id) else {
+            return;
+        };
+        for reply in [l.reply, l.back.and_then(|b| b.reply)]
+            .into_iter()
+            .flatten()
+        {
+            let _ = reply.send(Err(GrpcStatus::failed_precondition(why)));
+        }
     }
 
     /// The way back is dropped: the source does not have what the orb would go back to, or
@@ -1702,20 +1725,22 @@ impl Core {
         let Some(b) = l.back.take() else {
             return;
         };
-        let status = GrpcStatus::failed_precondition(format!(
-            "not cancelled: {why}. The copy on {to} may be the only one; nothing was changed"
-        ));
         match (b.reply, b.old_copy) {
             (Some(reply), _) => {
-                let _ = reply.send(Err(status));
+                let _ = reply.send(Err(GrpcStatus::failed_precondition(format!(
+                    "{why}. The copy on {to} may be the only one; nothing was changed"
+                ))));
             }
             (None, Some(_)) => {
                 l.enter();
                 l.cancelling = false;
+                let status = GrpcStatus::failed_precondition(format!(
+                    "{why}, and {to} may have thrown its copy away already"
+                ));
                 self.answer(m.id, Err(status));
             }
             (None, None) => {
-                l.wait = (l.wait * 2).min(RESEND_MAX);
+                l.wait = (l.wait * 2).min(if l.urgent { RESEND_JOB } else { RESEND_MAX });
                 l.problem = Some(format!("{to}: {}; to go back, {why}", b.why));
             }
         }

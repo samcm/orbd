@@ -524,9 +524,11 @@ impl Core {
                 .filter_map(|(at, h)| Some((at.clone(), h.move_id?)))
                 .collect();
             parts.sort_by_key(|(at, _)| name(at));
+            // Not of a move that was committed: until its source has taken the orb back, that
+            // may be the only copy.
             let aborting = |id| {
-                rows.iter()
-                    .any(|m| m.id == id && m.phase == Phase::Aborting)
+                let never = |m: &MoveRow| m.phase == Phase::Aborting && m.generation.is_none();
+                rows.iter().any(|m| m.id == id && never(m))
             };
             let held_up = rows.iter().any(|m| m.phase.holds());
             discard = parts
@@ -624,6 +626,7 @@ impl Core {
             let h = s.held[&at].clone();
             tracing::warn!(orb = %id, recorded = %name(&orb.location), location = %name(&at), generation = h.generation, "an operator says where the orb is");
             let (to, now) = (at.clone(), unix_ms_now());
+            let rows = self.db.call(move |c| moves::moves_of(c, id)).await?;
             let done = self
                 .db
                 .call(move |c| moves::adopt(c, id, &to, h.generation, h.state.as_ref(), now))
@@ -633,6 +636,11 @@ impl Core {
                 s.answer(Err(format!("{e:#}")));
                 return Ok(());
             }
+            // Their rows went, if that changed where the orb is.
+            for m in rows.iter().filter(|_| at != orb.location) {
+                self.over(m.id, "`orbd orb locate` settled meanwhile where the orb is");
+            }
+            let s = self.strays.get_mut(&id).expect("has an order");
             // Until it is usable there.
             s.problem = next
                 .as_ref()

@@ -208,8 +208,9 @@ enum OrbCommand {
         /// its copy away. Refused once the orb is there.
         #[arg(long, conflicts_with_all = ["to", "lose_processes"])]
         cancel: bool,
-        /// With `--cancel`, when the agent the orb moved to was removed after the orb ran
-        /// there: go back to the old agent's copy. What the orb did since is lost.
+        /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
+        /// removed: go back to the old agent's copy without asking it. What the orb did there,
+        /// if it ran, is lost.
         #[arg(long, requires = "cancel")]
         old_copy: bool,
         #[command(flatten)]
