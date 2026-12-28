@@ -574,6 +574,20 @@ mod tests {
         .to_string()
     }
 
+    /// A moved QEMU orb has its base in its own directory, whatever it was made from.
+    #[test]
+    fn moved_qemu_orbs_pin_no_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let shared = qemu_recipe(state, "projects/p");
+        orb(state, 0, shared.clone());
+        assert_eq!(orb_bases(state).unwrap().len(), 1);
+        let own = shared.replace("projects/p/disk.raw", "orbs/x/base.raw");
+        assert_ne!(own, shared);
+        orb(state, 0, own);
+        assert!(orb_bases(state).unwrap().is_empty());
+    }
+
     /// A Firecracker orb's disk is a standalone copy: the base it was copied from goes
     /// once idle, like one no orb was ever built on; deleting moves it into the trash.
     #[test]

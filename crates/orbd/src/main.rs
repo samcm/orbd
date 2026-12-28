@@ -202,7 +202,7 @@ enum OrbCommand {
     /// Move an orb that is asleep or stopped to another agent, disk and all, and wait
     /// until it is there. Its memory checkpoint moves too if the other agent can restore
     /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
-    /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
+    /// and the move is refused without `--lose-processes`. Only VM orbs on Linux, between
     /// agents of one architecture; a running one only with `--running`. A job from Amp for the orb
     /// cancels a move that is still copying: the orb then wakes where it was. The move
     /// goes on if this command is interrupted.

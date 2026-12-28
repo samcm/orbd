@@ -752,7 +752,7 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     }
     if o.blocked_by_room() {
         h.push(format!(
-            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
+            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, not Docker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
             gib(o.memory_bytes)
         ));
     }

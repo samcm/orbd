@@ -12,6 +12,7 @@ pub mod flowlog;
 pub mod guest;
 pub mod images;
 pub mod jail;
+pub mod moves;
 pub mod net;
 pub mod reflink;
 

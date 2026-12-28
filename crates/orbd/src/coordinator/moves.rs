@@ -447,7 +447,8 @@ impl Core {
             let which = if source.support.is_none() { from } else { to };
             return no(format!(
                 "{which} cannot move {runtime} orbs: it does not run them, its orbd is too \
-                 old, or orbs of that runtime cannot be moved (only firecracker ones can)"
+                 old, or orbs of that runtime cannot be moved (firecracker ones can, and \
+                 qemu ones between Linux hosts)"
             ));
         };
         if a.format != b.format {

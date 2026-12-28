@@ -483,16 +483,18 @@ the orb's files and processes even if its thread is in use.
 agent, e.g. off one that has no room to wake it, and returns once it is there. With
 `--running` it moves one that runs, too (below):
 
-- Only `firecracker` orbs, between agents of one architecture that both run an orbd that can
-  move orbs. It is refused, with nothing changed, for a running orb (without `--running`), one
-  that is faulted, being deleted or has a job, and when the other agent is away, short of
-  disk, too small for the orb, or does not allow its image or egress policy.
+- `firecracker` orbs, and `qemu` ones between Linux hosts, between agents of one architecture
+  that both run an orbd that can move orbs. It is refused, with nothing changed, for a running
+  orb (without `--running`), one that is faulted, being deleted or has a job, and when the
+  other agent is away, short of disk, too small for the orb, or does not allow its image or
+  egress policy.
 - The disk always moves (an archived one as it is, but the other agent must have room for all
   of the disk). The memory checkpoint moves only to an
-  agent that can restore it: the same Firecracker, host kernel release, CPU model, stepping,
-  microcode and flags, and the same state and run directories. To any other, the orb's processes would be lost: the move is
-  refused, saying so, unless you pass `--lose-processes`. A sleep held in RAM is written to
-  disk first.
+  agent that can restore it: the same Firecracker (or QEMU, guest kernel and nested KVM
+  setting), host kernel release, CPU model, stepping, microcode and flags, and for
+  Firecracker the same state and run directories. To any other, the orb's processes would be
+  lost: the move is refused, saying so, unless you pass `--lose-processes`. A sleep held in
+  RAM is written to disk first.
 - The orb's old agent keeps it until the other one has all of it, checked and on disk. A
   failure of either agent, the coordinator or the network before then leaves the orb where
   it was; after then the move is finished as soon as they are back.
@@ -517,6 +519,11 @@ agent, e.g. off one that has no room to wake it, and returns once it is there. W
   asking it; should the orb have run there, that work is lost.
 - An orb whose memory checkpoint may hold file writes that its disk lacks does not move
   without it, `--lose-processes` or not: let it wake and sleep again first.
+- A `qemu` orb's disk is stored as what differs from its base image or project snapshot. The
+  base goes along, and on the new agent the orb has it to itself: it takes that much more disk
+  there than before, until the orb is deleted.
+- Docker orbs do not move. They have no memory to keep, and what they wrote is in a layer and
+  in volumes that belong to that host's Docker, which has no safe way to hand them over.
 
 **Running orbs.** This is not a live migration. `orbd orb move <orb> --to <agent> --running`
 puts the orb to sleep, moves it with its memory and wakes it on the new agent. Its processes
@@ -554,8 +561,10 @@ has the copy; once it was told to delete it, never by itself.
 orb's secrets. An agent checks everything it receives (names, sizes, the recipe, the egress
 policy, and before a restored VM runs that its devices are those orbd gives it). But
 Firecracker reads a memory checkpoint's state file before that last check, and the CPU state in
-it could have virtualisation exposed to the orb. `ORBD_MOVE_MEMORY=refuse` on an agent closes
-that: it takes no memory from others, and their orbs move there only with `--lose-processes`.
+it could have virtualisation exposed to the orb; QEMU, which starts only with the arguments the
+new agent itself would give it, reads the state of its devices from the checkpoint.
+`ORBD_MOVE_MEMORY=refuse` on an agent closes that: it takes no memory from others, and their
+orbs move there only with `--lose-processes`.
 (`nested=0` for the host's KVM module closes the second part alone.) A hostile old agent can
 keep its copy of an orb whatever it answers, and a hostile new one can destroy the orb. An
 agent cannot get an orb that was not moved to it by saying that it has it.

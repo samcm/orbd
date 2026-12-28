@@ -7,7 +7,7 @@
 //! output lent to it (owned by the orb's uid while it runs, then taken back: still the
 //! file the agent created, owned by root again). The qcow2's backing file is pinned to
 //! the orb's base and an external data file is refused, so the header names no other
-//! file either.
+//! file either. The same goes for the overlay of an orb that another agent sent.
 
 use super::jail::{Ids, Jailer};
 use super::{OpContext, RuntimeError, bounded, io_err, on_path};
@@ -188,6 +188,64 @@ fn check_qcow2(disk: &Path) -> std::io::Result<()> {
         3 => Ok(()),
         v => bad(format!("qcow2 version {v}")),
     }
+}
+
+/// Makes the qcow2 overlay `disk`, from another host, one over the raw disk `base` (which need
+/// not be there yet): its header, which QEMU goes by, names that file and no other. It must be
+/// a disk of `size` bytes.
+pub async fn adopt_qcow2(
+    tools: &DiskTools<'_>,
+    ctx: &OpContext,
+    qemu_img: &Path,
+    disk: &Path,
+    base: &Path,
+    size: u64,
+) -> Result<(), RuntimeError> {
+    let bad = |e: std::io::Error| RuntimeError::Other(format!("the orb's disk: {e}"));
+    check_qcow2(disk).map_err(bad)?;
+    let lent = tools.lend(disk).map_err(bad)?;
+    // `-u`: only the header is written, and no backing file is opened.
+    let mut args: Vec<OsString> = ["rebase", "-q", "-u", "-f", "qcow2", "-F", "raw", "-b"]
+        .map(Into::into)
+        .into();
+    args.extend([base.into(), disk.into()]);
+    let program = qemu_img.to_string_lossy();
+    let ran = tools
+        .run(ctx, &program, &args, &[(disk, Access::Write)])
+        .await;
+    let f = tools.take_back(lent).map_err(bad)?;
+    let (code, _) = ran?;
+    if code != Some(0) {
+        return Err(RuntimeError::Other(format!(
+            "{program} rebase: exit {code:?}"
+        )));
+    }
+    check_qcow2(disk)
+        .and_then(|()| overlay_of(&f))
+        .and_then(|found| match found == (base.to_owned(), size) {
+            true => f.sync_all(),
+            false => Err(std::io::Error::other(format!(
+                "an overlay of {} bytes over {}, not of {size} over {}",
+                found.1,
+                found.0.display(),
+                base.display()
+            ))),
+        })
+        .map_err(bad)
+}
+
+/// The backing file a qcow2 header names, and the size of the disk.
+fn overlay_of(f: &std::fs::File) -> std::io::Result<(PathBuf, u64)> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::FileExt;
+    let mut header = [0u8; 32];
+    f.read_exact_at(&mut header, 0)?;
+    let be64 = |o: usize| u64::from_be_bytes(header[o..o + 8].try_into().expect("8 bytes"));
+    let len = u32::from_be_bytes(header[16..20].try_into().expect("4 bytes"));
+    // QEMU's own limit.
+    let mut name = vec![0; len.min(1023) as usize];
+    f.read_exact_at(&mut name, be64(8))?;
+    Ok((OsString::from_vec(name).into(), be64(24)))
 }
 
 /// Escapes a path for a QEMU option string.
@@ -412,6 +470,50 @@ mod tests {
             .unwrap()
             .windows(needle.len())
             .any(|w| w == needle)
+    }
+
+    /// An overlay from another host opens nothing but the orb's own base, whatever it names.
+    #[tokio::test]
+    async fn an_overlay_from_another_host_is_put_over_the_orbs_base() {
+        if on_path(Path::new("qemu-img")).is_none() {
+            eprintln!("skipped: needs qemu-img");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (disk, base) = (d.join("disk.qcow2"), d.join("orbs/7/base.raw"));
+        let tools = DiskTools::new(None);
+        let ctx = ctx();
+        let adopt = |size| {
+            let (tools, ctx, disk, base) = (&tools, &ctx, &disk, &base);
+            async move { adopt_qcow2(tools, ctx, Path::new("qemu-img"), disk, base, size).await }
+        };
+        // A long name, a pseudo file name, no base at all; the file is never looked for.
+        for named in [
+            format!("-F raw -b {}/secret", "a".repeat(600)),
+            r#"-F raw -b 'json:{"driver":"raw","file":{"driver":"file","filename":"/etc/shadow"}}'"#
+                .into(),
+            "-F qcow2 -b secret".into(),
+            String::new(),
+        ] {
+            sh(&format!(
+                "cd {} && rm -f disk.qcow2 && qemu-img create -q -f qcow2 -u {named} disk.qcow2 32M",
+                d.display()
+            ));
+            adopt(32 << 20).await.unwrap();
+            let f = std::fs::File::open(&disk).unwrap();
+            assert_eq!(overlay_of(&f).unwrap(), (base.clone(), 32 << 20), "{named}");
+        }
+        let e = adopt(64 << 20).await.unwrap_err();
+        assert!(e.to_string().contains("not of"), "{e}");
+        sh(&format!(
+            "cd {} && qemu-img create -q -f qcow2 -o data_file=x.raw,data_file_raw=on disk.qcow2 32M",
+            d.display()
+        ));
+        let e = adopt(32 << 20).await.unwrap_err();
+        assert!(e.to_string().contains("external data file"), "{e}");
+        std::fs::write(&disk, [0; 4096]).unwrap();
+        assert!(adopt(32 << 20).await.is_err(), "no qcow2");
     }
 
     /// As root with qemu-img and e2fsprogs (skipped otherwise unless `ORBD_TEST_JAIL=1`

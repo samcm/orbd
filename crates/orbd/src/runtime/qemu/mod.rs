@@ -8,6 +8,7 @@
 //! ```text
 //! <state>/orbs/<orb>/vm.json                  immutable recipe (resources, base disk, network)
 //!                   /disk.qcow2               overlay over a raw base (image or project snapshot)
+//!                   /base.raw                 that base, for an orb moved here (see `moves`)
 //!                   /checkpoints/<gen>/       published: memory, manifest.json[, consumed]
 //!                   /checkpoints/<gen>.tmp/   save in progress (complete once manifest.json exists)
 //!                   /logs/{qemu.log,console.log}
@@ -50,6 +51,7 @@
 
 pub mod fence;
 mod guest;
+mod moves;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::{
@@ -181,6 +183,9 @@ impl BaseDisk {
 pub(crate) fn recipe_bases(json: &[u8]) -> Option<Vec<String>> {
     let recipe: VmRecipe = serde_json::from_slice(json).ok()?;
     let mut bases = Vec::new();
+    if moves::is_own(&recipe.base.path) {
+        return Some(bases);
+    }
     match serde_json::from_str(&recipe.base.source) {
         Ok(BaseSource::Image { key, .. }) => bases.push(format!("images/{key}")),
         Ok(BaseSource::ProjectSnapshot { key }) => bases.push(format!("projects/{key}")),
@@ -538,7 +543,6 @@ impl QemuRuntime {
             binds.extend([
                 Bind::at(&config.qemu.path, Access::Exec),
                 Bind::at(&config.kernel.path, Access::Read),
-                Bind::at(base, Access::Read),
                 Bind::at(&op.dir, Access::Write),
                 Bind {
                     src: jail::socket_dir(&rp.dir, ids, &["qemu.pid", "qmp.sock", "guest.sock"])?,
@@ -546,6 +550,10 @@ impl QemuRuntime {
                     access: Access::Write,
                 },
             ]);
+            // Its own is in its directory, for others to read only.
+            if !moves::is_own(base) {
+                binds.push(Bind::at(base, Access::Read));
+            }
             if let LaunchKind::Restore { generation } = kind {
                 let dir = self.checkpoints(orb).published(generation);
                 jail::traversable(&dir, ids)?;
@@ -1771,6 +1779,54 @@ impl Runtime for QemuRuntime {
 
     fn guest(&self) -> &dyn GuestControl {
         self
+    }
+
+    fn moves(&self) -> Option<String> {
+        cfg!(target_os = "linux").then(|| self.restore_identity())
+    }
+
+    async fn export(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        ctx: &OpContext,
+    ) -> Result<super::Export, RuntimeError> {
+        let _lock = bounded(ctx, self.lock(orb.id)).await?;
+        self.export_locked(orb.id, checkpoint).await
+    }
+
+    fn check_import(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        header: &crate::bundle::Header,
+    ) -> Result<(), String> {
+        moves::check(orb, checkpoint, header).map(|_| ())
+    }
+
+    async fn stage_import(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        header: crate::bundle::Header,
+        dir: &Path,
+    ) -> Result<(), RuntimeError> {
+        self.stage_moved(orb, checkpoint, header, dir).await
+    }
+
+    async fn publish_import(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
+        let _lock = self.lock(orb).await;
+        super::vm::moves::publish(&dir.join("orb"), &self.orb_paths(orb).dir)
+    }
+
+    fn has_disk(&self, orb: OrbId) -> bool {
+        self.has_whole_disk(orb)
+    }
+
+    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
+        let _lock = self.lock(orb).await;
+        let dir = self.orb_paths(orb).dir;
+        super::vm::moves::discard(orb, &self.state_dir, dir, self.trash(), placed).await
     }
 }
 

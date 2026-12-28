@@ -21,15 +21,12 @@
 //! ```
 
 use super::api::{Api, VmConfig};
-use super::{
-    Checkpoints, DiskSource, FirecrackerRuntime, MANIFEST, NetAttachment, Observed, VmRecipe,
-};
+use super::{Checkpoints, DiskSource, FirecrackerRuntime, MANIFEST, Observed, VmRecipe};
 use crate::bundle::{Header, Source};
 use crate::model::{MIB, OrbDefinition, OrbId, RuntimeKind, SleepCheckpointRef};
-use crate::runtime::vm::fsutil::{
-    create_private_dir, fsync_dir, read_json, remove_via_trash, rename_durable, write_json_atomic,
-};
-use crate::runtime::vm::{egress, io_err, jail, net};
+use crate::runtime::vm::fsutil::{create_private_dir, fsync_dir, read_json, write_json_atomic};
+use crate::runtime::vm::moves::{self, is_name};
+use crate::runtime::vm::{egress, io_err, net};
 use crate::runtime::{ArchiveInfo, Export, RuntimeError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -47,14 +44,6 @@ const MAX_SMALL: u64 = 64 * MIB;
 #[serde(deny_unknown_fields)]
 struct Meta {
     recipe: VmRecipe,
-}
-
-/// Whether `s` can only be a file name.
-fn is_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && !s.starts_with('.')
-        && !s.contains(|c: char| c == '/' || c == '\\' || c.is_control())
 }
 
 /// Judges an export's header: the recipe must be `orb`'s and the files exactly those of a
@@ -112,27 +101,11 @@ pub(super) fn check(
     Ok(recipe)
 }
 
-fn publish(staged: &Path, dest: &Path) -> Result<(), RuntimeError> {
-    match (staged.is_dir(), dest.is_dir()) {
-        (true, false) => rename_durable(staged, dest).map_err(io_err),
-        // Renamed by an earlier call; its fsync may not have happened.
-        (false, true) => fsync_dir(dest.parent().unwrap_or(dest)).map_err(io_err),
-        (true, true) => Err(RuntimeError::Other("the orb exists here already".into())),
-        (false, false) => Err(RuntimeError::NotFound("nothing staged".into())),
-    }
-}
-
 /// Whether the orb's directory `dir` holds its disk or its archive: one is always complete.
 pub(super) fn has_disk(dir: &Path) -> bool {
     ["disk.raw", ARCHIVE]
         .iter()
         .any(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
-}
-
-/// Removes an orb's directory for good. Ok only if no copy is left, in the trash neither.
-fn remove_copy(dir: &Path, trash: &Path, orb: OrbId) -> std::io::Result<()> {
-    remove_via_trash(dir, trash)?;
-    crate::runtime::vm::purge_trashed(trash, orb)
 }
 
 /// What of `vm` is not as orbd configures the VM of `recipe`, if anything.
@@ -265,15 +238,7 @@ impl FirecrackerRuntime {
             take(ARCHIVE, &to)?;
             write_json_atomic(&to.join(ARCHIVE_META), &info).map_err(io_err)?;
         }
-        let policy = from.join(egress::POLICY_FILE);
-        let policy = match policy.is_file() {
-            true => Some(std::fs::read(&policy).map_err(io_err)?),
-            false => None,
-        };
-        if let Some(p) = &policy {
-            let spec = orb.spec.template.requirements.egress.as_ref();
-            egress::import_applied(p, spec, &to).map_err(RuntimeError::Other)?;
-        }
+        let policy = moves::take_policy(orb, &from, &to)?;
         if let Some(cp) = checkpoint {
             let cps = Checkpoints::new(orb.id, to.join("checkpoints"), self.trash());
             let published = cps.published(cp.generation);
@@ -294,15 +259,7 @@ impl FirecrackerRuntime {
             fsync_dir(&to.join("checkpoints")).map_err(io_err)?;
         }
         let ids = self.jail_ids(orb.id)?;
-        let restricted =
-            orb.egress_policy().is_some() || recipe.net.is_restricted() || policy.is_some();
-        let (id, state, source) = (orb.id, self.state_dir.clone(), recipe.net.clone());
-        recipe.net = tokio::task::spawn_blocking(move || {
-            NetAttachment::moved(id, &state, &source, ids, restricted)
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(e.to_string()))?
-        .map_err(|e| RuntimeError::Other(format!("network: {e}")))?;
+        recipe.net = moves::take_net(orb, &self.state_dir, &recipe.net, ids, policy).await?;
         // This host must be able to boot it.
         self.machine(&recipe)?;
         write_json_atomic(&to.join("vm.json"), &recipe).map_err(io_err)?;
@@ -312,31 +269,13 @@ impl FirecrackerRuntime {
 
     /// [`crate::runtime::Runtime::publish_import`], the caller holding the orb's lock.
     pub(super) fn publish_moved(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
-        publish(&dir.join("orb"), &self.orb_paths(orb).dir)
+        moves::publish(&dir.join("orb"), &self.orb_paths(orb).dir)
     }
 
     /// [`crate::runtime::Runtime::discard_import`], the caller holding the orb's lock.
     pub(super) async fn discard_moved(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        let (state, dir, trash) = (
-            self.state_dir.clone(),
-            self.orb_paths(orb).dir,
-            self.trash(),
-        );
-        if !placed && dir.exists() {
-            // Not the import's, and the claims are its own.
-            return Ok(());
-        }
-        tokio::task::spawn_blocking(move || {
-            if placed {
-                remove_copy(&dir, &trash, orb)?;
-            }
-            net::release(orb, &state);
-            jail::release(&state, orb);
-            Ok(())
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(e.to_string()))?
-        .map_err(io_err)
+        let dir = self.orb_paths(orb).dir;
+        moves::discard(orb, &self.state_dir, dir, self.trash(), placed).await
     }
 
     /// Whether the VM loaded from a checkpoint another agent saved is the one orbd would
@@ -365,6 +304,7 @@ mod tests {
     use super::*;
     use crate::bundle::FileEntry;
     use crate::model::*;
+    use crate::runtime::vm::net::NetAttachment;
 
     const DISK_BYTES: u64 = 1 << 30;
 
@@ -510,76 +450,6 @@ mod tests {
         let mut other = header(&orb, |_| {}, &[disk]);
         other.orb = OrbId(uuid::Uuid::nil());
         assert!(check(&orb, None, &other).is_err());
-    }
-
-    /// The guest's addresses come from the source, but only ones orbd gives.
-    #[test]
-    fn foreign_network_attachments_are_refused() {
-        let state = tempfile::tempdir().unwrap();
-        let id = OrbId(uuid::Uuid::from_u128(7));
-        let mut tap = NetAttachment::user(id, Default::default());
-        let refused = |net: &NetAttachment| {
-            let e = NetAttachment::moved(id, state.path(), net, None, false).unwrap_err();
-            assert!(!state.path().join("net").exists(), "{e}");
-            e
-        };
-        refused(&tap);
-        tap.backend = net::NetBackend::Tap {
-            netns: format!("orbd-{id}"),
-            index: 4,
-        };
-        let edits: [fn(&mut NetAttachment); 6] = [
-            |n| n.mac = "02:00:00:00:00:01".into(),
-            |n| n.ipv4_cidr = "169.254.0.15/24".into(),
-            |n| n.ipv4_cidr = "10.0.2.16/24".into(),
-            |n| n.ipv4_cidr = "10.0.2.15/24; reboot".into(),
-            |n| n.ipv4_gateway = "10.0.2.3".into(),
-            |n| n.mtu = 9000,
-        ];
-        for edit in edits {
-            let mut bad = tap.clone();
-            edit(&mut bad);
-            refused(&bad);
-        }
-    }
-
-    /// Publishing is one rename, and can be repeated after a crash anywhere.
-    #[test]
-    fn a_staged_orb_is_published_once() {
-        let d = tempfile::tempdir().unwrap();
-        let (staged, dest) = (d.path().join("moves/orb"), d.path().join("orbs/7"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        let nothing = publish(&staged, &dest).unwrap_err();
-        assert!(matches!(nothing, RuntimeError::NotFound(_)), "{nothing}");
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::write(staged.join("disk.raw"), "disk").unwrap();
-        publish(&staged, &dest).unwrap();
-        assert!(!staged.exists());
-        publish(&staged, &dest).unwrap();
-        assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
-        // Never over an orb that is there.
-        std::fs::create_dir_all(&staged).unwrap();
-        assert!(publish(&staged, &dest).is_err());
-        assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
-    }
-
-    /// A copy is gone only when nothing of it is left, an earlier try's trash included.
-    #[test]
-    fn a_copy_is_removed_from_the_trash_too() {
-        let d = tempfile::tempdir().unwrap();
-        let (orb, other) = (orb().id, OrbId(uuid::Uuid::from_u128(8)));
-        let trash = d.path().join("trash");
-        let dir = d.path().join("orbs").join(orb.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        // Renamed there by a deletion that then failed.
-        let earlier = trash.join(format!("{orb}-0123"));
-        let others = trash.join(format!("{other}-0123"));
-        for t in [&earlier, &others] {
-            std::fs::create_dir_all(t).unwrap();
-        }
-        remove_copy(&dir, &trash, orb).unwrap();
-        assert!(!dir.exists() && !earlier.exists() && others.exists());
-        remove_copy(&dir, &trash, orb).unwrap();
     }
 
     /// A snapshot from elsewhere runs only as the VM orbd would have made.

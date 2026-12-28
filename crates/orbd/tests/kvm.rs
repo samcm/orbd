@@ -1994,7 +1994,7 @@ impl Drop for SecondHost {
 #[cfg(target_os = "linux")]
 fn orbs_move_between_agents() {
     if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        eprintln!("NOTICE: only Firecracker orbs are held or archived; skipped");
         return;
     }
     let mut c = cluster(1);
@@ -2121,10 +2121,6 @@ fn orbs_move_between_agents() {
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
 fn a_running_orb_moves_and_goes_on() {
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
-        return;
-    }
     let mut c = cluster(1);
     let second = SecondHost::new(&c);
     let _vms = Vms(c.root().to_owned());
@@ -2135,6 +2131,7 @@ fn a_running_orb_moves_and_goes_on() {
         .root()
         .join("agents/agent-b/state/orbs")
         .join(on_a.file_name().unwrap());
+    let (_, id) = wait_marker(&on_a);
     wait_progress(&on_a, (0, 0));
     let bootstraps = line_count(&on_a, "fake-amp-bootstrap:");
     let same_process = |orb: &Path, (pid, n): (u32, u64), after: usize| {
@@ -2185,6 +2182,9 @@ fn a_running_orb_moves_and_goes_on() {
     assert_continuous(&on_b);
     assert_eq!(line_count(&on_b, "fake-amp-bootstrap:"), 0);
     assert_eq!(vmm_pids(c.root()).len(), 1);
+    // A QEMU orb took its base along, and brings it back.
+    let own_base = |orb: &Path| orb.join("base.raw").is_file();
+    assert_eq!(own_base(&on_b), runtime() == "qemu");
     // Amp finds it running, and all goes on as usual.
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
@@ -2192,6 +2192,24 @@ fn a_running_orb_moves_and_goes_on() {
     let last = samples(&console(&on_b)).0[asleep - 1];
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     same_process(&on_b, last, asleep);
+    let (pid, n) = *samples(&console(&on_b)).0.last().unwrap();
+    let back = c.admin(&["orb", "move", "amp-1", "--to", "agent-a", "--running"]);
+    assert_ok(&back, "move back");
+    wait_until(Duration::from_secs(20), "the copy there deleted", || {
+        !on_b.exists()
+    });
+    wait_progress(&on_a, (0, 0));
+    assert_continuous(&on_a);
+    let first = samples(&console(&on_a)).0[0];
+    assert!(first.0 == pid && first.1 > n, "{first:?} after {n}");
+    assert_eq!(own_base(&on_a), runtime() == "qemu");
+    // Its disk is whole: it boots, as before.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    for (dir, _, _) in checkpoint_files(&on_a) {
+        std::fs::remove_dir_all(on_a.join("checkpoints").join(dir)).unwrap();
+    }
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "cold boot");
+    assert_eq!(wait_marker(&on_a), (false, id), "the same disk");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     assert!(!on_a.exists() && !on_b.exists());
 }
@@ -2202,10 +2220,6 @@ fn a_running_orb_moves_and_goes_on() {
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
 fn memory_does_not_move_to_a_different_host() {
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
-        return;
-    }
     let mut c = cluster(1);
     let second = SecondHost::new(&c);
     let _vms = Vms(c.root().to_owned());
@@ -3274,10 +3288,6 @@ fn restricted_egress_reaches_only_its_allowlist() {
 #[cfg(target_os = "linux")]
 fn a_moved_orb_keeps_its_restricted_egress() {
     use upstream::a;
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
-        return;
-    }
     let _up = upstream::start(vec![
         (
             "allowed.orbd.test",
@@ -3385,7 +3395,7 @@ fn a_moved_orb_keeps_its_restricted_egress() {
 #[cfg(target_os = "linux")]
 fn an_archive_moves_only_where_it_fits_unpacked() {
     if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        eprintln!("NOTICE: only Firecracker orbs are held or archived; skipped");
         return;
     }
     let mut c = cluster(2);
