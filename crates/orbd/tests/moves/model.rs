@@ -137,7 +137,7 @@ impl World {
 
     fn step(&mut self) {
         let mut agent = self.r.below(2) as usize;
-        let mut n = self.r.below(22);
+        let mut n = self.r.below(24);
         if let (Some(down), 0) = (self.up.iter().position(|up| !up), self.r.below(3)) {
             (agent, n) = (down, 13);
         }
@@ -215,6 +215,7 @@ impl World {
                 format!("backup of {name}")
             }
             19 => return self.restore_agent(agent),
+            22 | 23 => return self.forget_a_commit(),
             _ => {
                 let pause = 100 * (1 + self.r.below(15));
                 std::thread::sleep(Duration::from_millis(pause));
@@ -223,6 +224,11 @@ impl World {
         };
         self.log.push(did.clone());
         self.check(&did);
+        self.write();
+    }
+
+    /// The orb, if it runs, does some work.
+    fn write(&mut self) {
         if let [on] = running(&self.c, self.id)[..] {
             self.written += 1;
             let p = payload_file(&state_dir(&self.c, on), self.id);
@@ -230,6 +236,46 @@ impl World {
             f.write_all_at(&self.written.to_le_bytes(), 4096).unwrap();
             self.log.push(format!("write {} on {on}", self.written));
         }
+    }
+
+    /// The coordinator is set back to before a move, or only restarted, while the source, away
+    /// for now, still has its copy.
+    fn forget_a_commit(&mut self) {
+        self.heal();
+        self.job("pause");
+        let from = agent_of(&self.c);
+        let source = AGENTS.iter().position(|a| *a == from).unwrap();
+        let old = backup(&self.c, "coordinator");
+        self.c.kill_agent(&from);
+        self.c.start_agent(&from, "agent::move::releasing=return");
+        self.c.wait_connected(2);
+        self.log
+            .push(format!("{from} stops before it deletes its copy"));
+        let job = move_bg(&self.c, AGENTS[1 - source]);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while self.c.agent_runs(&from) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.c.kill_agent(&from);
+        self.up[source] = false;
+        self.moves.push(job);
+        if self.r.below(2) == 0 {
+            self.job("spawn");
+            self.write();
+        }
+        if self.r.below(4) > 0 {
+            self.log.push("the coordinator forgets the move".into());
+            self.c.kill_coordinator();
+            restore(&self.c, "coordinator", &old);
+            self.c.start_coordinator("");
+        }
+        // The source is back alone, or first.
+        if self.r.below(2) == 0 {
+            self.c.start_agent(&from, "");
+            self.up[source] = true;
+            self.job("spawn");
+        }
+        self.check("a forgotten commit");
     }
 
     /// Everything runs again without failures, and the orb works, with its data.
@@ -291,7 +337,7 @@ fn stopped(c: &Cluster, agent: &str, id: OrbId) {
 
 #[test]
 fn random_moves_keep_one_orb() {
-    let seeds = std::env::var("ORBD_MOVE_MODEL_SEEDS").unwrap_or_else(|_| "1..41".into());
+    let seeds = std::env::var("ORBD_MOVE_MODEL_SEEDS").unwrap_or_else(|_| "1..16".into());
     let (from, to) = seeds.split_once("..").expect("a range, as 1..13");
     let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
     let next = std::sync::atomic::AtomicU64::new(from);

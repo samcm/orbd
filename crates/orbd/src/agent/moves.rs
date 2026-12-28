@@ -694,6 +694,7 @@ async fn release(sh: &Arc<Shared>, o: &MoveOrder, leftover: Option<&str>) -> Ans
     let rt = mover(sh, &definition)?;
     let until = Instant::now() + STEP_BUDGET;
     let ctx = maintenance::context(orb, 0, until, until);
+    crate::crash_point!("agent::move::releasing");
     rt.delete(orb, &ctx).await.map_err(runtime_failure)?;
     crate::crash_point!("agent::move::deleted");
     sh.db
