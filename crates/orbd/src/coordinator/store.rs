@@ -777,9 +777,12 @@ pub fn queued_for(c: &Connection, ep: &str, orb: &str) -> Result<Vec<Req>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// The orbs with queued requests, the one that waits longest first: they get room, or their
+/// turn to move, in that order.
 pub fn queue_keys(c: &Connection) -> Result<Vec<(String, String)>> {
     let mut st = c.prepare(
-        "SELECT DISTINCT amp_endpoint, amp_orb_id FROM requests WHERE status = 'queued'",
+        "SELECT amp_endpoint, amp_orb_id FROM requests WHERE status = 'queued'
+         GROUP BY amp_endpoint, amp_orb_id ORDER BY MIN(seq)",
     )?;
     Ok(st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -839,6 +842,9 @@ pub struct PoolUse {
     /// Summed over running orbs only: sleeping orbs hold no vCPUs or memory, and their
     /// disk is already allocated (it is in the agent's free space).
     pub held: Resources,
+    /// The part of `held` that no orb runs in yet (`auto_moves`): the host still reports its
+    /// memory as available.
+    pub kept: Resources,
     pub running: u32,
     pub orbs: u32,
 }
@@ -860,6 +866,7 @@ fn pool_use_row(r: &Row, off: usize) -> rusqlite::Result<PoolUse> {
             memory_bytes: u(r, off + 1)?,
             disk_bytes: u(r, off + 2)?,
         },
+        kept: Resources::default(),
         running: u(r, off + 3)? as u32,
         orbs: u(r, off + 4)? as u32,
     })
@@ -1376,6 +1383,31 @@ pub(crate) mod tests {
             backend_id: BackendId::new("fleet"),
             agent_id: AgentId::new(agent),
         }
+    }
+
+    /// Whoever waits longest has the first turn, whatever its orb is called.
+    #[test]
+    fn queues_are_in_the_order_they_began() {
+        let c = crate::coordinator::db::test_connection();
+        for (orb, status) in [
+            ("amp-3", "finished"),
+            ("amp-2", "queued"),
+            ("amp-3", "queued"),
+            ("amp-1", "queued"),
+            ("amp-2", "queued"),
+        ] {
+            c.execute(
+                "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id,
+                    action_json, status, start_ms, work_deadline_ms, cleanup_deadline_ms,
+                    dispatch_deadline_ms)
+                 VALUES (?1, 'o', 'e', ?2, '{}', ?3, 0, 0, 0, 0)",
+                params![InvocationId::generate().to_string(), orb, status],
+            )
+            .unwrap();
+        }
+        let keys = queue_keys(&c).unwrap();
+        let orbs: Vec<&str> = keys.iter().map(|(_, o)| o.as_str()).collect();
+        assert_eq!(orbs, ["amp-2", "amp-3", "amp-1"]);
     }
 
     /// An orb on agent-a, recorded `state` by its generation 5 command at

@@ -210,7 +210,14 @@ Problem kinds (stable; `kind` in --json), worst first:
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
   orb_moved_itself    the coordinator moves an orb whose agent had no room to wake it, or
-                      did or tried to lately (`auto_move`)
+                      did or tried to lately (`auto_move`); a warning if its running
+                      processes were lost
+  orb_moving          an orb's last message was refused while the orb is being moved
+  auto_move_exclude_unknown
+                      `auto_move_exclude` names an agent that does not exist
+  auto_move_no_partner
+                      with `auto_move: keep_processes`, no other agent can restore the
+                      sleeping orbs of an agent, so they stay there
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
   orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
@@ -318,7 +325,11 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             .filter(|a| now.saturating_sub(a.began_unix_ms) < t.failure_window.as_millis() as u64)
         {
             let what = format!("{id}: automatic move {}", a.line(now));
-            let p = Problem::new(Severity::Info, "orb_moved_itself", what);
+            let severity = match a.lost_processes() {
+                true => Severity::Warning,
+                false => Severity::Info,
+            };
+            let p = Problem::new(severity, "orb_moved_itself", what);
             out.push(p.agent(host).orbs([id]));
         }
         let Some(m) = &o.r#move else { continue };
@@ -607,7 +618,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 format!("{n} times")
             };
             let when = age(now.saturating_sub(f.unix_ms));
-            if f.action == "spawn" && !o.wake_blockers.is_empty() && !o.running() {
+            if let Some(to) = o.moving_to_agent().filter(|_| f.action == "spawn") {
+                out.push(p(
+                    Severity::Info,
+                    "orb_moving",
+                    format!(
+                        "{id} is being moved to {to}, and a message for it was refused {when} \
+                         ago: its thread's next one once it is there wakes it"
+                    ),
+                ));
+            } else if f.action == "spawn" && !o.wake_blockers.is_empty() && !o.running() {
                 out.push(p(
                     Severity::Error,
                     "orb_cannot_wake",
@@ -785,6 +805,31 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
 }
 
 /// `orbd status`: the output, and whether no problem is an error.
+/// What is odd about the settings of automatic moves.
+fn auto_moves(a: &pb::AutoMoves) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for name in &a.unknown_excluded {
+        let what = format!("auto_move_exclude names {name}, and there is no such agent");
+        let hint = "orbs may move to the agent that was meant: see `orbd agent list`";
+        out.push(
+            Problem::new(Severity::Warning, "auto_move_exclude_unknown", what).hint(hint.into()),
+        );
+    }
+    for l in &a.alone {
+        let (id, runtime) = (&l.agent_id, &l.runtime);
+        let what = format!(
+            "no other agent can restore {runtime} orbs that sleep on {id}: they do not move by \
+             themselves when it is full (auto_move: {})",
+            a.setting
+        );
+        let hint = "it takes the same CPU model, kernel, VMM and directories; `always` moves them \
+                    without their running processes";
+        let p = Problem::new(Severity::Info, "auto_move_no_partner", what);
+        out.push(p.agent(id).hint(hint.into()));
+    }
+    out
+}
+
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
     let (agents, restored_at) = list_agents(socket).await?;
@@ -808,6 +853,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .hint("checked again every 15 minutes; see `amp_api_token_file`".into()),
         );
     }
+    problems.extend(listed.auto_moves.iter().flat_map(auto_moves));
     problems.extend(restored_at.map(|at| restored(&agents, at, now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
@@ -935,6 +981,7 @@ mod tests {
             moving_to: None,
             r#move: None,
             auto_move: None,
+            moves_by_itself: false,
             backend_id: None,
             overflow_agent: false,
             orb_type: "4vcpu-8gb".into(),

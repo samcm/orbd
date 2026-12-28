@@ -6,6 +6,8 @@
 //! A transfer exists only between [`Transfers::open`] and [`Transfers::close`], for the
 //! one source and one target the core named, each of which may take its end once.
 
+use crate::backend::TransferProgress;
+use crate::bundle::Pace;
 use crate::model::{AgentId, MoveId};
 use futures::StreamExt;
 use orbd_proto::control::v1 as pb;
@@ -31,12 +33,23 @@ struct Transfer {
     tx: Option<mpsc::Sender<Part>>,
     rx: Option<mpsc::Receiver<Part>>,
     cancel: CancellationToken,
-    bytes: Arc<AtomicU64>,
-    parts: Arc<AtomicU64>,
+    passed: Arc<Passed>,
 }
 
+/// See [`TransferProgress`].
 #[derive(Default)]
-pub(super) struct Transfers(Mutex<HashMap<MoveId, Transfer>>);
+struct Passed {
+    bytes: AtomicU64,
+    read: AtomicU64,
+    parts: AtomicU64,
+}
+
+pub(super) struct Transfers {
+    open: Mutex<HashMap<MoveId, Transfer>>,
+    /// All of them together pass on at most `rate` bytes a second (0: no limit).
+    pace: Pace,
+    rate: u64,
+}
 
 /// The same answer whatever is wrong, so that it tells an agent nothing about moves
 /// that are not its own.
@@ -46,7 +59,15 @@ fn not_yours() -> Status {
 
 impl Transfers {
     fn lock(&self) -> MutexGuard<'_, HashMap<MoveId, Transfer>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn new(rate: u64) -> Self {
+        Self {
+            open: Default::default(),
+            pace: Pace::default(),
+            rate,
+        }
     }
 
     pub fn open(&self, id: MoveId, source: AgentId, target: AgentId) {
@@ -59,8 +80,7 @@ impl Transfers {
                 tx: Some(tx),
                 rx: Some(rx),
                 cancel: CancellationToken::new(),
-                bytes: Arc::default(),
-                parts: Arc::default(),
+                passed: Arc::default(),
             },
         );
     }
@@ -72,11 +92,14 @@ impl Transfers {
         }
     }
 
-    /// Bytes, and parts, passed on so far.
-    pub fn progress(&self, id: MoveId) -> Option<(u64, u64)> {
+    pub fn progress(&self, id: MoveId) -> Option<TransferProgress> {
         self.lock().get(&id).map(|t| {
             let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
-            (get(&t.bytes), get(&t.parts))
+            TransferProgress {
+                bytes: get(&t.passed.bytes),
+                read: get(&t.passed.read),
+                parts: get(&t.passed.parts),
+            }
         })
     }
 
@@ -91,28 +114,32 @@ impl Transfers {
             .map_err(|_| Status::deadline_exceeded("no data"))??
             .ok_or_else(|| Status::invalid_argument("no data"))?;
         let id = MoveId::parse(&first.move_id).map_err(|_| not_yours())?;
-        let (tx, cancel, bytes, parts) = {
+        let (tx, cancel, passed) = {
             let mut all = self.lock();
             let t = all
                 .get_mut(&id)
                 .filter(|t| t.source == *agent)
                 .ok_or_else(not_yours)?;
             let tx = t.tx.take().ok_or_else(not_yours)?;
-            (tx, t.cancel.clone(), t.bytes.clone(), t.parts.clone())
+            (tx, t.cancel.clone(), t.passed.clone())
         };
         let gone = || Status::aborted("the other agent stopped taking the orb");
         let pass = async {
             let mut part = first;
             loop {
-                let len = part.data.len() as u64;
+                let (len, read) = (part.data.len(), part.read_bytes);
                 let data = pb::OrbPart {
                     move_id: String::new(),
                     data: part.data,
+                    read_bytes: 0,
                 };
                 tx.send(Ok(data)).await.map_err(|_| gone())?;
                 // An empty part says that the source reads on, through zeros.
-                bytes.fetch_add(len, Ordering::Relaxed);
-                parts.fetch_add(1, Ordering::Relaxed);
+                passed.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                passed.parts.fetch_add(1, Ordering::Relaxed);
+                // Its word, only for how far it is: no sum of it may overflow.
+                passed.read.fetch_add(read.min(1 << 30), Ordering::Relaxed);
+                tokio::time::sleep(self.pace.wait(len, self.rate)).await;
                 part = match from.message().await {
                     Ok(Some(p)) => p,
                     Ok(None) => return Ok(()),

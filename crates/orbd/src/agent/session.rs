@@ -138,6 +138,16 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     })))
 }
 
+/// Feature `failpoints`: a host with so many MiB for orbs, whatever its capacity.
+fn memory_limit(_sh: &Shared) -> Option<u64> {
+    fail::fail_point!("agent::heartbeat::memory_mib", |n| {
+        let all = n?.parse::<u64>().ok()? << 20;
+        let all = all + _sh.memory_reserve;
+        Some(all.saturating_sub(_sh.reserved_total().memory_bytes).max(1))
+    });
+    None
+}
+
 pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
     let (_, total) = sh.disk_stats();
     // Committed writes (held sleeps' checkpoints, restores) are not free to place on.
@@ -160,7 +170,9 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
             .saturating_add(sh.disk_committed()),
         disk_reserve_bytes: sh.disk_reserve,
         // Sleeps held in RAM give their memory up as soon as an orb needs it.
-        memory_available_bytes: sh.memory_available().map_or(0, |a| a.saturating_add(held)),
+        memory_available_bytes: memory_limit(sh)
+            .or_else(|| Some(sh.memory_available()?.saturating_add(held)))
+            .unwrap_or(0),
         memory_reserve_bytes: sh.memory_reserve,
         orb_disk: sh.orb_disk.lock().unwrap().clone(),
         wake_releases: wake_releases(sh),

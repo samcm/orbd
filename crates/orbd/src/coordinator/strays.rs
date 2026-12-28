@@ -1212,6 +1212,7 @@ mod tests {
         let host = |connected, runs, moves: bool| MoveHost {
             removed: false,
             connected,
+            overflow: false,
             runs,
             support: moves.then(|| MoveSupport {
                 format: 1,

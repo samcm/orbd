@@ -96,6 +96,10 @@ pub struct CoordinatorConfig {
     /// image: its files and processes are gone and Amp runs setup again.
     #[serde(default = "default_idle_orb_ttl_days")]
     pub idle_orb_ttl_days: u64,
+    /// MiB a second that the orbs being moved together send through the coordinator (0: no
+    /// limit), besides each agent's own limit (`ORBD_MOVE_MIB_S`).
+    #[serde(default = "default_move_mib_s")]
+    pub move_mib_s: u64,
     /// Whether a sleeping or stopped orb whose agent has no room to wake it is moved by
     /// itself to one that has: `never` (the default), `keep_processes` (only where its
     /// processes survive the move, or it has none), or `always`.
@@ -321,6 +325,10 @@ impl OfferingRuntime {
 
 fn default_running_orb_disk_headroom_gib() -> u64 {
     10
+}
+
+fn default_move_mib_s() -> u64 {
+    crate::config::agent::DEFAULT_MOVE_MIB_S.into()
 }
 
 fn default_idle_orb_ttl_days() -> u64 {

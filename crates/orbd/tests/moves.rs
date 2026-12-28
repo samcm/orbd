@@ -93,7 +93,15 @@ fn digest(path: &PathBuf) -> String {
 
 fn move_to(c: &Cluster, to: &str, extra: &[&str]) -> Job {
     let args = ["orb", "move", "amp-1", "--to", to];
-    c.admin(&[args.as_slice(), extra].concat())
+    // The coordinator may hear a moment after `settle` that nothing is left on `to`.
+    for _ in 0..50 {
+        let j = c.admin(&[args.as_slice(), extra].concat());
+        if !j.stderr.contains("still throwing away") {
+            return j;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("{to} does not throw away what it got");
 }
 
 /// The same in the background: the CLI needs the coordinator only as it starts.
@@ -395,6 +403,7 @@ fn only_the_two_agents_of_a_move_reach_its_data() {
         let part = pb::OrbPart {
             move_id: id.clone(),
             data: b"mine".to_vec(),
+            read_bytes: 0,
         };
         let sent = rt.block_on(client.send_orb(tokio_stream::iter([part])));
         assert_eq!(sent.unwrap_err().code(), code, "send as {agent:?}");

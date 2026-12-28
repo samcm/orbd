@@ -182,7 +182,7 @@ impl FleetBackend {
             state: Mutex::new(state),
             control_tx,
             log_tx,
-            transfers: Default::default(),
+            transfers: transfer::Transfers::new(config.move_mib_s.saturating_mul(1 << 20)),
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
@@ -926,6 +926,12 @@ impl ComputeBackend for FleetBackend {
         slot.heartbeat.as_ref().map(|(_, at)| at.elapsed())
     }
 
+    fn last_report(&self, location: &Location) -> Option<Instant> {
+        let agent = self.inner.agent_of(location).ok()?;
+        let st = self.inner.lock();
+        st.agents.get(&agent)?.heartbeat.as_ref().map(|(_, at)| *at)
+    }
+
     fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {
         let ExecutionTarget::Fleet { runtime } = target else {
             return None;
@@ -939,6 +945,7 @@ impl ComputeBackend for FleetBackend {
         Some(super::MoveHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
+            overflow: hello.is_some_and(|h| h.overflow),
             runs: hello.map(|_| runtime.is_some()),
             support: runtime
                 .and_then(|r| r.moves.as_ref())
@@ -987,7 +994,7 @@ impl ComputeBackend for FleetBackend {
         Ok(())
     }
 
-    fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
+    fn transfer_progress(&self, id: crate::model::MoveId) -> super::TransferProgress {
         self.inner.transfers.progress(id).unwrap_or_default()
     }
 

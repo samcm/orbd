@@ -12,7 +12,7 @@ use crate::backend::{
     Availability, BackendEvent, CancelRequest, CommandDelivery, CommandSecrets, ComputeBackend,
     OperationStatus, PlacementCandidate, PlacementRequest, ReconcileQuery,
 };
-use crate::config::coordinator::{AutoMove, FLEET_BACKEND};
+use crate::config::coordinator::FLEET_BACKEND;
 use crate::model::*;
 use crate::secrets::{PermittedGuestEnv, SecretKey};
 use anyhow::Result;
@@ -98,7 +98,7 @@ pub enum Msg {
     /// How a move for want of room went (see `super::auto_moves`).
     AutoMoved {
         orb: OrbId,
-        result: std::result::Result<String, String>,
+        result: std::result::Result<String, tonic::Status>,
     },
 }
 
@@ -205,8 +205,12 @@ impl Core {
         }
     }
 
-    pub fn with_auto_moves(mut self, when: AutoMove, exclude: Vec<AgentId>) -> Self {
-        self.auto = super::auto_moves::AutoMoves::new(when, exclude);
+    pub fn with_auto_moves(mut self, set: super::auto_moves::Settings) -> Self {
+        let unknown = set.report(&self.backends).unknown_excluded;
+        if !unknown.is_empty() {
+            tracing::warn!(?unknown, "auto_move_exclude names agents that do not exist");
+        }
+        self.auto = super::auto_moves::AutoMoves::new(set);
         self
     }
 
@@ -1198,18 +1202,30 @@ impl Core {
             cand.location.backend_id().to_string(),
             cand.capacity_pool.clone(),
         );
-        let held = self.auto.held(&cand.location, exclude);
+        let held = self.auto.held(&cand.location, exclude, |_| true);
+        self.pool_used_with(b, p, exclude, held).await
+    }
+
+    async fn pool_used_with(
+        &self,
+        b: String,
+        p: String,
+        exclude: Option<OrbId>,
+        held: Resources,
+    ) -> Result<store::PoolUse> {
         let mut used = self
             .db
             .call(move |c| store::pool_used(c, &b, &p, exclude))
             .await?;
         used.held = plus(used.held, held);
+        used.kept = held;
         Ok(used)
     }
 
     /// What `orb`, at rest, lacks on its host `cand` to wake there. Checked net of what its
     /// wake frees (`wake_demand`); once running it reserves its whole demand, that room being
-    /// then free space held for its next checkpoint.
+    /// then free space held for its next checkpoint. Room kept for an orb on its way there
+    /// that no job waits for is there for one that has a job.
     pub(super) async fn wake_shortfalls(
         &self,
         backend: &Arc<dyn ComputeBackend>,
@@ -1220,7 +1236,17 @@ impl Core {
         let release = backend.wake_releases(&orb.location).remove(&orb.id);
         let state = &orb.observation.state;
         let need = wake_demand(&self.policy, &orb.spec.template, state, release);
-        let mut used = self.pool_used(cand, Some(orb.id)).await?;
+        let mut held = Resources::default();
+        if self.auto.held(&cand.location, Some(orb.id), |_| true) != held {
+            let queued = self.db.call(|c| store::queue_keys(c)).await?;
+            let waited = |k: &(String, String)| queued.contains(k);
+            held = self.auto.held(&cand.location, Some(orb.id), waited);
+        }
+        let (b, p) = (
+            cand.location.backend_id().to_string(),
+            cand.capacity_pool.clone(),
+        );
+        let mut used = self.pool_used_with(b, p, Some(orb.id), held).await?;
         used.held.vcpus = used.held.vcpus.saturating_sub(freed.vcpus);
         used.held.memory_bytes = used.held.memory_bytes.saturating_sub(freed.memory_bytes);
         Ok(shortfalls(cand, &used, need))
@@ -2054,7 +2080,7 @@ impl Core {
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
-                self.auto.spawn_ended(&cmd, &orb, &outcome);
+                self.auto.command_ended(&cmd, &orb, &outcome);
                 self.last_submit.remove(&key.operation_id);
                 self.last_cancel.remove(&key.operation_id);
                 self.last_reconcile.remove(&key.operation_id);
@@ -2787,13 +2813,18 @@ pub(super) fn shortfalls(
     let cap = cand.capacity_ceiling;
     let held = used.held;
     let running = used.running;
+    let kept = |what: String, any: bool| match any {
+        true => format!(", {what} kept for orbs being moved here"),
+        false => String::new(),
+    };
+    let kept_memory = kept(gib(used.kept.memory_bytes), used.kept.memory_bytes > 0);
     let mut out = Vec::new();
     let free_mem = cap.memory_bytes.saturating_sub(held.memory_bytes);
     if demand.memory_bytes > free_mem {
         out.push((
             FailureCode::InsufficientMemory,
             format!(
-                "memory: needs {}, {} free of {} (running orbs: {running})",
+                "memory: needs {}, {} free of {} (running orbs: {running}{kept_memory})",
                 gib(demand.memory_bytes),
                 gib(free_mem),
                 gib(cap.memory_bytes)
@@ -2801,12 +2832,15 @@ pub(super) fn shortfalls(
         ));
     }
     if let Some(m) = cand.memory {
-        let room = m.available_bytes.saturating_sub(m.reserve_bytes);
+        let room = m
+            .available_bytes
+            .saturating_sub(m.reserve_bytes)
+            .saturating_sub(used.kept.memory_bytes);
         if demand.memory_bytes > room && demand.memory_bytes <= free_mem {
             out.push((
                 FailureCode::InsufficientMemory,
                 format!(
-                    "memory: needs {}, {} usable on the host ({} available, {} reserve)",
+                    "memory: needs {}, {} usable on the host ({} available, {} reserve{kept_memory})",
                     gib(demand.memory_bytes),
                     gib(room),
                     gib(m.available_bytes),
@@ -2820,8 +2854,10 @@ pub(super) fn shortfalls(
         out.push((
             FailureCode::QuotaExceeded,
             format!(
-                "vCPUs: needs {}, {free_cpu} free of {} (running orbs: {running})",
-                demand.vcpus, cap.vcpus
+                "vCPUs: needs {}, {free_cpu} free of {} (running orbs: {running}{})",
+                demand.vcpus,
+                cap.vcpus,
+                kept(used.kept.vcpus.to_string(), used.kept.vcpus > 0)
             ),
         ));
     }
@@ -3350,6 +3386,7 @@ mod tests {
             overflow: false,
         };
         let used = store::PoolUse {
+            kept: Resources::default(),
             held,
             running,
             orbs: running,
@@ -3538,6 +3575,7 @@ mod tests {
                     memory_bytes: mem_used_gib * gib,
                     disk_bytes: 0,
                 },
+                kept: Resources::default(),
                 running: 1,
                 orbs: 1,
             };
@@ -3755,6 +3793,7 @@ mod tests {
                 memory_bytes: 34 * GIB,
                 disk_bytes: 30 * GIB,
             },
+            kept: Resources::default(),
             running: 3,
             orbs: 18,
         };
@@ -3770,5 +3809,17 @@ mod tests {
         assert_eq!(short.len(), 1, "{short:?}");
         assert_eq!(short[0].0, FailureCode::InsufficientMemory);
         assert!(short[0].1.contains("usable on the host"), "{}", short[0].1);
+        // The host does not know yet of an orb on its way there.
+        let kept = store::PoolUse {
+            kept: Resources {
+                memory_bytes: 11 * GIB,
+                ..Resources::default()
+            },
+            ..used
+        };
+        let short = shortfalls(&cand(34), &kept, demand);
+        assert_eq!(short.len(), 1, "{short:?}");
+        assert!(short[0].1.contains("11.0 GiB kept"), "{}", short[0].1);
+        assert!(shortfalls(&cand(35), &kept, demand).is_empty());
     }
 }

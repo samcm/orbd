@@ -34,6 +34,7 @@ pub struct OrbsService {
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
     pub(super) auto_moves: super::auto_moves::Views,
+    pub(super) auto: super::auto_moves::Settings,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -87,6 +88,7 @@ impl Orbs for OrbsService {
                 .as_ref()
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
+            auto_moves: Some(self.auto.report(&self.backends)),
         }))
     }
 
@@ -617,6 +619,10 @@ impl OrbsService {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&orb.id)
                     .cloned(),
+                moves_by_itself: self.auto.moves(&orb.location)
+                    && backend
+                        .and_then(|b| b.move_host(&orb.location, &tmpl.target))
+                        .is_some_and(|h| h.support.is_some()),
                 auto_move: self
                     .auto_moves
                     .lock()

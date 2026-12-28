@@ -42,7 +42,7 @@
 use super::core::{Core, Step, current_egress, gib, refuse, state_label};
 use super::store;
 use super::types::*;
-use crate::backend::{Availability, ComputeBackend, MoveHost, PlacementRequest};
+use crate::backend::{Availability, ComputeBackend, MoveHost, PlacementRequest, TransferProgress};
 use crate::model::*;
 use anyhow::{Result, bail};
 use orbd_proto::control::v1 as pb;
@@ -59,6 +59,8 @@ pub(super) const MAX_MOVES: usize = 4;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the source may take to fence, writing a sleep held in RAM included.
 const FENCE_TIMEOUT: Duration = Duration::from_secs(900);
+/// The slowest that the source of a move by itself may write a sleep held in RAM.
+const FENCE_MIN_RATE: u64 = 20 << 20;
 /// How long a copy may go without [`COPY_PARTS`] passing (at its end the target writes
 /// everything out and checks it).
 const COPY_STALLED: Duration = Duration::from_secs(300);
@@ -170,6 +172,12 @@ pub(super) struct Live {
     /// When this phase began.
     phase_since: Instant,
     bytes: u64,
+    /// When the copy began, and whether no other has run beside it since.
+    copying: Option<Instant>,
+    alone: bool,
+    /// Whoever began it by itself, once an operator cancels it after the commit: hears how
+    /// it ended.
+    began: Option<MoveReply>,
     /// Parts passed when `since` was last set.
     parts: u64,
     /// The most bytes the copy has, as its source says.
@@ -205,6 +213,9 @@ impl Live {
             since: Instant::now(),
             phase_since: Instant::now(),
             bytes: 0,
+            copying: None,
+            alone: false,
+            began: None,
             parts: 0,
             total: 0,
             estimate: 0,
@@ -237,15 +248,29 @@ pub(super) fn name(l: &Location) -> String {
     }
 }
 
+/// How far a copy is.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Copy {
+    pub since: Instant,
+    /// Of `total`, how much the source has read, and what it sent for that, compressed.
+    pub read: u64,
+    pub total: u64,
+    pub sent: u64,
+    /// No other copy has run beside it.
+    pub alone: bool,
+}
+
 /// Everything a move needs, checked.
 pub(super) struct Vetted {
     orb: OrbRecord,
     target: Location,
     pub memory: bool,
+    /// The orb sleeps with processes that stay behind.
+    pub loses: bool,
     /// What the target will have to write, as last measured, and the room it needs besides.
     bytes: u64,
     spare: u64,
-    /// `bytes`, and memory not on disk yet.
+    /// `bytes`, and memory that is not on disk yet.
     pub estimate: u64,
 }
 
@@ -285,6 +310,7 @@ impl Core {
             for_room,
             checking: true,
             busy: true,
+            estimate: v.estimate,
             ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
         };
         self.moves.insert(id, live);
@@ -473,6 +499,11 @@ impl Core {
         let asleep = asleep_on(state).is_some();
         let memory =
             asleep && !a.restore_identity.is_empty() && a.restore_identity == b.restore_identity;
+        if asleep && !memory && !lose_processes && for_room {
+            return no(format!(
+                "{to} cannot restore its memory (another CPU, kernel, VMM or directory layout)"
+            ));
+        }
         if asleep && !memory && !lose_processes {
             return no(format!(
                 "{amp_orb_id} is asleep with its processes in memory, which {to} cannot restore \
@@ -517,7 +548,8 @@ impl Core {
             }
             Some(_) => {}
         }
-        if self.moves_in_flight() >= MAX_MOVES {
+        // An automatic one looks for that itself, once it has a host.
+        if !for_room && self.moves_in_flight() >= MAX_MOVES {
             return Ok(Err(GrpcStatus::unavailable(format!(
                 "{MAX_MOVES} orbs are being moved already: try again later"
             ))));
@@ -526,9 +558,11 @@ impl Core {
             orb,
             target,
             memory,
+            loses: asleep && !memory,
             bytes,
             spare,
-            estimate: match memory {
+            // A checkpoint on disk is in `bytes` already.
+            estimate: match memory && used.checkpoint_bytes == 0 {
                 true => bytes.saturating_add(need.memory_bytes),
                 false => bytes,
             },
@@ -538,6 +572,41 @@ impl Core {
     /// What a wake of the orb is admitted for on its host's disk, about.
     fn wake_headroom(&self, orb: &OrbRecord) -> u64 {
         super::core::demand(&self.policy, &orb.spec.template).disk_bytes
+    }
+
+    fn progress(&self, m: &MoveRow) -> TransferProgress {
+        self.backend_of(&m.source)
+            .map(|b| b.transfer_progress(m.id))
+            .unwrap_or_default()
+    }
+
+    /// How far the copy of `m` is; None before it began.
+    pub(super) fn copy_of(&self, m: &MoveRow) -> Option<Copy> {
+        let l = self.moves.get(&m.id)?;
+        let p = self.progress(m);
+        Some(Copy {
+            since: l.copying?,
+            // Of a source that does not say how much it read, what so many parts can hold.
+            read: match p.read {
+                0 => p.parts.saturating_mul(crate::bundle::CHUNK as u64),
+                read => read,
+            }
+            .min(l.total),
+            total: l.total,
+            sent: p.bytes,
+            alone: l.alone,
+        })
+    }
+
+    /// The most bytes a move that has not begun its copy is expected to have.
+    pub(super) fn expected(&self, id: MoveId) -> u64 {
+        self.moves.get(&id).map_or(0, |l| l.estimate)
+    }
+
+    /// The moves that take one of [`MAX_MOVES`], and whether each is an automatic one.
+    pub(super) fn busy_moves(&self) -> Vec<(MoveId, bool)> {
+        let busy = self.moves.iter().filter(|(_, l)| l.busy);
+        busy.map(|(id, l)| (*id, l.for_room)).collect()
     }
 
     /// Moves that send data through here, or are about to. Later phases send none, and can
@@ -892,7 +961,7 @@ impl Core {
     }
 
     /// A line in the output of the jobs that wait for `orb`.
-    async fn tell_waiting(&mut self, orb: &OrbRecord, line: &str) -> Result<()> {
+    pub(super) async fn tell_waiting(&mut self, orb: &OrbRecord, line: &str) -> Result<()> {
         let i = orb.identity.clone();
         let waiting = self
             .db
@@ -940,9 +1009,15 @@ impl Core {
             .call(move |c| advance(c, id, Phase::Fencing, Phase::Copying))
             .await?;
         crate::crash_point!("coordinator::move::copying");
+        let mut alone = true;
+        for (_, l) in self.moves.iter_mut().filter(|(i, _)| **i != id) {
+            if l.busy && l.copying.is_some() {
+                (l.alone, alone) = (false, false);
+            }
+        }
         if let Some(l) = self.moves.get_mut(&id) {
             l.enter();
-            l.total = f.bytes;
+            (l.total, l.copying, l.alone) = (f.bytes, Some(Instant::now()), alone);
         }
         if let Err(e) = backend.open_transfer(id, &m.source, &m.target) {
             let m = MoveRow {
@@ -980,6 +1055,8 @@ impl Core {
             return self.abort_move(&m, why).await;
         }
         crate::crash_point!("coordinator::move::committed");
+        let lost = !memory && asleep_on(&orb.observation.state).is_some();
+        self.copied(&m, lost);
         if let Some(b) = self.backend_of(&m.source) {
             b.close_transfer(id);
         }
@@ -1016,6 +1093,13 @@ impl Core {
             _ => "without memory: it boots from its disk on its next wake",
         };
         let cancelling = self.moves.get(&id).is_some_and(|l| l.cancelling);
+        let live = self.moves.get(&id);
+        if live.is_some_and(|l| !l.recovered && !l.for_room) {
+            self.auto.moved_by_operator(orb.id, &m.source, &m.target);
+        }
+        if let Some(began) = self.moves.get_mut(&id).and_then(|l| l.began.take()) {
+            let _ = began.send(Ok("too late to cancel it".into()));
+        }
         self.answer(
             id,
             match cancelling {
@@ -1097,6 +1181,9 @@ impl Core {
         if let Some(l) = self.moves.get_mut(&id) {
             l.enter();
             cancelled = std::mem::take(&mut l.cancelling);
+            if let Some(began) = l.began.take() {
+                let _ = began.send(Err(GrpcStatus::aborted("an operator cancelled the move")));
+            }
         }
         let from = name(&m.source);
         self.answer(
@@ -1369,10 +1456,12 @@ impl Core {
         if back.is_some_and(|b| b.since.elapsed() > CHECK_TIMEOUT) {
             self.stays(m, &format!("{} does not say what it has", name(&m.source)));
         }
-        let (bytes, parts) = self
-            .backend_of(&m.source)
-            .map(|b| b.transfer_progress(m.id))
-            .unwrap_or_default();
+        if m.phase == Phase::Copying
+            && let Some(why) = self.too_slow(m)
+        {
+            return self.abort_move(m, &why).await;
+        }
+        let TransferProgress { bytes, parts, .. } = self.progress(m);
         let Some(l) = self.moves.get_mut(&m.id) else {
             return Ok(()); // never: a row has one from its start, or this process's
         };
@@ -1380,7 +1469,8 @@ impl Core {
         if parts >= l.parts + COPY_PARTS {
             (l.parts, l.since) = (parts, Instant::now());
         }
-        if m.phase == Phase::Committed && l.phase_since.elapsed() > ANSWER_WITHIN {
+        // One that moves by itself is over when it is certain where the orb is.
+        if m.phase == Phase::Committed && !l.for_room && l.phase_since.elapsed() > ANSWER_WITHIN {
             let (to, why) = (
                 name(&m.target),
                 l.error.as_deref().unwrap_or("no answer yet"),
@@ -1400,6 +1490,11 @@ impl Core {
         }
         let l = &self.moves[&m.id];
         let limit = match m.phase {
+            Phase::Fencing if l.for_room && !l.recovered => {
+                // Others wait for its place.
+                let write = Duration::from_secs(l.estimate / FENCE_MIN_RATE);
+                FENCE_TIMEOUT.min(Duration::from_secs(60) + write)
+            }
             Phase::Fencing if !l.recovered => FENCE_TIMEOUT,
             Phase::Copying if !l.recovered => COPY_STALLED,
             _ => {
@@ -1551,7 +1646,7 @@ impl Core {
             Phase::Fencing | Phase::Copying
                 if self.moves.get(&m.id).is_some_and(|l| !l.recovered) =>
             {
-                self.auto.cancelled(orb.id, true);
+                self.auto.cancelled_by_operator(orb.id, &m.target);
                 self.abort_move(&m, "an operator cancelled the move")
                     .await?;
                 Ok(format!("cancelled; the orb stays on {from}"))
@@ -1696,9 +1791,14 @@ impl Core {
             && !self.silent(&m, &orb, old_copy)
         {
             if let Some(reply) = b.reply {
-                self.auto.cancelled(orb.id, true);
-                let status = GrpcStatus::aborted("an operator cancelled the move");
-                self.answer(id, Err(status));
+                self.auto.cancelled_by_operator(orb.id, &m.target);
+                match self.moves.get_mut(&id) {
+                    Some(l) if l.for_room => l.began = l.reply.take(),
+                    _ => {
+                        let status = GrpcStatus::aborted("an operator cancelled the move");
+                        self.answer(id, Err(status));
+                    }
+                }
                 if let Some(l) = self.moves.get_mut(&id) {
                     l.enter();
                     (l.cancelling, l.reply) = (true, Some(reply));
@@ -1723,7 +1823,7 @@ impl Core {
             return Ok(());
         }
         if b.old_copy.is_some() {
-            self.auto.cancelled(orb.id, true);
+            self.auto.cancelled_by_operator(orb.id, &m.target);
         }
         match (m.phase, b.old_copy) {
             (Phase::Fencing | Phase::Copying, _) => self.abort_move(&m, &b.why).await?,
@@ -1757,7 +1857,7 @@ impl Core {
         let Some(l) = self.moves.remove(&id) else {
             return;
         };
-        for reply in [l.reply, l.back.and_then(|b| b.reply)]
+        for reply in [l.reply, l.began, l.back.and_then(|b| b.reply)]
             .into_iter()
             .flatten()
         {

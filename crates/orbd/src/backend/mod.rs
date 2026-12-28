@@ -240,12 +240,24 @@ pub struct WakeRelease {
     pub bytes: u64,
 }
 
+/// What a transfer has passed on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferProgress {
+    /// As sent, which is compressed.
+    pub bytes: u64,
+    /// How much of the orb its source has read for that. 0 if the source does not say.
+    pub read: u64,
+    pub parts: u64,
+}
+
 /// A host as a party to a move of an orb (see `coordinator::moves`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MoveHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
+    /// Not always on (`ORBD_OVERFLOW`).
+    pub overflow: bool,
     /// Whether it has the runtime asked about, as it said when it last connected; None if it
     /// has not since this process started.
     pub runs: Option<bool>,
@@ -301,6 +313,11 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// When `location` last said how much room it has.
+    fn last_report(&self, _location: &Location) -> Option<std::time::Instant> {
+        None
+    }
+
     /// The host at `location` as a party to moves of orbs of `target`. None if there is no
     /// such host, or the backend cannot move orbs.
     fn move_host(&self, _location: &Location, _target: &ExecutionTarget) -> Option<MoveHost> {
@@ -333,9 +350,9 @@ pub trait ComputeBackend: Send + Sync {
         Err(BackendError::Invalid("orbs cannot be moved here".into()))
     }
 
-    /// Bytes, and parts, an open transfer has passed on.
-    fn transfer_progress(&self, _id: crate::model::MoveId) -> (u64, u64) {
-        (0, 0)
+    /// How far an open transfer is.
+    fn transfer_progress(&self, _id: crate::model::MoveId) -> TransferProgress {
+        TransferProgress::default()
     }
 
     /// Ends a transfer, finished or not. Idempotent.

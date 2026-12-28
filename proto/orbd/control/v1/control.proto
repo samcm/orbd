@@ -399,6 +399,9 @@ service AgentControl {
 message OrbPart {
   string move_id = 1;  // in the first part from the source; otherwise empty
   bytes data = 2;
+  // How much of the orb's files the source read for it, before compression and with the
+  // zeros it leaves out. For the coordinator, to tell how far the copy is.
+  uint64 read_bytes = 3;
 }
 
 message SendOrbResponse {}
@@ -956,6 +959,9 @@ message OrbInfo {
   // The coordinator moves it, or moved it lately (since it started, at most a day ago),
   // without being told to.
   optional AutoMove auto_move = 25;
+  // With `auto_move`, and an agent that can move it: a message that finds no room for the
+  // orb there moves it.
+  bool moves_by_itself = 26;
 }
 
 message OrbMove {
@@ -984,10 +990,27 @@ message AutoMove {
   // Why it could not wake at `from`.
   string reason = 3;
   uint64 began_unix_ms = 4;
-  // moving, moved, or failed.
+  // moving, moved, failed, or cancelled: `from` had room again, or an operator ended it.
   string state = 5;
-  // Why it failed.
+  // Why it did not move.
   string error = 6;
+  // It slept with processes that `to` could not restore (`auto_move: always`).
+  bool processes_lost = 7;
+}
+
+// How the coordinator moves orbs by itself.
+message AutoMoves {
+  // `auto_move`: keep_processes or always; empty if it does not.
+  string setting = 1;
+  // Names in `auto_move_exclude` that no agent has.
+  repeated string unknown_excluded = 2;
+  // With keep_processes: agents whose sleeping orbs no other agent can restore.
+  repeated AutoMoveAlone alone = 3;
+}
+
+message AutoMoveAlone {
+  string agent_id = 1;
+  string runtime = 2;
 }
 
 message OrbCopy {
@@ -1046,6 +1069,7 @@ message ListOrbsResponse {
   bool checks_threads = 2;
   // Why its last check failed; empty if it did not.
   string threads_error = 3;
+  AutoMoves auto_moves = 4;
 }
 
 message GetOrbRequest {

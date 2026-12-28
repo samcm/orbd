@@ -37,6 +37,8 @@ pub struct OrbJson {
     /// The coordinator moves it, or did in the last day (and since it started), because its
     /// agent had no room to wake it (`auto_move`).
     pub auto_move: Option<AutoMoveJson>,
+    /// A message that finds no room for it on its agent moves it (`auto_move`).
+    pub moves_by_itself: bool,
     /// Backend of an orb outside the agent fleet (e.g. boat).
     pub backend_id: Option<String>,
     pub overflow_agent: bool,
@@ -185,6 +187,7 @@ impl OrbJson {
             moving_to: some(&o.moving_to),
             r#move: o.r#move.as_ref().map(MoveJson::from_pb),
             auto_move: o.auto_move.as_ref().map(AutoMoveJson::from_pb),
+            moves_by_itself: o.moves_by_itself,
             backend_id: some(&o.backend_id),
             overflow_agent: o.overflow_agent,
             orb_type: o.offering_id.clone(),
@@ -249,6 +252,14 @@ impl OrbJson {
     }
 
     /// Its agent lacks room for it (memory or vCPUs).
+    /// Where a move that has not ended is taking it.
+    pub fn moving_to_agent(&self) -> Option<&str> {
+        let m = self.r#move.as_ref()?;
+        let under_way = ["fencing", "copying", "committed"];
+        let phase = m.phase.as_deref()?;
+        m.to.as_deref().filter(|_| under_way.contains(&phase))
+    }
+
     pub fn blocked_by_room(&self) -> bool {
         self.blocked_by("insufficient_memory") || self.blocked_by("quota_exceeded")
     }
@@ -757,9 +768,17 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));
     }
-    if o.blocked_by_room() {
+    if let Some(to) = o.moving_to_agent() {
         h.push(format!(
-            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs; with `auto_move` its thread's next message does that), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
+            "it is being moved to {to}: its thread's next message once it is there wakes it"
+        ));
+    } else if o.blocked_by_room() {
+        let by_itself = match o.moves_by_itself {
+            true => "; its thread's next message tries that by itself",
+            false => "",
+        };
+        h.push(format!(
+            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs{by_itself}), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
             gib(o.memory_bytes)
         ));
     }
@@ -889,7 +908,7 @@ pub struct MoveJson {
 /// A move the coordinator began by itself (see `coordinator::auto_moves`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AutoMoveJson {
-    /// moving, moved or failed.
+    /// moving, moved, failed or cancelled.
     pub state: String,
     pub from: String,
     pub to: String,
@@ -897,6 +916,8 @@ pub struct AutoMoveJson {
     pub reason: String,
     pub began_unix_ms: u64,
     pub error: Option<String>,
+    /// The processes it slept with are not at `to`.
+    pub processes_lost: bool,
 }
 
 impl AutoMoveJson {
@@ -908,7 +929,13 @@ impl AutoMoveJson {
             reason: a.reason.clone(),
             began_unix_ms: a.began_unix_ms,
             error: some(&a.error),
+            processes_lost: a.processes_lost,
         }
+    }
+
+    /// It moved, and its processes did not.
+    pub fn lost_processes(&self) -> bool {
+        self.processes_lost && self.state == "moved"
     }
 
     pub fn line(&self, now: u64) -> String {
@@ -919,8 +946,19 @@ impl AutoMoveJson {
             _ => format!("tried from {from} to {to}"),
         };
         let ago = age(now.saturating_sub(self.began_unix_ms));
-        let error = self.error.iter().map(|e| format!("; it failed: {e}"));
-        let error: String = error.collect();
+        let ended = match self.state.as_str() {
+            "cancelled" => "given up",
+            _ => "it failed",
+        };
+        let lost = match (self.lost_processes(), self.state.as_str()) {
+            (true, _) => "; its running processes were lost",
+            (_, "moving") if self.processes_lost => "; its running processes will be lost",
+            _ => "",
+        };
+        let error = match &self.error {
+            Some(e) => format!("; {ended}: {e}"),
+            None => lost.into(),
+        };
         format!("{how}, begun {ago} ago, for: {}{error}", self.reason)
     }
 }

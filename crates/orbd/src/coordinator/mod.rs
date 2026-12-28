@@ -188,6 +188,10 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
              below 14 so orbd deletes idle Boat orbs first"
         );
     }
+    let auto = auto_moves::Settings {
+        when: config.auto_move,
+        exclude: config.auto_move_exclude.iter().cloned().collect(),
+    };
     let db_for_admin = db.clone();
     let backends_for_admin = backends.clone();
     let mut core = core::Core::new(
@@ -205,7 +209,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .clone()
             .map(|w| wake::Waker::start(w, core_tx.clone())),
     )
-    .with_auto_moves(config.auto_move, config.auto_move_exclude.clone());
+    .with_auto_moves(auto.clone());
     core.recover().await.context("recovering commands")?;
     let moves = core.move_views.clone();
     let auto_moves = core.auto_views();
@@ -229,6 +233,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         threads,
         moves,
         auto_moves,
+        auto,
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

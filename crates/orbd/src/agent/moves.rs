@@ -32,7 +32,7 @@
 
 use super::db::{self, MovePart, MoveRow, MoveState};
 use super::{Shared, executor, maintenance};
-use crate::bundle;
+use crate::bundle::{self, Pace};
 use crate::config::agent::MoveMemory;
 use crate::model::{
     CommandFailure, FailureCode, Fenced, Held, Holding, Import, InitialDiskSource, MoveId,
@@ -109,26 +109,6 @@ impl Transfers {
         if let Some(mut done) = done {
             let _ = done.wait_for(|d| *d).await;
         }
-    }
-}
-
-/// Spreads the bytes of every copy running here over time, sent and received ones
-/// together, to at most `rate` a second (0: no limit).
-#[derive(Default)]
-pub(crate) struct Pace(Mutex<Option<Instant>>);
-
-impl Pace {
-    /// How long to wait after `bytes` more. Up to half a second's worth goes at once.
-    fn wait(&self, bytes: usize, rate: u64) -> Duration {
-        if rate == 0 {
-            return Duration::ZERO;
-        }
-        let now = Instant::now();
-        let mut next = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let due =
-            next.unwrap_or(now).max(now) + Duration::from_secs_f64(bytes as f64 / rate as f64);
-        *next = Some(due);
-        (due - now).saturating_sub(Duration::from_millis(500))
     }
 }
 
@@ -839,10 +819,11 @@ async fn send(
     let (orb, cancel, sh2) = (orb.id, cancel.clone(), sh.clone());
     let writer = tokio::spawn(in_background(move || {
         let mut move_id = id.to_string();
-        bundle::write(orb, kind, export.meta, &export.files, |data| {
+        bundle::write(orb, kind, export.meta, &export.files, |data, read_bytes| {
             let part = pb::OrbPart {
                 move_id: std::mem::take(&mut move_id),
                 data: damaged(data)?,
+                read_bytes,
             };
             let len = part.data.len();
             if cancel.is_cancelled() || tx.blocking_send(part).is_err() {

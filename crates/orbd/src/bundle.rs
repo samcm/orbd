@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"ORBDORB\0";
 /// Data per record.
-const CHUNK: usize = 1 << 20;
+pub const CHUNK: usize = 1 << 20;
 const MAX_HEADER: usize = 1 << 20;
 /// Files are flushed to disk this often while written, so that a big orb neither fills
 /// the host's page cache with dirty pages nor ends in one long fsync.
@@ -138,14 +138,36 @@ pub fn data_bytes(files: &[Source]) -> Result<u64> {
     Ok(total)
 }
 
+/// Spreads the bytes of all copies that share it over time, to at most a rate a second.
+#[derive(Default)]
+pub struct Pace(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl Pace {
+    /// How long to wait after `bytes` more at `rate` a second (0: no limit). Up to half a
+    /// second's worth goes at once.
+    pub fn wait(&self, bytes: usize, rate: u64) -> std::time::Duration {
+        use std::time::{Duration, Instant};
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut next = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due =
+            next.unwrap_or(now).max(now) + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        *next = Some(due);
+        (due - now).saturating_sub(Duration::from_millis(500))
+    }
+}
+
 /// Writes `files` as one stream, handing `out` pieces of up to about 1 MiB, and an empty one
-/// for every [`QUIET`] bytes of zeros it reads and leaves out. An error from `out` ends it.
+/// for every [`QUIET`] bytes of zeros it reads and leaves out; with each, how much of the
+/// files it read since the last (of [`data_bytes`] in all). An error from `out` ends it.
 pub fn write(
     orb: crate::model::OrbId,
     runtime: crate::model::RuntimeKind,
     meta: serde_json::Value,
     files: &[Source],
-    mut out: impl FnMut(Vec<u8>) -> Result<()>,
+    mut out: impl FnMut(Vec<u8>, u64) -> Result<()>,
 ) -> Result<()> {
     let opened = files
         .iter()
@@ -178,15 +200,17 @@ pub fn write(
     first.extend_from_slice(&VERSION.to_le_bytes());
     first.extend_from_slice(&(header.len() as u32).to_le_bytes());
     first.extend_from_slice(&header);
-    out(first)?;
+    out(first, 0)?;
 
     let mut buf = vec![0u8; CHUNK];
     let mut quiet = 0;
+    let mut read = 0;
     let mut packed = vec![0u8; lz4_flex::block::get_maximum_output_size(CHUNK)];
     for (i, (f, size)) in opened.iter().enumerate() {
         for (mut at, end) in extents(f, *size) {
             while at < end {
                 let n = (end - at).min(CHUNK as u64) as usize;
+                read += n as u64;
                 let data = &mut buf[..n];
                 f.read_exact_at(data, at)?;
                 if data.iter().any(|b| *b != 0) {
@@ -203,12 +227,12 @@ pub fn write(
                     rec.push(codec);
                     rec.extend_from_slice(&(stored.len() as u32).to_le_bytes());
                     rec.extend_from_slice(stored);
-                    out(rec)?;
+                    out(rec, std::mem::take(&mut read))?;
                     quiet = 0;
                 } else {
                     quiet += n as u64;
                     if quiet >= QUIET {
-                        out(Vec::new())?;
+                        out(Vec::new(), std::mem::take(&mut read))?;
                         quiet = 0;
                     }
                 }
@@ -222,7 +246,7 @@ pub fn write(
     }
     let mut last = vec![END];
     last.extend_from_slice(&digest.finalize());
-    out(last)
+    out(last, read)
 }
 
 fn place(file: u16, offset: u64, len: u32) -> [u8; 14] {
@@ -420,20 +444,22 @@ mod tests {
     }
 
     fn stream(files: &[Source]) -> Vec<u8> {
-        let (mut all, mut empty) = (Vec::new(), 0);
+        let (mut all, mut empty, mut read) = (Vec::new(), 0, 0);
         write(
             OrbId(uuid::Uuid::nil()),
             RuntimeKind::Fake,
             serde_json::json!({"a": 1}),
             files,
-            |b| {
+            |b, n| {
                 assert!(b.len() < 2 * CHUNK);
+                read += n;
                 empty += u32::from(b.is_empty());
                 all.extend(b);
                 Ok(())
             },
         )
         .unwrap();
+        assert_eq!(read, data_bytes(files).unwrap());
         // The zeros that are allocated: read, and nothing of them sent. Where the holes cannot
         // be told, they are read too.
         assert!(empty >= 2, "says that it goes on");
