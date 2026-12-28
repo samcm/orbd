@@ -107,6 +107,15 @@ impl Drop for Vms {
     }
 }
 
+/// Sends the running process `pid` a signal (`-STOP`).
+#[cfg(target_os = "linux")]
+fn signal(pid: i32, signal: &str) {
+    let sent = std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success(), "kill {signal} {pid}");
+}
+
 fn state(c: &Cluster) -> PathBuf {
     c.root().join("agents/agent-a/state")
 }
@@ -2029,20 +2038,35 @@ fn orbs_move_between_agents() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    wait_until(Duration::from_secs(20), "the move to begin", || {
-        let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
-        shown.contains(r#""phase": "fencing""#)
-    });
+    // The write takes under a second, less than `orb show` may lag: Firecracker is stopped
+    // in the middle of it, so the message arrives during the write, however fast that is.
+    let vmm = vmm_pid(&on_a).expect("the held VMM");
+    let begun = Instant::now();
+    while !checkpoint_files(&on_a).iter().any(|(_, len, _)| *len > 0) {
+        assert!(begun.elapsed() < Duration::from_secs(20), "no memory write");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    signal(vmm, "-STOP");
+    let phase = |phase: &str| {
+        wait_until(
+            Duration::from_secs(20),
+            &format!("the move {phase}"),
+            || {
+                let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+                shown.contains(&format!(r#""phase": "{phase}""#))
+            },
+        );
+    };
+    phase("fencing");
     let t = Instant::now();
-    let job = c.dispatch("spawn", "amp-1", &[]);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    phase("aborting");
+    assert!(!job.is_finished(), "woke before Firecracker was done");
+    signal(vmm, "-CONT");
+    let job = job.join().unwrap();
     assert_ok(&job, "spawn during the memory write");
     eprintln!("woke in {:?}: {}", t.elapsed(), output(&job));
-    let with = ["woke from RAM", "restored checkpoint"];
-    assert!(
-        with.iter().any(|w| output(&job).contains(w)),
-        "{}",
-        output(&job)
-    );
+    assert!(output(&job).contains("woke from RAM"), "{}", output(&job));
     let given_up = bg.wait_with_output().unwrap();
     assert!(!given_up.status.success(), "the move was given up");
     assert_continuous(&on_a);
