@@ -112,13 +112,15 @@ fn req_row(row: &Row) -> rusqlite::Result<Req> {
 
 // --- meta ----------------------------------------------------------------------------
 
-/// Durably increments and returns the controller epoch.
-pub fn bump_epoch(c: &mut Connection) -> Result<u64> {
+/// Durably raises and returns the controller epoch: agents refuse any lower than the highest
+/// they have seen. At least the time in ms, so that this database put back from a backup,
+/// started fewer times since than before, is still taken for the latest.
+pub fn bump_epoch(c: &mut Connection, now: u64) -> Result<u64> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT INTO meta(key, value) VALUES ('controller_epoch', 1)
-         ON CONFLICT(key) DO UPDATE SET value = value + 1",
-        [],
+        "INSERT INTO meta(key, value) VALUES ('controller_epoch', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = max(value + 1, ?1)",
+        [now as i64],
     )?;
     let v: i64 = tx.query_row(
         "SELECT value FROM meta WHERE key = 'controller_epoch'",
@@ -1992,5 +1994,27 @@ pub(crate) mod tests {
         for id in [pending, young, ran, live] {
             assert!(left(&c, id));
         }
+    }
+
+    /// Each start has a higher epoch, also after a clock step back or from a backup.
+    #[test]
+    fn epochs_only_rise() {
+        let mut c = crate::coordinator::db::test_connection();
+        assert_eq!(bump_epoch(&mut c, 1_000).unwrap(), 1_000);
+        let backup: i64 = c
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'controller_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bump_epoch(&mut c, 900).unwrap(), 1_001);
+        assert_eq!(bump_epoch(&mut c, 2_000).unwrap(), 2_000);
+        c.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'controller_epoch'",
+            [backup],
+        )
+        .unwrap();
+        assert_eq!(bump_epoch(&mut c, 3_000).unwrap(), 3_000);
     }
 }

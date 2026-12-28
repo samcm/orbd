@@ -93,7 +93,9 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     )?);
     let ca = crate::pki::Ca::load_or_create(&state_dir.join("pki"), first_init)?;
     let db = db::Db::open(&config.db_path())?;
-    let epoch = db.call(store::bump_epoch).await?;
+    let epoch = db
+        .call(|c| store::bump_epoch(c, crate::model::unix_ms_now()))
+        .await?;
     tracing::info!(epoch, "coordinator controller epoch");
 
     if let Some(listen) = config.metrics_listen {
