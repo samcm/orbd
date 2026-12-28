@@ -125,7 +125,7 @@ pub(crate) fn is_data(part: &[u8]) -> bool {
 }
 
 /// How much is read without anything to send before the reader hears that it goes on.
-const QUIET: u64 = 1 << 30;
+const QUIET: u64 = if cfg!(test) { 2 << 20 } else { 1 << 30 };
 
 /// The most bytes the reader of an export of `files` will write.
 pub fn data_bytes(files: &[Source]) -> Result<u64> {
@@ -420,7 +420,7 @@ mod tests {
     }
 
     fn stream(files: &[Source]) -> Vec<u8> {
-        let mut all = Vec::new();
+        let (mut all, mut empty) = (Vec::new(), 0);
         write(
             OrbId(uuid::Uuid::nil()),
             RuntimeKind::Fake,
@@ -428,11 +428,14 @@ mod tests {
             files,
             |b| {
                 assert!(b.len() < 2 * CHUNK);
+                empty += u32::from(b.is_empty());
                 all.extend(b);
                 Ok(())
             },
         )
         .unwrap();
+        // The zeros that are allocated: read, and nothing of them sent.
+        assert_eq!(empty, 2, "says that it goes on");
         all
     }
 

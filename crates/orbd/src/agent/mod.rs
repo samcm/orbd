@@ -248,9 +248,6 @@ impl Shared {
     }
 }
 
-/// Every minute until shutdown: cuts console logs that grew too long
-/// (`runtime::vm::cap_console_logs`) and names the orbs refused connections over their
-/// limit, once until they stop.
 /// Deletes, in the background, what deletions of an earlier agent left in the trash: orbs'
 /// disks among it, which must not stay once the orb is deleted or lives elsewhere.
 fn empty_trash(trash: std::path::PathBuf) {
@@ -275,6 +272,9 @@ fn empty_trash(trash: std::path::PathBuf) {
     });
 }
 
+/// Every minute until shutdown: cuts console logs that grew too long
+/// (`runtime::vm::cap_console_logs`) and names the orbs refused connections over their
+/// limit, once until they stop.
 async fn watch_orb_limits(sh: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut told = std::collections::BTreeSet::new();

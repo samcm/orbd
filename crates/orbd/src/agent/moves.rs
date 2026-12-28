@@ -434,7 +434,8 @@ pub(super) async fn handle(sh: &Arc<Shared>, m: pb::MoveOrder) -> anyhow::Result
         | MoveStep::Release { .. }
         | MoveStep::Discard
         | MoveStep::Unfence => {
-            // Behind a fence that is still writing a sleep held in RAM: that stops.
+            // Behind a fence that is still writing a sleep held in RAM: that stops, unless
+            // Firecracker has begun, which ends its write first.
             if o.step == MoveStep::Unfence
                 && let Some(t) = sh.transfers.fencing().get(&o.id)
             {

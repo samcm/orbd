@@ -2013,6 +2013,34 @@ fn orbs_move_between_agents() {
     assert_ne!(refused.code, 0, "a running orb moved");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
     assert!(on_a.join("held.json").is_file(), "held in RAM");
+
+    // A message for the orb while its memory is being written: the orb wakes where it is,
+    // once Firecracker is done (it cannot stop a write), with its processes.
+    let bg = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["orb", "move", "amp-1", "--to", "agent-b", "--config"])
+        .arg(c.root().join("coordinator.yaml"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(Duration::from_secs(20), "the move to begin", || {
+        let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+        shown.contains(r#""phase": "fencing""#)
+    });
+    let t = Instant::now();
+    let job = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&job, "spawn during the memory write");
+    eprintln!("woke in {:?}: {}", t.elapsed(), output(&job));
+    let with = ["woke from RAM", "restored checkpoint"];
+    assert!(
+        with.iter().any(|w| output(&job).contains(w)),
+        "{}",
+        output(&job)
+    );
+    let given_up = bg.wait_with_output().unwrap();
+    assert!(!given_up.status.success(), "the move was given up");
+    assert_continuous(&on_a);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held again)");
+
     let (last_pid, last) = *samples(&console(&on_a)).0.last().unwrap();
     let t = Instant::now();
     let moved = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);

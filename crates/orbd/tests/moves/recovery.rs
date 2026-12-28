@@ -497,3 +497,62 @@ fn one_failing_move_does_not_stop_the_others() {
     settle(&c, "both");
     assert_only_on(&c, B, true, None, "repaired");
 }
+
+/// The orb went on to B, back to A and is on its way to B again, when the coordinator is set
+/// back to during the first copy. What the agents say of the later moves is not mistaken for
+/// the first.
+#[test]
+fn a_restored_coordinator_follows_an_orb_that_came_back() {
+    let mut c = asleep_on_a("agent::move::part_ms=return(100)", "");
+    give_payload(&c, 10);
+    let id = c.orb_id("amp-1");
+    let job = move_bg(&c, B);
+    wait_phase(&c, "copying");
+    let old = backup(&c, "coordinator");
+    assert_ok(&job.join().unwrap(), "to B");
+    settle(&c, "to B");
+    assert_ok(&move_to(&c, A, &[]), "back to A");
+    settle(&c, "back to A");
+    let job = move_bg(&c, B);
+    wait_phase(&c, "copying");
+    c.kill_agent(A);
+    c.kill_coordinator();
+    let _ = job.join().unwrap();
+    restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    // A has the orb, fenced; B, which answers, had it.
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    assert!(running(&c, id).is_empty());
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    settle(&c, "restored");
+    assert_only_on(&c, A, true, None, "restored");
+}
+
+/// The same with an older move that was being given up: that its fence is lifted says nothing
+/// about the later one.
+#[test]
+fn a_restored_coordinator_learns_of_a_later_fence() {
+    let mut c = asleep_on_a("agent::move::part_ms=return(100)", "");
+    give_payload(&c, 10);
+    let job = move_bg(&c, B);
+    wait_phase(&c, "copying");
+    c.kill_agent(A);
+    assert_ne!(job.join().unwrap().code, 0);
+    assert_eq!(moves(&c)[0].1, "aborting");
+    let old = backup(&c, "coordinator");
+    c.start_agent(A, "agent::move::part_ms=return(100)");
+    c.wait_connected(2);
+    settle(&c, "given up");
+    let job = move_bg(&c, B);
+    wait_phase(&c, "copying");
+    c.kill_coordinator();
+    let _ = job.join().unwrap();
+    restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "the first spawn");
+    settle(&c, "restored");
+    assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+}
