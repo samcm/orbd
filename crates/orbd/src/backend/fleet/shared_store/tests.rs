@@ -3,6 +3,7 @@
 use super::*;
 use crate::coordinator::store;
 use crate::model::*;
+use futures::StreamExt as _;
 use orbd_store::get::GetOptions;
 use orbd_store::put::PutOptions;
 use pb::store_begin_reply::Reply;
@@ -202,6 +203,45 @@ impl T {
 
     /// Stores a disk with these bytes for a granted task, as an agent does.
     async fn write(&self, t: &pb::StoreTask, content: &[u8]) -> VersionRef {
+        self.write_to(t, content, self.s.ready().unwrap().store.clone())
+            .await
+    }
+    /// The same relative to the version `base`, whose key the agent does not have: it makes
+    /// one up that looks the same from outside, and stores the new one beside it.
+    async fn write_onto(&self, base: &VersionRef, t: &pb::StoreTask, content: &[u8]) -> VersionRef {
+        let dir = self.dir.path().join("made-up");
+        std::fs::create_dir(&dir).unwrap();
+        let store: Store = Arc::new(Bucket::open(dir.to_str().unwrap()).await.unwrap());
+        let made_up = pb::StoreTask {
+            token: "made-up".into(),
+            scope: base.scope.clone(),
+            key: vec![0; 32],
+            seq: base.seq,
+            id: base.id.clone(),
+            ..Default::default()
+        };
+        let made_up = self.write_to(&made_up, content, store.clone()).await;
+        let mut t = t.clone();
+        (t.base, t.base_key) = (js(&made_up), vec![0; 32]);
+        let mut v = self.write_to(&t, content, store).await;
+        assert_eq!(v.base.as_deref(), Some(&made_up));
+        for kind in ["packs", "manifests"] {
+            let (from, to) = (dir.join(kind), self.store_dir().join(kind));
+            let Ok(all) = std::fs::read_dir(from.join(&t.scope)) else {
+                continue;
+            };
+            std::fs::create_dir_all(to.join(&t.scope)).unwrap();
+            for f in all.flatten() {
+                std::fs::copy(f.path(), to.join(&t.scope).join(f.file_name())).unwrap();
+            }
+        }
+        v.base = Some(Box::new(base.clone()));
+        v
+    }
+    fn lease_task(&self, t: &pb::StoreTask) -> Task {
+        lock(&self.s.leases)[&t.token].task.clone()
+    }
+    async fn write_to(&self, t: &pb::StoreTask, content: &[u8], store: Store) -> VersionRef {
         let file = self.dir.path().join(format!("disk-{}", t.token));
         std::fs::write(&file, content).unwrap();
         let version = |s: &str| (!s.is_empty()).then(|| de::<VersionRef>(s).unwrap());
@@ -223,7 +263,6 @@ impl T {
             base_packs: packs.clone(),
             packs,
         };
-        let store = self.s.ready().unwrap().store.clone();
         let put = orbd_store::put::put(&store, &task, file, PutOptions::default());
         put.await.unwrap().1
     }
@@ -947,7 +986,7 @@ async fn an_agent_cannot_take_all_places_or_all_room() {
     t.s.limit.store(before + 4000, Ordering::Relaxed);
     let p = parts(&good.token, &pack_name(&good, 3), &vec![1; 4000]);
     let e = t.s.put("b", futures::stream::iter(p)).await.unwrap_err();
-    assert_eq!(e.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(e.code(), tonic::Code::OutOfRange);
     held.iter().for_each(|h| h.abort());
 
     // A byte every now and then does not make it last.
@@ -1077,4 +1116,295 @@ async fn an_upload_ends_once_the_store_answers() {
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&aside, &dir).unwrap();
     t.end("a", &g, Some(&v)).await.unwrap();
+}
+
+/// The store's disk is unmounted while it is in use: nothing is granted, taken or found
+/// damaged, and nothing written below its mount point; back again, it is used again.
+#[tokio::test]
+async fn an_unmounted_store_is_noticed_at_once() {
+    let t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    t.orb(2, "b", None, Some("k2")).await;
+    t.orb(3, "b", Some("k2"), None).await;
+    t.store("b", snap("k2"), &disk(2)).await;
+    let up = t.ask("a", snap("k"), true).await.unwrap();
+    let v = t.write(&up, &disk(1)).await;
+    let get = t.ask("b", snap("k2"), false).await.unwrap();
+    let object = get_pack(&t, &get).await;
+    let away = t.dir.path().join("away");
+    std::fs::rename(t.store_dir(), &away).unwrap();
+    std::fs::create_dir(t.store_dir()).unwrap();
+    let mounted = async || t.s.ready().is_some();
+
+    let r = pb::StoreGetRequest {
+        token: get.token.clone(),
+        object,
+        offset: 0,
+        length: 10,
+    };
+    let e = t.s.get("b", r).await.map(drop).unwrap_err();
+    assert_eq!(e.code(), tonic::Code::Unavailable, "not lost");
+    assert!(!mounted().await);
+    // Each of these, were it the first to come.
+    let back = || *lock(&t.s.problem) = None;
+    back();
+    let p = parts(&up.token, &pack_name(&up, 1), b"x");
+    assert!(t.s.put("a", futures::stream::iter(p)).await.is_err());
+    assert!(!mounted().await);
+    back();
+    let e = t.end("a", &up, Some(&v)).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::Unavailable);
+    back();
+    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Unavailable));
+    assert!(!mounted().await);
+    t.s.revive().await;
+    assert!(!mounted().await);
+    assert_eq!(std::fs::read_dir(t.store_dir()).unwrap().count(), 0);
+
+    std::fs::remove_dir(t.store_dir()).unwrap();
+    std::fs::rename(&away, t.store_dir()).unwrap();
+    t.s.revive().await;
+    t.end("a", &up, Some(&v)).await.unwrap();
+    assert!(t.read(&get).await == disk(2));
+}
+
+/// The largest pack a task may read.
+async fn get_pack(t: &T, g: &pb::StoreTask) -> String {
+    let (store, v) = (t.s.ready().unwrap().store.clone(), de(&g.version).unwrap());
+    let m = Manifest::root(&store, &keys(&g.scope, &g.key), &v).await;
+    let p = m.unwrap().packs.into_iter().max_by_key(|p| p.len).unwrap();
+    let (scope, id) = (g.scope.clone(), p.id);
+    Object::Pack { scope, id }.to_string()
+}
+
+/// The store emptied or replaced in place: no upload starts, and none ends well.
+#[tokio::test]
+async fn nothing_is_stored_without_the_note() {
+    let t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let v = t.write(&g, &disk(1)).await;
+    let (note, aside) = (t.store_dir().join(NOTE), t.dir.path().join("note"));
+    std::fs::rename(&note, &aside).unwrap();
+    assert!(t.end("a", &g, Some(&v)).await.is_err());
+    *lock(&t.s.problem) = None;
+    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Unavailable));
+    assert_eq!(t.number("SELECT count(*) FROM shared_versions").await, 0);
+    std::fs::rename(&aside, &note).unwrap();
+    t.s.revive().await;
+    t.end("a", &g, Some(&v)).await.unwrap();
+}
+
+/// The disk goes away while something is looked at for damage: that is no damage.
+#[tokio::test]
+async fn what_cannot_be_checked_is_kept() {
+    let t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    let v = t.store("a", snap("k"), &disk(1)).await;
+    // Unreadable, so it is tried once more a second later.
+    let m = t.files("manifests", &v.scope).remove(0);
+    let aside = t.dir.path().join("m");
+    std::fs::rename(&m, &aside).unwrap();
+    std::fs::create_dir(&m).unwrap();
+    let open = t.s.ready().unwrap();
+    let look = t.s.forget_damaged(&open, &v.scope);
+    let unmount = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::fs::rename(t.store_dir(), t.dir.path().join("away")).unwrap();
+    };
+    let (looked, ()) = tokio::join!(look, unmount);
+    assert!(looked.is_err());
+    assert_eq!(t.s.snapshot_arch("k").await, Some(Arch::Amd64));
+    // With the disk there, it is.
+    std::fs::rename(t.dir.path().join("away"), t.store_dir()).unwrap();
+    assert_eq!(t.s.forget_damaged(&open, &v.scope).await.unwrap(), 1);
+}
+
+/// Downloads that nobody reads end, and hold up no other agent meanwhile.
+#[tokio::test]
+async fn unread_downloads_end() {
+    let mut t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    t.store("a", snap("k"), &disk(1)).await;
+    t.orb(2, "b", Some("k"), None).await;
+    t.orb(3, "c", Some("k"), None).await;
+    t.up_with(|s| s.net_timeout = Duration::from_secs(2)).await;
+    let ask = async |agent: &'static str| {
+        let g = t.ask(agent, snap("k"), false).await.unwrap();
+        pb::StoreGetRequest {
+            object: get_pack(&t, &g).await,
+            token: g.token,
+            offset: 0,
+            length: 3 << 20,
+        }
+    };
+    let (of_b, of_c) = (ask("b").await, ask("c").await);
+    let mut held = Vec::new();
+    for _ in 0..AGENT_GETS {
+        held.push(t.s.get("b", of_b.clone()).await.unwrap());
+    }
+    let s = t.s.clone();
+    let more = tokio::spawn(async move { s.get("b", of_b).await.is_ok() });
+    let other = tokio::time::timeout(Duration::from_secs(1), t.s.get("c", of_c)).await;
+    let read = other.expect("a place").unwrap();
+    let read: Vec<_> = read.try_collect().await.unwrap();
+    let read: usize = read.iter().map(|p| p.data.len()).sum();
+    assert_eq!(read, 3 << 20);
+    assert!(!more.is_finished(), "an agent has only so many places");
+    let more = tokio::time::timeout(Duration::from_secs(5), more).await;
+    assert!(more.expect("a place in the end").unwrap());
+    drop(held);
+}
+
+/// Cleaning up while something is stored leaves alone what the upload has written and
+/// what it refers to, however old and unused.
+#[tokio::test]
+async fn an_upload_that_runs_loses_nothing() {
+    let t = T::new().await;
+    t.store("trusted", image("img"), &disk(0)).await;
+    t.orb(1, "a", None, Some("k1")).await;
+    t.store("a", snap("k1"), &disk(1)).await;
+    t.orb(2, "a", Some("k1"), Some("k2")).await;
+    t.orb(3, "b", None, Some("k3")).await;
+    // One beside its predecessor, one relative to the image only.
+    let g2 = t.ask("a", snap("k2"), true).await.unwrap();
+    let g3 = t.ask("b", snap("k3"), true).await.unwrap();
+    assert!(!g2.version.is_empty() && !g3.base.is_empty());
+    let (v2, v3) = (t.write(&g2, &disk(2)).await, t.write(&g3, &disk(3)).await);
+    t.sql("UPDATE shared_versions SET used_ms = 0, offered_ms = 0")
+        .await;
+    for _ in 0..2 {
+        t.gc().await.unwrap();
+    }
+    assert_eq!(t.s.snapshot_arch("k1").await, None);
+    t.end("a", &g2, Some(&v2)).await.unwrap();
+    t.end("b", &g3, Some(&v3)).await.unwrap();
+    for (n, k) in [(2, "k2"), (3, "k3")] {
+        t.orb(10 + n, "c", Some(k), None).await;
+        let g = t.ask("c", snap(k), false).await.unwrap();
+        assert!(t.read(&g).await == disk(n as u8));
+    }
+}
+
+/// What a version refers to is that of its task, and still there; and under one key there
+/// is one version, whoever comes first.
+#[tokio::test]
+async fn a_version_that_does_not_fit_is_refused() {
+    let t = T::new().await;
+    let refused = |r: Result<_, Status>| r.unwrap_err().code() == tonic::Code::FailedPrecondition;
+    let base = t.store("trusted", image("img"), &disk(0)).await;
+    t.orb(1, "v", None, Some("secret")).await;
+    let secret = t.store("v", snap("secret"), &disk(7)).await;
+    assert_eq!(secret.base.as_deref(), Some(&base));
+
+    // Relative to another project's snapshot: whoever fetches it would get that one's key.
+    t.orb(2, "a", None, Some("k")).await;
+    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let v = t.write_onto(&secret, &g, &disk(1)).await;
+    assert!(refused(t.end("a", &g, Some(&v)).await), "another base");
+    assert_eq!(t.s.snapshot_arch("k").await, None);
+
+    // Two agents published it. The other one's task ran out, but it does not know.
+    t.orb(3, "b", None, Some("k")).await;
+    let late = t.ask("a", snap("k"), true).await.unwrap();
+    let v_late = t.write(&late, &disk(1)).await;
+    assert_eq!(t.ask("b", snap("k"), true).await, Err(Reason::Busy));
+    t.sql("UPDATE shared_leases SET expires_ms = 1").await;
+    let v = t.store("b", snap("k"), &disk(2)).await;
+    let (open, task) = (t.s.ready().unwrap(), t.lease_task(&late));
+    let e = t.s.commit(&open, &task, &js(&v_late)).await.unwrap_err();
+    assert!(e.to_string().contains("too late"), "{e:#}");
+    let later = now_ms() + LEASE_MS;
+    let q = "INSERT OR REPLACE INTO shared_leases VALUES (?1, 'a', ?2, 1, ?3, ?4)";
+    let row = (task.token.clone(), task.scope.clone(), js(&task), later);
+    t.db.call(move |c| Ok(c.execute(q, row)?)).await.unwrap();
+    assert!(refused(t.end("a", &late, Some(&v_late)).await), "a second");
+    t.orb(4, "c", Some("k"), None).await;
+    let g = t.ask("c", snap("k"), false).await.unwrap();
+    assert_eq!(de::<VersionRef>(&g.version).unwrap(), v);
+
+    // The base was found damaged meanwhile.
+    t.orb(5, "a", None, Some("k5")).await;
+    let g = t.ask("a", snap("k5"), true).await.unwrap();
+    let v = t.write(&g, &disk(5)).await;
+    t.sql("DELETE FROM shared_versions WHERE kind = 'image'")
+        .await;
+    assert!(refused(t.end("a", &g, Some(&v)).await), "the base is gone");
+}
+
+/// An image whose data is lost takes with it what was stored relative to it; and what is
+/// stored just then does without it.
+#[tokio::test]
+async fn a_lost_base_is_done_without() {
+    let t = T::new().await;
+    let base = t.store("trusted", image("img"), &disk(0)).await;
+    t.orb(1, "a", None, Some("k1")).await;
+    let v1 = t.store("a", snap("k1"), &disk(1)).await;
+    assert_eq!(v1.base.as_deref(), Some(&base));
+    t.orb(2, "a", Some("k1"), Some("k2")).await;
+    t.orb(3, "b", Some("k1"), None).await;
+    let get = t.ask("b", snap("k1"), false).await.unwrap();
+    std::fs::remove_file(&t.files("manifests", &base.scope)[0]).unwrap();
+
+    // Its predecessor is whole, but refers to the base.
+    let g = t.ask("a", snap("k2"), true).await.unwrap();
+    assert!(g.version.is_empty() && g.base.is_empty());
+    let v = t.write(&g, &disk(2)).await;
+    assert_eq!(v.base, None);
+    t.end("a", &g, Some(&v)).await.unwrap();
+
+    let end = pb::StoreEndRequest {
+        token: get.token,
+        damaged: true,
+        ..Default::default()
+    };
+    t.s.end("b", end).await.unwrap();
+    for _ in 0..100 {
+        if t.number("SELECT count(*) FROM shared_versions").await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(t.s.snapshot_arch("k1").await, None);
+    t.orb(4, "b", Some("k2"), None).await;
+    let g = t.ask("b", snap("k2"), false).await.unwrap();
+    assert!(t.read(&g).await == disk(2));
+    // And the image can be stored again.
+    t.store("trusted", image("img"), &disk(0)).await;
+}
+
+/// The last of the disk is not the store's to fill; and what one scope takes counts also
+/// while that scope cannot be cleaned up.
+#[tokio::test]
+async fn the_disk_keeps_free_space_and_all_is_counted() {
+    let mut t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    t.store("a", snap("k"), &disk(1)).await;
+    t.orb(2, "a", None, Some("k2")).await;
+    t.gc().await.unwrap();
+    let used = t.s.used.load(Ordering::Relaxed);
+    // Its key cannot be opened.
+    t.sql("UPDATE shared_scopes SET sealed_key = x'00'").await;
+    t.up_with(|_| {}).await;
+    t.gc().await.unwrap();
+    assert_eq!(t.s.used.load(Ordering::Relaxed), used);
+    assert!(t.ask("a", snap("k2"), true).await.is_ok());
+
+    t.up_with(|s| s.keep_free = 1 << 60).await;
+    t.gc().await.unwrap();
+    assert_eq!(t.s.limit.load(Ordering::Relaxed), 0);
+    t.s.limit.store(1 << 40, Ordering::Relaxed);
+    assert_eq!(t.ask("a", snap("k2"), true).await, Err(Reason::Unavailable));
+}
+
+/// A snapshot is offered only to agents that can run it.
+#[test]
+fn snapshots_go_to_agents_of_their_architecture() {
+    let mut agent = super::super::capabilities::ceiling(RuntimeKind::Firecracker);
+    agent.arch = Some(Arch::Amd64);
+    assert!(can_start_from(Some(Arch::Amd64), &agent));
+    assert!(!can_start_from(Some(Arch::Arm64), &agent));
+    assert!(!can_start_from(None, &agent));
+    agent.arch = None;
+    assert!(!can_start_from(None, &agent));
 }

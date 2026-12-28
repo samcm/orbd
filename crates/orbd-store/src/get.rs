@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub type Room = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
+
 pub struct GetOptions {
     /// The raw base image the base version was made from, or one like it.
     pub base_image: Option<PathBuf>,
@@ -20,8 +22,9 @@ pub struct GetOptions {
     pub downloads: usize,
     /// Disk bytes rebuilt per second.
     pub rate: Arc<RateLimit>,
-    /// Refuses a disk that takes more than this before writing any of it.
-    pub max_bytes: u64,
+    /// Asked before anything is written, with the bytes the disk takes at most: an error
+    /// refuses it.
+    pub room: Room,
     pub progress: Arc<Progress>,
     pub cancel: Cancel,
 }
@@ -33,7 +36,7 @@ impl Default for GetOptions {
             threads: 4,
             downloads: 8,
             rate: Arc::new(RateLimit::new(0)),
-            max_bytes: u64::MAX,
+            room: Arc::new(|_| Ok(())),
             progress: Arc::default(),
             cancel: Cancel::default(),
         }
@@ -73,10 +76,11 @@ pub async fn get(
     dest: &Path,
     o: GetOptions,
 ) -> Result<GetReport> {
-    let r = run(store, v, keys, base, dest, &o).await;
+    let created = AtomicBool::new(false);
+    let r = run(store, v, keys, base, dest, &o, &created).await;
     if r.is_err() {
-        // Not another's file: creating it fails if it exists, and then nothing was written.
-        if o.progress.total.load(Ordering::Relaxed) > 0 {
+        // Not another's file: creating it fails if it exists.
+        if created.into_inner() {
             let _ = std::fs::remove_file(dest);
         }
         o.progress.total.store(0, Ordering::Relaxed);
@@ -91,6 +95,7 @@ async fn run(
     base: Option<&ScopeKeys>,
     dest: &Path,
     o: &GetOptions,
+    created: &AtomicBool,
 ) -> Result<GetReport> {
     let m = Arc::new(Manifest::load(store, keys, v).await?);
     let base = match &v.base {
@@ -105,18 +110,13 @@ async fn run(
         m.check_base(b)?;
     }
     let total = m.entries.len() as u64 * CHUNK as u64;
-    ensure!(
-        total <= o.max_bytes,
-        "the disk takes up to {} MiB, there is room for {}",
-        total >> 20,
-        o.max_bytes >> 20
-    );
+    (o.room)(total)?;
     let sink = {
         let (p, size) = (dest.to_owned(), m.disk_size);
         Arc::new(blocking(move || Sink::create(&p, size)).await?)
     };
-    // At least 1: from here on there is a file.
-    o.progress.total.store(total.max(1), Ordering::Relaxed);
+    created.store(true, Ordering::Relaxed);
+    o.progress.total.store(total, Ordering::Relaxed);
     crash_point!("get::after_create");
     let mut rep = GetReport {
         chunks: m.entries.len() as u64,

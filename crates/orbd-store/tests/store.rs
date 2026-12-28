@@ -547,7 +547,10 @@ async fn a_disk_too_large_for_the_host_is_refused() {
     let (a, _) = full(&e, "a", 16);
     e.put("a", &a, None).await.unwrap();
     let o = GetOptions {
-        max_bytes: 15 * CHUNK as u64,
+        room: std::sync::Arc::new(|n| {
+            assert_eq!(n, 16 * CHUNK as u64);
+            anyhow::bail!("no room")
+        }),
         ..Default::default()
     };
     let err = e.get("a", "out", o).await.unwrap_err();
@@ -601,15 +604,20 @@ async fn cancelling_stops_quickly_and_changes_nothing() {
 async fn a_disk_in_use_is_refused() {
     let e = Env::new().await;
     let (a, m) = full(&e, "a", 60);
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let over2 = over.clone();
     let w = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        m.file.write_all_at(b"live", 0).unwrap();
+        while !over2.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            m.file.write_all_at(b"live", 0).unwrap();
+        }
     });
     let o = PutOptions {
         rate: Arc::new(RateLimit::new(5 << 20)),
         ..Default::default()
     };
     let r = e.put_with("a", &a, None, o).await;
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
     w.join().unwrap();
     assert!(format!("{:#}", r.unwrap_err()).contains("written to"));
     assert!(e.state.row("a").versions.is_empty());

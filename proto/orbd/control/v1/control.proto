@@ -462,8 +462,9 @@ message StoreTask {
   uint32 lease_secs = 10;
   // To fetch: key of the image that `base` is; an agent that has it copies from it.
   string base_image = 11;
-  // To store: the new version's id (hex).
+  // To store: the new version's id (hex), and the largest disk that is taken.
   string id = 12;
+  uint64 max_disk_bytes = 13;
 }
 
 message StorePack {

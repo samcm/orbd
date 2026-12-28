@@ -120,6 +120,50 @@ async fn notes_are_small_and_leftovers_are_cleared() {
     Bucket::open(store.to_str().unwrap()).await.unwrap();
     assert!(!store.join(".tmp-1").exists() && !store.join("packs/s/.tmp-1").exists());
     assert_eq!(b.list("s").await.unwrap().len(), 1);
+
+    // Opened again while objects are written: these are not leftovers.
+    let writing: Vec<_> = (2..40)
+        .map(|n| {
+            let (b, data) = (b.clone(), Bytes::from(vec![n; 200_000]));
+            tokio::spawn(async move { b.put(&pack("s", n), data).await })
+        })
+        .collect();
+    while !writing.iter().all(|w| w.is_finished()) {
+        Bucket::open(store.to_str().unwrap()).await.unwrap();
+    }
+    for w in writing {
+        w.await.unwrap().unwrap();
+    }
+}
+
+/// Once the disk is unmounted, its mount point is another folder, perhaps on the disk the
+/// host runs from: nothing is written, deleted or found missing there.
+#[tokio::test]
+async fn an_unmounted_disks_mount_point_is_left_alone() {
+    let t = tempfile::tempdir().unwrap();
+    let (store, b) = open(t.path()).await;
+    b.put(&pack("s", 1), Bytes::from("x")).await.unwrap();
+    let away = t.path().join("away");
+    std::fs::rename(&store, &away).unwrap();
+    for there in [false, true] {
+        if there {
+            std::fs::create_dir(&store).unwrap();
+        }
+        let e = b.get_range(&pack("s", 1), 0..1).await.unwrap_err();
+        assert!(
+            !is_damage(&e) && format!("{e:#}").contains("mounted"),
+            "{e:#}"
+        );
+        assert!(b.put(&pack("s", 2), Bytes::from("x")).await.is_err());
+        assert!(b.write_note("n", Bytes::from("x")).await.is_err());
+        assert!(b.list("s").await.is_err() && b.scopes().await.is_err());
+        assert!(b.free_bytes().await.is_err());
+        assert!(b.delete(&pack("s", 1)).await.is_err());
+    }
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+    std::fs::remove_dir(&store).unwrap();
+    std::fs::rename(&away, &store).unwrap();
+    assert_eq!(b.get_range(&pack("s", 1), 0..1).await.unwrap(), "x");
 }
 
 /// A disk that never answers costs a bounded number of threads, and nobody waits long.
@@ -129,9 +173,9 @@ async fn a_disk_that_hangs_holds_few_threads() {
     let t = tempfile::tempdir().unwrap();
     let (store, _) = open(t.path()).await;
     let url = store.to_str().unwrap();
-    let b = Bucket::open_within(url, Duration::from_millis(100))
-        .await
-        .unwrap();
+    let soon = Duration::from_millis(100);
+    let shared = orbd_store::bucket::Threads::default();
+    let b = Bucket::open_with(url, soon, shared.clone()).await.unwrap();
     let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
     let before = threads();
     fail::cfg("bucket::hang", &format!("return({url})")).unwrap();
@@ -144,6 +188,10 @@ async fn a_disk_that_hangs_holds_few_threads() {
     let mut done = Vec::new();
     for r in all {
         done.push(r.await.unwrap());
+    }
+    // Nor does trying it again every now and then cost ever more.
+    for _ in 0..20 {
+        assert!(Bucket::open_with(url, soon, shared.clone()).await.is_err());
     }
     let more = threads() - before;
     // First, or a failure waits for those threads.

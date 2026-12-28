@@ -1003,15 +1003,29 @@ impl Run {
                 runtime: crate::model::RuntimeKind::Firecracker
             }
         ) && !crate::runtime::vm::reflink::expected();
-        super::shared_store::fetch_for_spawn(
+        let fetch = super::shared_store::fetch_for_spawn(
             &self.sh,
             &snapshot.key,
             image_ref,
             copies,
             &self.ctx,
             |line| self.log(line),
-        )
-        .await;
+        );
+        let mut fetch = std::pin::pin!(fetch);
+        // Until it starts, the host does not show the memory it will take.
+        loop {
+            let done = tokio::time::timeout(RECENT_ADMIT / 4, &mut fetch).await;
+            {
+                let r = self.sh.recent_admits.lock();
+                let mut r = r.unwrap_or_else(|e| e.into_inner());
+                for a in r.iter_mut().filter(|a| a.2 == self.orb().id) {
+                    a.0 = Instant::now();
+                }
+            }
+            if done.is_ok() {
+                return;
+            }
+        }
     }
 
     /// Whether this pause may hold the orb's sleep in RAM: holds are on, the agent is
@@ -1109,9 +1123,11 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
-                self.fetch_snapshot().await;
                 self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
                 self.admit()?;
+                // Only now: an orb that does not fit is refused at once, and goes
+                // elsewhere, and one that waited has its place.
+                self.fetch_snapshot().await;
                 self.check()?;
                 if !planned_new {
                     self.progress.start = Some(StartPlan {

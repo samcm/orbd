@@ -19,16 +19,25 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 /// For one answer.
-const ANSWER: Duration = Duration::from_secs(60);
+pub const ANSWER: Duration = Duration::from_secs(60);
 /// For one object to reach a server: 16 MiB, several at a time, over a slow line.
 const UPLOAD: Duration = Duration::from_secs(600);
 /// Threads that wait for the folder's disk. If it never answers, no more hang.
 const THREADS: usize = 48;
 
+/// The threads that wait for a folder's disk, across all times it is opened.
+#[derive(Clone)]
+pub struct Threads(Arc<Semaphore>);
+impl Default for Threads {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(THREADS)))
+    }
+}
+
 #[derive(Clone)]
 pub struct Bucket {
     at: At,
-    threads: Arc<Semaphore>,
+    threads: Threads,
     answer: Duration,
 }
 
@@ -67,24 +76,24 @@ impl Bucket {
     /// `/a/folder`, which must exist, or `s3://bucket` (endpoint and credentials from the
     /// `AWS_*` variables). What a crash left half written there is deleted.
     pub async fn open(url: &str) -> Result<Self> {
-        Self::open_within(url, ANSWER).await
+        Self::open_with(url, ANSWER, Threads::default()).await
     }
 
-    /// The same, waiting this long for any answer.
-    pub async fn open_within(url: &str, answer: Duration) -> Result<Self> {
+    /// The same, waiting this long for any answer. Whoever opens it again and again passes
+    /// the same `threads`: a disk that does not answer keeps some each time.
+    pub async fn open_with(url: &str, answer: Duration, threads: Threads) -> Result<Self> {
         let at = match url.strip_prefix("s3://") {
             Some(bucket) => At::Remote(s3(bucket)?),
-            None => At::Folder(Arc::new(Folder(url.into()))),
+            None => At::Folder(Arc::new(Folder::new(url.into()))),
         };
         let b = Self {
             at,
-            threads: Arc::new(Semaphore::new(THREADS)),
+            threads,
             answer,
         };
         if let At::Folder(f) = &b.at {
             // Not created: it may be the mount point of a disk that is not mounted.
-            let there = b.on_disk(f, |f| Ok(f.0.is_dir())).await?;
-            ensure!(there, "{url} is not a folder (is its disk mounted?)");
+            b.on_disk(f, |f| f.check()).await?;
             b.on_disk(f, |f| f.clean()).await?;
         }
         Ok(b)
@@ -98,7 +107,7 @@ impl Bucket {
     ) -> Result<T> {
         let folder = folder.clone();
         within(self.answer, async {
-            let place = self.threads.clone().acquire_owned().await?;
+            let place = self.threads.0.clone().acquire_owned().await?;
             let work = move || {
                 let _place = place;
                 hang_point(&folder);
@@ -250,11 +259,7 @@ impl Bucket {
     /// Free bytes on a folder's disk; None for a bucket.
     pub async fn free_bytes(&self) -> Result<Option<u64>> {
         match &self.at {
-            At::Folder(f) => {
-                let free =
-                    |f: &Folder| crate::disk::free_bytes(&f.0).map_err(std::io::Error::other);
-                self.on_disk(f, free).await.map(Some)
-            }
+            At::Folder(f) => self.on_disk(f, |f| f.free_bytes()).await.map(Some),
             At::Remote(_) => Ok(None),
         }
     }
@@ -314,7 +319,7 @@ fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>> {
 /// For tests: `bucket::hang=return(<folder>)` makes that folder's disk never answer.
 fn hang_point(_f: &Folder) {
     #[cfg(feature = "failpoints")]
-    while fail::eval("bucket::hang", |at| at.is_some_and(|at| _f.0 == *at)) == Some(true) {
+    while fail::eval("bucket::hang", |at| at.is_some_and(|at| _f.path == *at)) == Some(true) {
         std::thread::sleep(Duration::from_millis(20));
     }
 }

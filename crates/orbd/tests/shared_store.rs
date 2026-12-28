@@ -121,7 +121,11 @@ fn replace(c: &mut Cluster, gone: &str, agent: &str, failpoints: &str) {
         };
         !connected(gone) && connected(agent)
     });
-    c.wait_connected(1);
+    // Until then it gets no orb. Not `wait_connected`, for which the other's would do.
+    wait_until(LONG, "its disk reported", || {
+        let disk = format!("orbd_agent_disk_free_bytes{{agent=\"{agent}\"}}");
+        c.metrics().is_some_and(|m| m.contains(&disk))
+    });
 }
 fn only_b(c: &mut Cluster, b: &str) {
     replace(c, A, B, b);
@@ -403,6 +407,18 @@ fn storing_goes_on_after_the_coordinator_restarts() {
     starts_from_it(&c, "amp-2");
 }
 
+/// An agent that could not ask the coordinator does so when it is back, not minutes later.
+#[test]
+fn storing_waits_only_for_the_coordinator() {
+    let mut c = publish(cluster(), "", "agent::store::begin=1*return->off", 4);
+    wait_until(LONG, "the first try", || {
+        c.logs().contains("cannot ask the coordinator to store it")
+    });
+    c.kill_coordinator();
+    c.start_coordinator("");
+    wait_stored(&c, 1);
+}
+
 /// A client with `agent`'s own certificate, as a compromised agent has it.
 async fn client(c: &Cluster, agent: &str) -> AgentControlClient<tonic::transport::Channel> {
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
@@ -516,4 +532,131 @@ fn agents_are_kept_to_their_own_tasks() {
         assert!(a.store_end(end).await.is_err(), "over");
         assert!(a.store_get(get(&t.token, own)).await.is_err(), "over");
     });
+}
+
+/// Two snapshots, each of which fits, are fetched at once: only one is taken, and the
+/// other orb starts from its image. The coordinator does not take that for damage.
+#[test]
+fn fetches_share_the_room_there_is() {
+    let mut c = cluster();
+    c.start_coordinator("store::get_ms=return(300)");
+    wait_until(LONG, "the store open", || {
+        metric(&c, "orbd_shared_store_up", &[]) == 1
+    });
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    for (orb, key, byte) in [("amp-1", K1, 1), ("amp-2", K2, 2)] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        let f = std::fs::File::create(payload(&c, A, orb)).unwrap();
+        f.set_len(1000 * MIB).unwrap();
+        // One chunk over and over: quick to store, and large all the same.
+        let block = vec![byte; 8 * MIB as usize];
+        (0..80).for_each(|i| f.write_all_at(&block, i * 8 * MIB).unwrap());
+        assert_ok(&c.dispatch("pause", orb, &[key]), orb);
+    }
+    wait_until(LONG * 2, "both stored", || stored(&c) == 2);
+    // 1000 GiB are free, less this reserve, less the 20 that a fetch leaves: 1 GiB.
+    c.agent_env
+        .push(("ORBD_DISK_RESERVE_GIB".into(), "979".into()));
+    only_b(&mut c, "");
+    let jobs = [("amp-3", K1), ("amp-4", K2)].map(|(orb, key)| c.dispatch_bg("spawn", orb, &[key]));
+    for j in jobs {
+        assert_ok(&j.join().unwrap(), "spawn");
+    }
+    let there = ["project-1", "project-2"].map(|k| snapshot(&c, B, k).exists());
+    assert!(there[0] != there[1], "{there:?}");
+    let from = ["amp-3", "amp-4"].map(|orb| payload(&c, B, orb).exists());
+    assert_eq!(from, there);
+    assert!(c.logs().contains("there is room for"));
+    let ended = |r: &str| {
+        let r = format!("result=\"{r}\"");
+        metric(&c, "orbd_shared_store_tasks_total", &["task=\"get\"", &r])
+    };
+    assert_eq!(
+        (ended("fetched"), ended("failed"), ended("damaged")),
+        (1, 1, 0)
+    );
+}
+
+/// Something else fills the host's disk while a snapshot is fetched: the fetch gives way.
+#[test]
+fn a_fetch_does_not_take_the_last_of_the_disk() {
+    let mut c = publish(cluster(), "store::get_ms=return(2000)", "", 40);
+    wait_stored(&c, 1);
+    only_b(&mut c, "agent::store::disk_full=return");
+    starts_from_image(&c, B, "amp-2", K1);
+    assert!(c.logs().contains("the disk is about to be full"));
+    let staging = std::fs::read_dir(state_dir(&c, B).join("staging"));
+    assert_eq!(staging.unwrap().count(), 0);
+}
+
+/// Disks the store does not take are not uploaded, not once and not again and again.
+#[test]
+fn a_disk_that_is_too_large_is_not_uploaded() {
+    let mut c = cluster();
+    c.start_coordinator("");
+    wait_until(LONG, "the store open", || {
+        metric(&c, "orbd_shared_store_up", &[]) == 1
+    });
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    // Larger than any the store takes, and larger than the orb's own.
+    for (orb, key, name, gib) in [
+        ("amp-1", K1, "project-1", 300),
+        ("amp-2", K2, "project-2", 200),
+    ] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        write_payload(&payload(&c, A, orb), 4, 1);
+        assert_ok(&c.dispatch("pause", orb, &[key]), orb);
+        let disk = snapshot(&c, A, name);
+        let f = std::fs::OpenOptions::new().write(true).open(disk);
+        f.unwrap().set_len(gib << 30).unwrap();
+    }
+    let refused = || c.logs().matches("too large for the shared store").count();
+    wait_until(LONG, "both refused", || refused() == 2);
+    assert_eq!(metric(&c, "orbd_shared_store_bytes_total", &["in"]), 0);
+    // Another pause has everything offered again, except those.
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    write_payload(&payload(&c, A, "amp-3"), 4, 3);
+    let k3 = ("ORB_SNAPSHOT_ID", "project-3");
+    assert_ok(&c.dispatch("pause", "amp-3", &[k3]), "pause amp-3");
+    wait_stored(&c, 1);
+    let granted = ["task=\"put\"", "result=\"granted\""];
+    assert_eq!(metric(&c, "orbd_shared_store_tasks_total", &granted), 2);
+    assert_eq!(refused(), 2);
+}
+
+/// An orb the host has no place for is refused at once, not after its snapshot is there.
+#[test]
+fn an_orb_that_does_not_fit_waits_for_no_fetch() {
+    let mut c = publish(cluster(), "store::get_ms=return(3000)", "", 8);
+    wait_stored(&c, 1);
+    only_b(&mut c, "agent::admit=return");
+    let t = Instant::now();
+    assert_ne!(c.dispatch("spawn", "amp-2", &[K1]).code, 0);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let granted = ["task=\"get\"", "result=\"granted\""];
+    assert_eq!(metric(&c, "orbd_shared_store_tasks_total", &granted), 0);
+}
+
+/// The coordinator starts while the store's disk hangs: agents connect, and orbs start and
+/// pause, as without a store. Once the disk answers it is used.
+#[test]
+fn a_disk_that_hangs_holds_nothing_up() {
+    let mut c = cluster();
+    let hang = format!("bucket::hang=return({})", store_dir(&c).display());
+    let t = Instant::now();
+    c.start_coordinator(&hang);
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    write_payload(&payload(&c, A, "amp-1"), 4, 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[K1]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[K1]), "from the snapshot");
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert_eq!(metric(&c, "orbd_shared_store_up", &[]), 0);
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_stored(&c, 1);
 }

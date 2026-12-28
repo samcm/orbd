@@ -807,13 +807,17 @@ to a coordinator that does not know `store:`, remove it from the configuration.
   from its image, and the fetch goes on in the background for the next one.
 - Hourly, snapshots are deleted that no agent has offered or fetched for 72 hours, and when the
   store is full (`max_gib`, or less than 10 GiB free on its disk) those not fetched for longest.
-  A snapshot is stored only within 72 hours of the pause that published it.
+  A snapshot is stored only within 72 hours of the pause that published it, and only if its
+  disk is no larger than 256 GiB.
+- An agent does not fetch a snapshot that would leave it less than 20 GiB above its disk
+  reserve, and gives a fetch up if the disk gets full for another reason.
 
 **It is only a cache.** If the store is off, slow, full, damaged or lost, orbs start and pause as
 they do without it. Everything fetched is checked, chunk by chunk. A snapshot found damaged or
 unreadable is forgotten, and stored again if an agent still has it and it is not older than 72
 hours. If the whole store fails, it is left alone and tried again every minute. `orbd status` says
-whether it is in use and how full it is, and why if it is not. Nothing in it needs a backup.
+whether it is in use and how full it is, and why if it is not. Nothing in it needs a backup. If the folder's disk is unmounted while the
+store is in use, nothing is written to its mount point.
 
 **Its key.** Everything in the store is encrypted, under keys that the coordinator's database
 holds sealed with a master key. orbd makes that key when it first uses the store, as `store.key` in

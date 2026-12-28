@@ -7,18 +7,35 @@ use nix::dir::{Dir, Type};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat};
+use nix::sys::statvfs::fstatvfs;
 use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// Files being written; one that is left was cut off by a crash.
 const TMP: &str = ".tmp-";
 const DIRS: [&str; 2] = ["manifests", "packs"];
 
-pub struct Folder(pub PathBuf);
+pub struct Folder {
+    pub path: PathBuf,
+    /// Device and inode of what was there first. After an unmount another folder is, on a
+    /// disk that is none of the store's.
+    is: OnceLock<(u64, u64)>,
+}
+
+/// Begins the names of this process's unfinished files.
+fn tmp_of_this_process() -> Result<&'static str> {
+    static NAME: OnceLock<String> = OnceLock::new();
+    if NAME.get().is_none() {
+        let rnd = crypto::random::<8>().map_err(Error::other)?;
+        let _ = NAME.set(format!("{TMP}{}-", hex::encode(rnd)));
+    }
+    Ok(NAME.get().expect("just set"))
+}
 
 pub enum Put {
     New,
@@ -43,8 +60,35 @@ fn split(o: &Object) -> (String, String) {
 }
 
 impl Folder {
+    pub fn new(path: PathBuf) -> Self {
+        let is = OnceLock::new();
+        Self { path, is }
+    }
+
     fn root(&self) -> Result<OwnedFd> {
-        Ok(open(&self.0, folder(), Mode::empty())?)
+        let path = self.path.display();
+        // Never "not found", which an object may be, but not all of them.
+        let gone = |e| Error::other(format!("cannot open {path} (is its disk mounted?): {e}"));
+        let fd = open(&self.path, folder(), Mode::empty()).map_err(gone)?;
+        let s = fstat(&fd)?;
+        // Field widths differ per OS.
+        #[allow(clippy::unnecessary_cast)]
+        let it = (s.st_dev as u64, s.st_ino as u64);
+        if *self.is.get_or_init(|| it) != it {
+            let e = format!("{path} is another folder now (is its disk mounted?)");
+            return Err(Error::other(e));
+        }
+        Ok(fd)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.root().map(drop)
+    }
+
+    pub fn free_bytes(&self) -> Result<u64> {
+        let s = fstatvfs(&self.root()?)?;
+        #[allow(clippy::unnecessary_cast)]
+        Ok(s.blocks_available() as u64 * s.fragment_size() as u64)
     }
 
     fn dir(&self, path: &str, create: bool) -> Result<OwnedFd> {
@@ -134,7 +178,7 @@ impl Folder {
 
     fn write_tmp(dir: &OwnedFd, data: &[u8]) -> Result<String> {
         let rnd = crypto::random::<16>().map_err(Error::other)?;
-        let tmp = format!("{TMP}{}", hex::encode(rnd));
+        let tmp = format!("{}{}", tmp_of_this_process()?, hex::encode(rnd));
         let flags =
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         let fd = openat(dir, tmp.as_str(), flags, Mode::from_bits_truncate(0o600))?;
@@ -236,8 +280,10 @@ impl Folder {
         }
     }
 
-    /// Deletes what a crash left half written.
+    /// Deletes what a crash left half written, but not what this process is writing: a
+    /// folder is opened again after trouble.
     pub fn clean(&self) -> Result<()> {
+        let mine = tmp_of_this_process()?.as_bytes();
         let mut dirs = vec![String::new()];
         for scope in self.scopes()? {
             dirs.extend(DIRS.map(|d| format!("{d}/{scope}")));
@@ -253,7 +299,8 @@ impl Folder {
             let mut left = Vec::new();
             for e in Dir::from_fd(at.try_clone()?)?.iter() {
                 let name = e?.file_name().to_owned();
-                if name.to_bytes().starts_with(TMP.as_bytes()) {
+                let b = name.to_bytes();
+                if b.starts_with(TMP.as_bytes()) && !b.starts_with(mine) {
                     left.push(name);
                 }
             }

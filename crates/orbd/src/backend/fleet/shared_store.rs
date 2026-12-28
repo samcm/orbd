@@ -35,9 +35,9 @@ use crate::model::{
 use crate::secrets;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use orbd_proto::control::v1 as pb;
-use orbd_store::bucket::{Bucket, NoAnswer};
+use orbd_store::bucket::{ANSWER, Bucket, NoAnswer, Threads};
 use orbd_store::crypto::{self, Key, ScopeKeys};
 use orbd_store::gc::GcReport;
 use orbd_store::manifest::{Manifest, VersionRef};
@@ -86,7 +86,7 @@ const AGENT_FETCHES: usize = 16;
 const PART: usize = 1 << 20;
 const MAX_META: usize = 16 << 10;
 /// Larger disks are not stored (bounds the memory a manifest takes).
-const MAX_DISK: u64 = 256 << 30;
+pub(crate) const MAX_DISK: u64 = 256 << 30;
 /// In the store: whose it is, and a file written to see whether that works.
 const NOTE: &str = "orbd-store.json";
 const PROBE: &str = "orbd-store.probe";
@@ -156,6 +156,8 @@ pub(super) struct SharedStore {
     /// `max_gib` in bytes.
     max: u64,
     net_timeout: Duration,
+    keep_free: u64,
+    threads: Threads,
     db: Db,
     open: Mutex<Option<Arc<Open>>>,
     /// Why it is not used now, or not yet.
@@ -318,6 +320,8 @@ impl SharedStore {
             key_file: cfg.key_file(state_dir),
             max,
             net_timeout: NET_TIMEOUT,
+            keep_free: KEEP_FREE,
+            threads: Threads::default(),
             db,
             open: Mutex::default(),
             problem: Mutex::new(Some("it is being opened".into())),
@@ -339,12 +343,15 @@ impl SharedStore {
 
     /// Opens the store, or tries it again after trouble.
     async fn revive(&self) {
-        let open = lock(&self.open).clone();
-        let tried = match open {
-            Some(_) if lock(&self.problem).is_none() => return,
+        if self.ready().is_some() {
+            return;
+        }
+        let known = lock(&self.open).clone();
+        let try_it = async || match known {
             Some(open) => open.probe().await,
-            None => self.open().await,
+            None => self.open().await?.probe().await,
         };
+        let tried = try_it().await;
         match tried {
             Ok(()) => {
                 tracing::info!(url = %self.cfg.url, "shared store ready");
@@ -353,6 +360,8 @@ impl SharedStore {
                 metrics::gauge!("orbd_shared_store_up").set(1.0);
             }
             Err(e) => {
+                // Next time from the start: its disk may be mounted anew.
+                *lock(&self.open) = None;
                 let e = format!("{e:#}");
                 tracing::error!(url = %self.cfg.url, error = %e, "shared store not used; orbs run without it");
                 *lock(&self.problem) = Some(e);
@@ -362,8 +371,8 @@ impl SharedStore {
 
     /// Opens the store if it is the one the database knows, or a new one. Anything else
     /// is refused: a disk that is not mounted looks like an empty store.
-    async fn open(&self) -> Result<()> {
-        let bucket = Bucket::open(&self.cfg.url).await?;
+    async fn open(&self) -> Result<Arc<Open>> {
+        let bucket = Bucket::open_with(&self.cfg.url, ANSWER, self.threads.clone()).await?;
         let note: Option<Note> = match bucket.read_note(NOTE, MAX_NOTE).await? {
             None => None,
             Some(b) => Some(serde_json::from_slice(&b).with_context(|| format!("reading {NOTE}"))?),
@@ -420,13 +429,14 @@ impl SharedStore {
             }
         };
         let store: Store = Arc::new(bucket.clone());
-        *lock(&self.open) = Some(Arc::new(Open {
+        let open = Arc::new(Open {
             bucket,
             store,
             master,
             note,
-        }));
-        Ok(())
+        });
+        *lock(&self.open) = Some(open.clone());
+        Ok(open)
     }
 
     /// Forgets everything stored, and which store it was, or records the new one.
@@ -573,7 +583,12 @@ impl SharedStore {
         };
         let mut ask = ask;
         if ask.put {
-            match self.has_room(&open).await {
+            // Not a day of uploads to a store that was emptied or replaced.
+            let room = async {
+                open.check().await?;
+                self.has_room(&open).await
+            };
+            match room.await {
                 Ok(true) => {}
                 Ok(false) => return Ok(Err(Reason::Unavailable)),
                 Err(e) => {
@@ -645,6 +660,7 @@ impl SharedStore {
             meta: task.meta.clone(),
             seq: task.seq as u64,
             id: task.id.clone(),
+            max_disk_bytes: task.max_disk,
             base_image: task.base_image.clone(),
             packs: if task.put { packs } else { Vec::new() },
             lease_secs: (LEASE_MS / 1000) as u32,
@@ -731,7 +747,8 @@ impl SharedStore {
             return Ok(false);
         }
         let free = quick(open.bucket.free_bytes()).await?;
-        let room = used < self.limit.load(Ordering::Relaxed) && free.is_none_or(|f| f > KEEP_FREE);
+        let room =
+            used < self.limit.load(Ordering::Relaxed) && free.is_none_or(|f| f > self.keep_free);
         self.full.store(!room, Ordering::Relaxed);
         Ok(room)
     }
@@ -875,7 +892,8 @@ impl SharedStore {
         // One disk does not take the place of all others.
         let most = self.limit.load(Ordering::Relaxed) / 2;
         if lease.bytes.load(Ordering::Relaxed) + len > most {
-            return Err(Status::resource_exhausted("too much for one task"));
+            // Which the agent does not try again.
+            return Err(Status::out_of_range("too much for one task"));
         }
         match open.bucket.put_new(&o, data.freeze()).await {
             Err(e) => return Err(self.failed(&open, e, true).await),
@@ -920,19 +938,26 @@ impl SharedStore {
         self.failures.store(0, Ordering::Relaxed);
         metrics::counter!("orbd_shared_store_bytes_total", "direction" => "out")
             .increment(data.len() as u64);
-        // Cut off, it is shorter than asked for, which the agent notices.
-        let parts = futures::stream::unfold((data, permit), |(mut data, permit)| async move {
-            if data.is_empty() {
-                return None;
+        // On a task of its own: nobody asks for the next part of what an agent does not
+        // read, and then no time limit in the stream would end it either. Cut off, it is
+        // shorter than asked for, which the agent notices.
+        let (parts, stream) = tokio::sync::mpsc::channel(1);
+        let mut data = data;
+        let send = async move {
+            let _places = permit;
+            while !data.is_empty() {
+                let part: Bytes = data.split_to(PART.min(data.len()));
+                let part = pb::StorePart {
+                    data: part.to_vec(),
+                    ..Default::default()
+                };
+                if parts.send(Ok(part)).await.is_err() {
+                    return;
+                }
             }
-            let part: Bytes = data.split_to(PART.min(data.len()));
-            let part = pb::StorePart {
-                data: part.to_vec(),
-                ..Default::default()
-            };
-            Some((Ok(part), (data, permit)))
-        });
-        Ok(parts.take_until(tokio::time::sleep(NET_TIMEOUT)))
+        };
+        tokio::spawn(tokio::time::timeout(self.net_timeout, send));
+        Ok(tokio_stream::wrappers::ReceiverStream::new(stream))
     }
 
     /// Ends a task. Returns the project snapshot that `agent` says it has now.
@@ -980,6 +1005,8 @@ impl SharedStore {
         ensure!(version.len() < 8 << 10, "too long");
         let v: VersionRef = serde_json::from_str(version)?;
         let unchanged = Some(&v) == t.version.as_ref();
+        // What was uploaded may be in another folder than what is read later.
+        open.check().await.context(Unread)?;
         if !unchanged {
             ensure!(
                 v.scope == t.scope && v.seq == t.seq as u64 && v.id == t.id,
@@ -1169,17 +1196,25 @@ impl SharedStore {
         let mut scopes: HashMap<String, (u64, u64)> = HashMap::new();
         let mut unknown = false;
         for scope in open.bucket.scopes().await? {
-            match self.gc_scope(open, &scope, grace).await? {
-                Some(r) => drop(scopes.insert(scope, (r.kept_bytes, r.young_bytes))),
-                None => unknown = true,
-            }
+            let bytes = match self.gc_scope(open, &scope, grace).await? {
+                Some(r) => (r.kept_bytes, r.young_bytes),
+                // What cannot be cleaned up takes its room all the same.
+                None => match open.bucket.list(&scope).await {
+                    Ok(all) => (all.iter().map(|o| o.size).sum(), 0),
+                    Err(_) => {
+                        unknown = true;
+                        continue;
+                    }
+                },
+            };
+            scopes.insert(scope, bytes);
         }
         let sum = |s: &HashMap<String, (u64, u64)>| s.values().map(|b| b.0).sum::<u64>();
         let staying = |s: &HashMap<String, (u64, u64)>| s.values().map(|b| b.0 - b.1).sum::<u64>();
 
         let mut limit = self.max;
         if let Some(free) = open.bucket.free_bytes().await? {
-            limit = limit.min((sum(&scopes) + free).saturating_sub(KEEP_FREE));
+            limit = limit.min((sum(&scopes) + free).saturating_sub(self.keep_free));
         }
         self.limit.store(limit, Ordering::Relaxed);
         if sum(&scopes) > limit / 100 * 95 {
@@ -1226,6 +1261,16 @@ fn label(why: Reason) -> &'static str {
         Reason::Unavailable => "unavailable",
         Reason::NotAllowed => "not_allowed",
     }
+}
+
+/// Whether an agent can start orbs from a snapshot the store has for `arch`.
+pub(super) fn can_start_from(
+    arch: Option<Arch>,
+    agent: &crate::model::BackendCapabilities,
+) -> bool {
+    arch.is_some()
+        && arch == agent.arch
+        && agent.project_snapshots != crate::model::SnapshotCapability::Unsupported
 }
 
 struct Ask {

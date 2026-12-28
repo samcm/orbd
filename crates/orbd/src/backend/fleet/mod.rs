@@ -23,7 +23,7 @@ pub(crate) mod capabilities;
 mod registry;
 mod server;
 mod shared_store;
-pub(crate) use shared_store::{DOWN as STORE_DOWN, published};
+pub(crate) use shared_store::{DOWN as STORE_DOWN, MAX_DISK as STORE_MAX_DISK, published};
 mod transfer;
 
 use super::{
@@ -38,7 +38,7 @@ use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    Resources, SnapshotCapability, unix_ms_now,
+    Resources, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -755,10 +755,8 @@ impl ComputeBackend for FleetBackend {
                     reason: slot.unavailable_reason.clone(),
                 }
             };
-            let can_fetch = shared.is_some()
-                && shared == capabilities.arch
-                && capabilities.project_snapshots != SnapshotCapability::Unsupported
-                && slot.hello.as_ref().is_some_and(|h| h.shared_store);
+            let can_fetch = slot.hello.as_ref().is_some_and(|h| h.shared_store)
+                && shared_store::can_start_from(shared, &capabilities);
             out.push(PlacementCandidate {
                 location: self.inner.location(agent),
                 availability,
