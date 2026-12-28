@@ -29,14 +29,16 @@ use super::{
     CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, OperationStatus, PlacementCandidate,
     PlacementRequest, ReconcilePage, ReconcileQuery,
 };
-use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
+use crate::config::coordinator::{
+    CoordinatorConfig, FLEET_BACKEND, OfferingConfig, OfferingRuntime,
+};
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
 use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    Resources, unix_ms_now,
+    PoolId, Resources, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -44,7 +46,7 @@ use futures::StreamExt;
 use futures::stream::{PollNext, select_with_strategy};
 use orbd_proto::control::v1 as pb;
 use secrecy::ExposeSecret;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -76,6 +78,7 @@ struct Inner {
     log_tx: mpsc::Sender<BackendEvent>,
     /// Contents of orbs on their way between two agents.
     transfers: transfer::Transfers,
+    orb_type_pools: Vec<pb::OrbTypePool>,
     shutdown: CancellationToken,
 }
 
@@ -150,6 +153,29 @@ impl AgentSlot {
     fn heard(&self) -> bool {
         self.hello.is_some() && self.refused.is_none()
     }
+
+    /// The pool it is in, once it has said: `server` lets no invalid name in.
+    fn pool(&self) -> Option<PoolId> {
+        let h = self.hello.as_ref()?;
+        Some(PoolId::parse(&h.pool).unwrap_or_default())
+    }
+}
+
+/// The orb types that agents run, and the pool of each. A v2 type's other places
+/// (`<type>@...`) are of the same pool, and count as the type.
+fn orb_type_pools(offerings: &[OfferingConfig]) -> Vec<pb::OrbTypePool> {
+    let on_agents = |o: &&OfferingConfig| o.runtime != OfferingRuntime::Boat;
+    let all = offerings.iter().filter(on_agents).map(|o| {
+        let id = o.id.as_str();
+        let base = id.split_once('@').map_or(id, |(base, _)| base);
+        let known = offerings.iter().any(|o| o.id.as_str() == base);
+        let pool = o.pool.clone().unwrap_or_default().to_string();
+        (if known { base } else { id }.to_owned(), pool)
+    });
+    let all: BTreeSet<_> = all.collect();
+    let all = all.into_iter();
+    all.map(|(orb_type, pool)| pb::OrbTypePool { orb_type, pool })
+        .collect()
 }
 
 impl FleetBackend {
@@ -184,6 +210,7 @@ impl FleetBackend {
             control_tx,
             log_tx,
             transfers: Default::default(),
+            orb_type_pools: orb_type_pools(&config.offerings),
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
@@ -766,6 +793,7 @@ impl ComputeBackend for FleetBackend {
                     .as_ref()
                     .is_some_and(|k| slot.snapshots.contains(k.as_str())),
                 overflow: slot.hello.as_ref().is_some_and(|h| h.overflow),
+                pool: slot.pool(),
             });
         }
         Ok(out)
@@ -1068,4 +1096,24 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An orbd older than pools does not send one.
+    #[test]
+    fn an_agent_that_says_no_pool_is_in_the_default_one() {
+        let mut slot = AgentSlot::new(registry::AgentRow {
+            id: "old".into(),
+            key_sha256: String::new(),
+            cert_not_after_ms: 0,
+            enrolled_ms: 0,
+            removed: false,
+        });
+        assert_eq!(slot.pool(), None, "it has not connected yet");
+        slot.hello = Some(pb::Hello::default());
+        assert_eq!(slot.pool(), Some(PoolId::default()));
+    }
 }

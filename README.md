@@ -97,6 +97,7 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    `arm64`, or a list in order of preference, e.g. `[amd64, arm64]` to use arm64 agents
    when no amd64 one has room. An orb keeps the architecture it was placed with. arm64
    orbs run on [macOS agents](#macos-agents), without `kvm`.
+   `pool` names the agents that take its orbs, if not all should: see [Pools](#pools).
    `retired_token_files` under `provider` lists tokens of providers you are moving
    away from: they are still served, so their threads keep their orbs, and new orbs from
    them get the default orb type.
@@ -301,7 +302,8 @@ every new orb to the agent with the most free memory however full its disk, and 
 move between agents only when told to (`orbd orb move`). An agent started with
 `ORBD_OVERFLOW=true`, e.g. on a laptop or a workstation that is not always on, gets one only
 when no other agent fits it, since an orb stays on its agent and cannot wake while that
-host is off. `orbd agent list` marks such agents `(overflow)`.
+host is off. `orbd agent list` marks such agents `(overflow)`. [Pools](#pools) limit an orb type
+to some of the agents.
 
 Orbs asleep or stopped on an agent can wake only there, so a new orb, which can go
 anywhere, prefers an agent that still has room to wake the largest of the orbs that went
@@ -650,7 +652,7 @@ and tells the coordinator in its next heartbeat.
 The coordinator places a new orb that names a project snapshot on an agent holding
 it when one fits. `orbd_project_snapshot_placements_total{result}` counts these
 placements: `hit`, `elsewhere` (the agents holding it could not take the orb: full,
-down, overflow or of another architecture), `wake_room` (an agent holding it could, but
+down, overflow, of another architecture or pool), `wake_room` (an agent holding it could, but
 only with the room it keeps to wake its own orbs, see above), `absent` (no agent of the
 backends tried holds it) and `unsupported` (placed where project snapshots are not kept,
 e.g. on Boat); each `elsewhere`, `wake_room` and `absent` is logged. An agent counts orbs it creates from the
@@ -742,6 +744,34 @@ network namespace behind NAT and cannot reach the agent itself, each other or pr
 networks (see above). A sleeping orb wakes only on the VMM build and CPU it slept on, so
 after an upgrade it cold-boots once; the agent deletes such memory checkpoints when it
 starts, as it deletes every checkpoint that was restored or superseded.
+
+### Pools
+
+A pool keeps orb types to some of the agents. Here `spot-` orbs run only on agents that may go
+away at any time, and all others never do:
+
+```yaml
+orb_types:
+  - { id: 4vcpu-8gb, vcpus: 4, memory_mib: 8192, disk_gib: 40 }               # pool: default
+  - { id: spot-4vcpu-8gb, vcpus: 4, memory_mib: 8192, disk_gib: 40, pool: spot }
+```
+
+The agents for them are started with `ORBD_POOL=spot` (or `--pool spot`). A pool is only a name
+(1-63 lowercase letters, digits, `-` and `.`): there can be any number, listed nowhere. An agent
+or orb type that names none is in the pool `default`, and so is an agent with an older orbd.
+
+- A new orb goes only to agents of its type's pool, whichever have room; `ORBD_OVERFLOW` counts
+  among those. If none can take it, it is refused with a message that names the pool. Orbs of a
+  pool other than `default` never go to Boat. In a v1 file, `pool` is set on an offering, and
+  `spill_to` can only list offerings of the same pool.
+- An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
+  given later. One that never started, and is placed anew (above), goes to its type's pool.
+- `orbd agent list`, `orbd status` and `orbd orb show` say each agent's pool once one is named.
+  `orbd status` warns of an orb type whose pool has no agent (`pool_empty`), e.g. a misspelt one.
+- Project snapshots stay on their agent: an orb does not leave its pool for one.
+
+An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`. Take
+that out before going back to one; all agents then take all orbs. Nothing else needs undoing.
 
 ### Swapping an orb
 

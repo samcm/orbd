@@ -471,6 +471,8 @@ message Hello {
   // The highest controller epoch the agent has accepted (0: none, or an older agent). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
+  // The pool the agent is in (`ORBD_POOL`). Empty, as from an older agent: `default`.
+  string pool = 11;
 }
 
 message Heartbeat {
@@ -835,6 +837,8 @@ message AgentInfo {
   bool heard = 19;
   // It says that it has seen a start of the coordinator that the database does not know.
   bool missing_start = 20;
+  // The pool it is in, as it last said; empty if it has not since the coordinator started.
+  string pool = 21;
 }
 
 message ListAgentsResponse {
@@ -844,6 +848,13 @@ message ListAgentsResponse {
   uint64 restored_unix_ms = 2;
   // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
   bool checks_removal = 3;
+  // The orb types (offerings) that run on agents.
+  repeated OrbTypePool orb_type_pools = 5;
+}
+
+message OrbTypePool {
+  string orb_type = 1;
+  string pool = 2;
 }
 
 message TakeOverRequest {}

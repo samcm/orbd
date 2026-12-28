@@ -110,6 +110,7 @@ impl Admin for AdminService {
                     refused_epoch: s.refused.unwrap_or_default(),
                     heard: s.heard(),
                     missing_start: s.missing_start,
+                    pool: s.pool().map(|p| p.to_string()).unwrap_or_default(),
                 }
             })
             .collect();
@@ -117,6 +118,7 @@ impl Admin for AdminService {
             agents,
             restored_unix_ms: st.restored.unwrap_or_default(),
             checks_removal: true,
+            orb_type_pools: self.0.orb_type_pools.clone(),
         }))
     }
 

@@ -3,7 +3,7 @@
 use super::orbs::{OrbJson, fetch};
 use super::{CliError, Exit, admin_client, age, gib, gib_short, table, to_json, utc};
 use crate::coordinator::epoch;
-use crate::model::unix_ms_now;
+use crate::model::{PoolId, unix_ms_now};
 use orbd_proto::control::v1 as pb;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -20,6 +20,8 @@ pub struct AgentJson {
     /// connected, disconnected or removed.
     pub state: String,
     pub overflow: bool,
+    /// Null until it has connected since the coordinator started.
+    pub pool: Option<String>,
     pub orbs: u32,
     pub running_orbs: u32,
     pub vcpus: u32,
@@ -72,6 +74,7 @@ impl AgentJson {
             }
             .into(),
             overflow: a.overflow,
+            pool: Some(a.pool.clone()).filter(|p| !p.is_empty()),
             orbs: a.orbs,
             running_orbs: a.running_orbs,
             vcpus: cap.vcpus,
@@ -97,27 +100,78 @@ impl AgentJson {
     }
 }
 
-/// The agents, and when the coordinator's database was found to be from a backup, if agents
-/// are still to connect since.
-async fn list_agents(socket: &Path) -> Result<(Vec<AgentJson>, Option<u64>), CliError> {
+pub(super) struct Listed {
+    pub agents: Vec<AgentJson>,
+    /// When the coordinator's database was found to be from a backup, if agents are still to
+    /// connect since.
+    restored: Option<u64>,
+    orb_type_pools: Vec<pb::OrbTypePool>,
+}
+
+impl Listed {
+    /// Whether an agent or orb type names a pool. Else nothing is said of them.
+    fn named_pools(&self) -> bool {
+        let agents = self.agents.iter().filter(|a| a.state != "removed");
+        let types = self.orb_type_pools.iter().map(|t| t.pool.as_str());
+        let mut all = agents.filter_map(|a| a.pool.as_deref()).chain(types);
+        all.any(|p| p != PoolId::DEFAULT)
+    }
+
+    /// The pool of `a` for people, if pools are used.
+    pub fn pool_of(&self, a: &AgentJson) -> String {
+        match (self.named_pools(), &a.pool) {
+            (false, _) => String::new(),
+            (true, Some(p)) => format!(" (pool {p})"),
+            (true, None) => " (pool not known until it connects)".into(),
+        }
+    }
+
+    /// The orb types' pools that no agent is in: a misspelt one, for example.
+    fn empty_pools(&self) -> Vec<Problem> {
+        let agents = || self.agents.iter().filter(|a| a.state != "removed");
+        let mut pools: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for t in self.orb_type_pools.iter().filter(|_| self.named_pools()) {
+            pools.entry(&t.pool).or_default().push(&t.orb_type);
+        }
+        pools.retain(|p, _| !agents().any(|a| a.pool.as_deref() == Some(*p)));
+        // One that has yet to connect since the coordinator started may be in it.
+        let severity = match agents().any(|a| a.pool.is_none()) {
+            true => Severity::Info,
+            false => Severity::Warning,
+        };
+        let problem = |(pool, types): (&str, Vec<&str>)| {
+            let types = types.join(", ");
+            let what = format!("no agent known to be in pool {pool}, for new orbs of type {types}");
+            Problem::new(severity, "pool_empty", what).hint(format!(
+                "start an agent with ORBD_POOL={pool}, or correct `pool` of the orb types"
+            ))
+        };
+        pools.into_iter().map(problem).collect()
+    }
+}
+
+pub(super) async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
     let r = admin_client(socket)
         .await?
         .list_agents(pb::ListAgentsRequest {})
         .await
         .map_err(|s| CliError::from_status(&s, Some("listing agents")))?
         .into_inner();
-    let agents = r.agents.iter().map(AgentJson::from_pb).collect();
-    Ok((agents, Some(r.restored_unix_ms).filter(|ms| *ms > 0)))
+    Ok(Listed {
+        agents: r.agents.iter().map(AgentJson::from_pb).collect(),
+        restored: Some(r.restored_unix_ms).filter(|ms| *ms > 0),
+        orb_type_pools: r.orb_type_pools,
+    })
 }
 
 pub async fn agents(socket: &Path) -> Result<Vec<AgentJson>, CliError> {
-    Ok(list_agents(socket).await?.0)
+    Ok(list_agents(socket).await?.agents)
 }
 
 /// `orbd agent list`: one line per agent, or `{"agents": [...]}` with `json`.
 pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
     let now = unix_ms_now();
-    let agents = agents(socket).await?;
+    let listed = list_agents(socket).await?;
     if json {
         #[derive(Serialize)]
         struct Out {
@@ -126,16 +180,13 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
         }
         return Ok(to_json(&Out {
             now_unix_ms: now,
-            agents,
+            agents: listed.agents,
         }));
     }
     let mut out = String::new();
-    for a in &agents {
-        let state = if a.overflow {
-            format!("{} (overflow)", a.state)
-        } else {
-            a.state.clone()
-        };
+    for a in &listed.agents {
+        let overflow = if a.overflow { " (overflow)" } else { "" };
+        let state = format!("{}{overflow}{}", a.state, listed.pool_of(a));
         let days = a.certificate_expires_unix_ms.saturating_sub(now) / 86_400_000;
         let disk = match (
             a.disk_free_bytes,
@@ -211,6 +262,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   thread_checks_failing
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
+  pool_empty          no agent is in an orb type's pool, so none can take its new orbs (only
+                      where a pool is named; info while agents have yet to connect)
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
   orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
@@ -786,14 +839,15 @@ struct KeptJson {
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
-    let (agents, restored_at) = list_agents(socket).await?;
+    let of_agents = list_agents(socket).await?;
+    let agents = &of_agents.agents;
     let listed = fetch(socket).await?;
     let orbs: Vec<OrbJson> = listed
         .orbs
         .iter()
         .map(|o| OrbJson::from_pb(o, now))
         .collect();
-    let mut problems = problems(&agents, &orbs, t, now);
+    let mut problems = problems(agents, &orbs, t, now);
     if !listed.threads_error.is_empty() {
         problems.push(
             Problem::new(
@@ -828,7 +882,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )),
         );
     }
-    problems.extend(restored_at.map(|at| restored(&agents, at, now)));
+    problems.extend(of_agents.empty_pools());
+    problems.extend(of_agents.restored.map(|at| restored(agents, at, now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
     let kept: BTreeMap<&str, KeptJson> = listed
@@ -862,7 +917,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             now_unix_ms: now,
             healthy,
             thresholds_secs: t,
-            agents: &agents,
+            agents,
             kept_for_wakes: kept,
             orb_counts: counts(&orbs),
             problems: &problems,
@@ -878,7 +933,12 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             let opt = |v: Option<u64>| v.map_or("-".into(), gib_short);
             let mut row = vec![
                 a.agent_id.clone(),
-                format!("{}{}", a.state, if a.overflow { " (overflow)" } else { "" }),
+                format!(
+                    "{}{}{}",
+                    a.state,
+                    if a.overflow { " (overflow)" } else { "" },
+                    of_agents.pool_of(a)
+                ),
                 format!("{}/{}", a.running_orbs, a.orbs),
                 format!("{}/{}", a.vcpus_booked, a.vcpus),
                 format!(
@@ -1007,6 +1067,7 @@ mod tests {
             agent_id: id.into(),
             state: state.into(),
             overflow,
+            pool: None,
             orbs: 2,
             running_orbs: 1,
             vcpus: 32,

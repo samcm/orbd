@@ -1503,9 +1503,9 @@ impl Core {
         }
     }
 
-    /// Places a new orb of `offering` on one of its backend's hosts: the chosen
-    /// candidate, what the orb reserves there, and the spec template it runs with.
-    /// Notes in `seen` what kept hosts from taking it.
+    /// Places a new orb of `offering` on one of its backend's hosts (of the agents, one in
+    /// the offering's pool): the chosen candidate, what the orb reserves there, and the spec
+    /// template it runs with. Notes in `seen` what kept hosts from taking it.
     async fn place_new(
         &self,
         offering: &Offering,
@@ -1537,6 +1537,16 @@ impl Core {
             )));
         };
         seen.holder |= cands.iter().any(|c| c.has_project_snapshot);
+        // An agent that has not said its pool since the coordinator started takes nothing yet,
+        // and is named below: it may be of this one.
+        let all = cands.len();
+        let cands: Vec<_> = cands
+            .into_iter()
+            .filter(|c| c.pool.is_none() || c.pool == offering.pool)
+            .collect();
+        // Nothing is said of pools where nobody named one.
+        let pool = offering.pool.as_ref();
+        let pool = pool.filter(|p| !p.is_default() || cands.len() < all);
         let available: Vec<PlacementCandidate> = cands
             .iter()
             .filter(|c| {
@@ -1548,7 +1558,7 @@ impl Core {
         if available.is_empty() {
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
-                no_host_message(&offering.spec, &cands),
+                no_host_message(&offering.spec, &cands, pool),
             )));
         }
         let demand = self.demand(&offering.spec);
@@ -1618,8 +1628,9 @@ impl Core {
             return Ok(Err(refuse(
                 limiting(&refusals),
                 format!(
-                    "no host has capacity for this orb ({} vCPUs, {} memory, {} disk \
+                    "no host{} has capacity for this orb ({} vCPUs, {} memory, {} disk \
                              headroom); {}",
+                    in_pool(pool),
                     demand.vcpus,
                     gib(demand.memory_bytes),
                     gib(demand.disk_bytes),
@@ -3073,19 +3084,29 @@ pub(super) fn shortfalls(
     out
 }
 
-/// Why no host can take a new orb of `spec`, given its runtime's hosts (`cands`), none
-/// of them both available and able to run it: the hosts that could run it but are not
-/// available, then what the others lack (once each), or that there are none at all.
-fn no_host_message(spec: &SpecTemplate, cands: &[PlacementCandidate]) -> String {
+fn in_pool(pool: Option<&PoolId>) -> String {
+    pool.map(|p| format!(" in pool {p}")).unwrap_or_default()
+}
+
+/// Why no host can take a new orb of `spec`, given its runtime's hosts (`cands`; only those
+/// of `pool`, if it is to be named), none of them both available and able to run it: the
+/// hosts that could run it but are not available, then what the others lack (once each), or
+/// that there are none at all.
+fn no_host_message(
+    spec: &SpecTemplate,
+    cands: &[PlacementCandidate],
+    pool: Option<&PoolId>,
+) -> String {
+    let within = in_pool(pool);
     let mut reasons: Vec<String> = Vec::new();
     if cands.is_empty()
         && let ExecutionTarget::Fleet { runtime } = &spec.target
     {
         reasons.push(match runtime {
-            RuntimeKind::Docker => "no agent runs docker orbs (agents run them only with \
-                ORBD_VM_ONLY=false)"
-                .into(),
-            r => format!("no agent runs {} orbs", r.as_str()),
+            RuntimeKind::Docker => format!(
+                "no agent{within} runs docker orbs (agents run them only with ORBD_VM_ONLY=false)"
+            ),
+            r => format!("no agent{within} runs {} orbs", r.as_str()),
         });
     }
     let mut lacking: Vec<CapabilityMismatch> = Vec::new();
@@ -3130,7 +3151,7 @@ fn no_host_message(spec: &SpecTemplate, cands: &[PlacementCandidate]) -> String 
     if let Some(w) = want {
         reasons.push(format!("{} hosts cannot run {w} orbs", have.join(" and ")));
     }
-    let mut message = "no available host can run this offering".to_owned();
+    let mut message = format!("no available host{within} can run this offering");
     if !reasons.is_empty() {
         message = format!("{message} ({})", reasons.join("; "));
     }
@@ -3587,6 +3608,7 @@ mod tests {
             memory: None,
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         let used = store::PoolUse {
             held,
@@ -3770,6 +3792,7 @@ mod tests {
                 memory: None,
                 has_project_snapshot: false,
                 overflow: false,
+                pool: None,
             };
             let used = store::PoolUse {
                 held: Resources {
@@ -3839,12 +3862,13 @@ mod tests {
                 memory: None,
                 has_project_snapshot: false,
                 overflow: false,
+                pool: None,
             }
         };
         let kvm = spec(true, Arch::Amd64);
         let plain = host("a", Availability::Available, false, Arch::Amd64);
         assert_eq!(
-            no_host_message(&kvm, std::slice::from_ref(&plain)),
+            no_host_message(&kvm, std::slice::from_ref(&plain), None),
             "no available host can run this offering (its type has kvm, which needs \
              ORBD_NESTED_KVM=true on a host whose KVM nests)"
         );
@@ -3860,24 +3884,24 @@ mod tests {
         ] {
             let nesting = host("b", availability, true, Arch::Amd64);
             assert_eq!(
-                no_host_message(&kvm, &[plain.clone(), nesting]),
+                no_host_message(&kvm, &[plain.clone(), nesting], None),
                 format!("no available host can run this offering (b: {why})")
             );
         }
         let mac = host("m", Availability::Available, false, Arch::Arm64);
         assert_eq!(
-            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac]),
+            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac], None),
             "no available host can run this offering (arm64 hosts cannot run amd64 orbs)"
         );
         assert_eq!(
-            no_host_message(&kvm, &[]),
+            no_host_message(&kvm, &[], None),
             "no available host can run this offering (no agent runs qemu orbs)"
         );
         let mut docker = spec(false, Arch::Amd64);
         docker.target = ExecutionTarget::Fleet {
             runtime: RuntimeKind::Docker,
         };
-        assert!(no_host_message(&docker, &[]).contains("ORBD_VM_ONLY=false"));
+        assert!(no_host_message(&docker, &[], None).contains("ORBD_VM_ONLY=false"));
     }
 
     /// The current policy of a restricted orb's type goes with its commands: an edited
@@ -3986,6 +4010,7 @@ mod tests {
             }),
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         // Three running orbs reserve 34 GiB and 17 vCPUs nominally, as on 2026-10-30.
         let used = store::PoolUse {

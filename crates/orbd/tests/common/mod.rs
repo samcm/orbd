@@ -69,6 +69,8 @@ pub struct Cluster {
     pub provider: Option<String>,
     /// Extra agent environment, applied last (e.g. `ORBD_CAPACITY_DISK_GIB`).
     pub agent_env: Vec<(String, String)>,
+    /// `ORBD_POOL` of agents that are given one, whenever they start.
+    pub pools: BTreeMap<String, String>,
     /// Agents with their own config file instead of the shared `agent.yaml`.
     agent_configs: BTreeMap<String, PathBuf>,
     /// Agents run this `orbd` instead of the one under test (e.g. an older release).
@@ -167,6 +169,7 @@ offerings:
                     ("ORBD_SLEEP_HOLD_MINUTES".into(), "0".into()),
                 ],
             },
+            pools: BTreeMap::new(),
             agent_configs: BTreeMap::new(),
             agent_bin: None,
         }
@@ -328,6 +331,7 @@ offerings:
             .env("NO_COLOR", "1")
             .env("FAILPOINTS", failpoints)
             .envs(self.agent_env.iter().cloned())
+            .envs(self.pools.get(id).map(|p| ("ORBD_POOL", p)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);

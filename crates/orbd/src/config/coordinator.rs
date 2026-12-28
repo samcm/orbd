@@ -29,7 +29,7 @@ use super::{ConfigError, ResourcesConfig, load_yaml};
 use crate::model::{
     AmpEndpointId, Arch, BackendId, BackendProfileId, CapabilityRequirements,
     CheckpointFailurePolicy, ExecutionTarget, NestedKvmRequirement, Offering, OfferingId,
-    PausePolicy, RuntimeKind, SnapshotRequirement, SpecTemplate,
+    PausePolicy, PoolId, RuntimeKind, SnapshotRequirement, SpecTemplate,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -180,6 +180,10 @@ pub struct OrbTypeConfig {
     /// never on Boat. See [`crate::model::egress`].
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
+    /// New orbs of this type go only to agents of this pool (`ORBD_POOL`), not to Boat.
+    /// Without it they go to the pool `default`, as do agents that name none.
+    #[serde(default)]
+    pub pool: Option<PoolId>,
 }
 
 fn default_archs() -> Vec<Arch> {
@@ -360,6 +364,14 @@ pub struct OfferingConfig {
     /// Restricted egress, as an orb type's `egress` (QEMU, Firecracker and fake only).
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
+    /// The agents' pool, as an orb type's `pool`. It spills only to offerings of the same.
+    #[serde(default)]
+    pub pool: Option<PoolId>,
+}
+
+/// None for the default pool, however it is named.
+fn named(pool: &Option<PoolId>) -> Option<&PoolId> {
+    pool.as_ref().filter(|p| !p.is_default())
 }
 
 impl OfferingConfig {
@@ -396,11 +408,22 @@ impl OfferingConfig {
                 self.runtime.as_str()
             )));
         }
+        if let Some(p) = &self.pool {
+            let bad = |e: &str| ConfigError::Invalid(format!("offering {}: {e}", self.id));
+            if p.as_str().is_empty() {
+                return Err(bad("pool is empty"));
+            }
+            PoolId::parse(p.as_str()).map_err(|e| bad(&e))?;
+            if self.runtime == OfferingRuntime::Boat {
+                return Err(bad("pools are of agents, and Boat orbs run on none"));
+            }
+        }
         // Hypervisor.framework does not nest: arm64 orbs get no /dev/kvm.
         let nested_kvm = match self.runtime {
             OfferingRuntime::Qemu if !arm64 => NestedKvmRequirement::GuestDevice,
             _ => NestedKvmRequirement::NotRequired,
         };
+        let fleet = self.runtime.fleet().is_some();
         let (backend, target) = match self.runtime.fleet() {
             Some(runtime) => (FLEET_BACKEND, ExecutionTarget::Fleet { runtime }),
             None => {
@@ -428,6 +451,7 @@ impl OfferingConfig {
             amp_endpoint: AmpEndpointId::new(AMP_ENDPOINT),
             backend_id: BackendId::new(backend),
             spill_to: self.spill_to.clone(),
+            pool: fleet.then(|| self.pool.clone().unwrap_or_default()),
             spec: SpecTemplate {
                 target,
                 resources: self.resources.to_resources()?,
@@ -547,8 +571,10 @@ impl CoordinatorConfig {
             if t.kvm && archs.contains(&Arch::Arm64) {
                 return bad("kvm orbs are amd64 only (Apple Silicon does not nest)");
             }
-            // Boat runs amd64 orbs without kvm and restricted egress, in its own sizes.
+            // Boat runs amd64 orbs without kvm and restricted egress, in its own sizes. A
+            // named pool's orbs run on that pool's agents or nowhere.
             let boat = !t.kvm
+                && named(&t.pool).is_none()
                 && t.egress.is_none()
                 && archs.contains(&Arch::Amd64)
                 && self.boat.is_some()
@@ -568,8 +594,8 @@ impl CoordinatorConfig {
             }
             if places.is_empty() {
                 return bad(&format!(
-                    "nowhere in prefer can run it (Boat runs no kvm, no arm64, no egress and \
-                     only {})",
+                    "nowhere in prefer can run it (Boat runs no kvm, no arm64, no egress, no \
+                     pool and only {})",
                     crate::backend::boat::describe_sizes()
                 ));
             }
@@ -598,6 +624,10 @@ impl CoordinatorConfig {
                     },
                     arch,
                     egress: t.egress.clone(),
+                    pool: match runtime {
+                        OfferingRuntime::Boat => None,
+                        _ => t.pool.clone(),
+                    },
                 });
             }
         }
@@ -683,6 +713,12 @@ impl CoordinatorConfig {
                 };
                 if t.id == o.id {
                     return inv(format!("offering {}: spill_to names itself", o.id));
+                }
+                if named(&o.pool) != named(&t.pool) {
+                    return inv(format!(
+                        "offering {}: cannot spill to {id}: it is not of the same pool",
+                        o.id
+                    ));
                 }
                 if let Some(why) = unlike(&from.spec, &t.to_offering()?.spec) {
                     return inv(format!("offering {}: cannot spill to {id}: {why}", o.id));
@@ -790,6 +826,7 @@ mod tests {
             spill_to: vec![],
             arch: Arch::Amd64,
             egress: None,
+            pool: None,
         }
         .to_offering()
         .unwrap()
@@ -992,6 +1029,80 @@ mod tests {
             );
             assert!(load_str(&yaml).is_err(), "{bad}");
         }
+    }
+
+    /// An orb type's `pool` holds for every place on the agents, and keeps a named one's orbs
+    /// off Boat. Without it, or with `default`, all is as before.
+    #[test]
+    fn v2_orb_type_pools() {
+        let small = |more: &str| {
+            format!("orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20{more} }}\n")
+        };
+        let places = |yaml: &str| -> Vec<(String, Option<String>)> {
+            let c = load_str(&format!("{V2}{yaml}")).unwrap();
+            let all = c.offerings.iter().map(|o| {
+                let pool = o.to_offering().unwrap().pool.map(|p| p.to_string());
+                (o.id.to_string(), pool)
+            });
+            all.collect()
+        };
+        let some = |id: &str, pool: &str| (id.to_owned(), Some(pool.to_owned()));
+        for own in ["", ", pool: default"] {
+            assert_eq!(
+                places(&small(own)),
+                [some("a", "default"), ("a@boat".into(), None)]
+            );
+        }
+        assert_eq!(
+            places(&small(", pool: spot, arch: [amd64, arm64]")),
+            [some("a", "spot"), some("a@arm64", "spot")]
+        );
+        let any: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        let types = any.iter().map(|p| {
+            format!("  - {{ id: t-{p}, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: {p} }}\n")
+        });
+        let got = places(&format!("orb_types:\n{}", types.collect::<String>()));
+        assert_eq!(got.len(), 40, "any number of pools, nowhere declared");
+
+        for bad in ["\"\"", "Spot", "a b", "-a", "a_b", "\"a\\nb\""] {
+            let e = load_str(&format!("{V2}{}", small(&format!(", pool: {bad}")))).unwrap_err();
+            assert!(e.contains("offering a") && e.contains("pool"), "{bad}: {e}");
+        }
+        let e = load_str(&format!("{V2}prefer: [boat]\n{}", small(", pool: spot"))).unwrap_err();
+        assert!(e.contains("Boat runs") && e.contains("no pool"), "{e}");
+        assert!(load_str(&format!("{V2}prefer: [boat]\n{}", small(""))).is_ok());
+    }
+
+    /// v1 offerings have the same, and spill only within the pool.
+    #[test]
+    fn v1_offerings_have_pools() {
+        let load = |a: &str, b: &str| {
+            let size = "resources: { vcpus: 2, memory_mib: 4096, disk_gib: 20 }";
+            load_str(&format!(
+                "public_url: https://c.example:7443\n\
+                 boat: {{ api_key_file: /t/boat, capacity: {{ vcpus: 8, memory_mib: 16384 }} }}\n\
+                 offerings:\n  - {{ id: a, {size}, spill_to: [b], {a} }}\n  \
+                 - {{ id: b, {size}, {b} }}\n"
+            ))
+        };
+        let vm = "runtime: firecracker";
+        let spot = "runtime: firecracker, pool: spot";
+        for (a, b) in [
+            (vm, vm),
+            (spot, spot),
+            (vm, "runtime: firecracker, pool: default"),
+            (vm, "runtime: boat"),
+        ] {
+            assert!(load(a, b).is_ok(), "{a} to {b}: {:?}", load(a, b).err());
+        }
+        for (a, b) in [(vm, spot), (spot, vm), (spot, "runtime: boat")] {
+            let e = load(a, b).unwrap_err();
+            assert!(e.contains("not of the same pool"), "{a} to {b}: {e}");
+        }
+        let e = load(vm, "runtime: boat, pool: spot").unwrap_err();
+        assert!(e.contains("offering b: pools are of agents"), "{e}");
+        let e = load(vm, "runtime: firecracker, pool: S").unwrap_err();
+        assert!(e.contains("invalid pool"), "{e}");
     }
 
     /// An orb type's `egress` is validated when the file is loaded and recorded in the
