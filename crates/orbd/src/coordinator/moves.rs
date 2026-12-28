@@ -14,22 +14,26 @@
 //!
 //! Until `committed` every failure goes to `aborting`: the source keeps the orb, and may
 //! start it again once it has lifted its fence (UNFENCE). From `committed` on the move
-//! only goes forward, and the source keeps its fenced copy until the target says it has
-//! the orb. The one way back is a target that is removed, or answers ACTIVATE that it
-//! has nothing of the orb: it never ran there, so the source's copy is still the orb.
+//! goes forward, and the source keeps its fenced copy until the orb's agent, asked just
+//! before, says that it has the orb. The ways back, all while the orb cannot have run at
+//! the target: the target is removed and was never sent a command for the orb; it says that
+//! it has nothing of the orb; or an operator cancels, and the target confirms that it threw
+//! its copy away (DISCARD).
 //!
 //! Both agents and this process may stop at any point. The phases are rows in `moves`;
 //! what an agent holds is in its own database (`agent::moves`), and it says so when it
-//! connects. Orders are repeated until answered. A coordinator that restarts gives up
-//! moves that were not committed and finishes the others.
+//! connects. Orders are repeated until answered. A coordinator that restarts finishes
+//! committed moves, and gives the others up once the target has confirmed that it has
+//! nothing: its database may be a backup from before the commit. What agents hold beyond
+//! the rows here is settled in `super::strays`.
 //!
-//! A job for the orb while it moves never fails because of the move and never waits for
-//! the copy: before the commit it cancels the move and runs at the source, after it it
-//! waits for ACTIVATE (no data moves any more) and runs at the target.
+//! A job for the orb while it moves never waits for the copy: before the commit it cancels
+//! the move and runs at the source, after it it waits for ACTIVATE (no data moves any more)
+//! and runs at the target. It fails, or is held back, only if the agent it then waits for is
+//! away.
 //!
 //! [`Core::start_move`] is the whole interface: the `orbd orb move` command calls it, and
-//! anything else that wants an orb elsewhere can. Of the two agents, only `fencing` and
-//! `copying` need both.
+//! anything else that wants an orb elsewhere can.
 //!
 //! Crash points: `coordinator::move::fencing`, `::copying`, `::staged`, `::committed`,
 //! `::activated`, `::aborting`, `::ending`.
@@ -42,6 +46,7 @@ use crate::model::*;
 use anyhow::{Result, bail};
 use orbd_proto::control::v1 as pb;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -58,9 +63,18 @@ const FENCE_TIMEOUT: Duration = Duration::from_secs(900);
 const COPY_STALLED: Duration = Duration::from_secs(300);
 /// An order without an answer, or answered with a failure, is repeated after this,
 /// doubling up to [`RESEND_MAX`].
-const RESEND: Duration = Duration::from_secs(15);
-const RESEND_MAX: Duration = Duration::from_secs(600);
+pub(super) const RESEND: Duration = Duration::from_secs(15);
+pub(super) const RESEND_MAX: Duration = Duration::from_secs(600);
+/// The same while a job waits for the answer.
+const RESEND_JOB: Duration = Duration::from_secs(3);
+/// The slowest a copy may be on the whole, besides [`COPY_STALLED`]: a source that sends
+/// just enough not to stall would hold the orb, and a slot, for good.
+const COPY_MIN_RATE: u64 = 256 << 10;
+/// Whoever asked for a move hears this long after the commit that it is only waiting.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
+/// How each orb's move is, as operators see it.
+pub type Views = Arc<std::sync::Mutex<HashMap<OrbId, pb::OrbMove>>>;
 pub type MoveReply = oneshot::Sender<std::result::Result<String, GrpcStatus>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,13 +95,13 @@ const PHASES: [(Phase, &str); 5] = [
 ];
 
 impl Phase {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         PHASES.iter().find(|(p, _)| *p == self).expect("listed").1
     }
 
     /// Whether another agent may hold a complete copy, or the source a fence: no command
     /// for the orb goes out.
-    fn holds(self) -> bool {
+    pub fn holds(self) -> bool {
         self != Self::Releasing
     }
 }
@@ -100,6 +114,9 @@ pub struct MoveRow {
     pub source: Location,
     pub target: Location,
     pub phase: Phase,
+    /// The orb's last command at the commit. None before it, and in rows of older versions.
+    pub generation: Option<u64>,
+    pub created_ms: u64,
 }
 
 /// What this process knows of a move besides its row.
@@ -112,16 +129,68 @@ pub(super) struct Live {
     lose_processes: bool,
     /// Still asking the target: there is no row yet.
     checking: bool,
+    /// Checking, fencing or copying: it takes one of [`MAX_MOVES`].
+    busy: bool,
+    /// Begun by an earlier process.
+    recovered: bool,
+    /// An operator wants it back though it is committed.
+    cancelling: bool,
+    /// A job waits for it.
+    urgent: bool,
     /// When this phase began, or data last passed.
     since: Instant,
+    /// When this phase began.
+    phase_since: Instant,
     bytes: u64,
+    /// The most bytes the copy has.
+    total: u64,
     /// The last order, when it went out, and how long to wait for its answer.
     sent: Option<Instant>,
     wait: Duration,
+    error: Option<String>,
+    /// Why it cannot go on.
+    problem: Option<String>,
     reply: Option<MoveReply>,
 }
 
-fn name(l: &Location) -> String {
+impl Live {
+    fn new(amp_orb_id: AmpOrbId, target: Location, reply: Option<MoveReply>) -> Self {
+        Self {
+            amp_orb_id,
+            target,
+            memory: false,
+            lose_processes: false,
+            checking: false,
+            busy: false,
+            recovered: false,
+            cancelling: false,
+            urgent: false,
+            since: Instant::now(),
+            phase_since: Instant::now(),
+            bytes: 0,
+            total: 0,
+            sent: None,
+            wait: RESEND,
+            error: None,
+            problem: None,
+            reply,
+        }
+    }
+
+    /// A new phase: its first order is due.
+    fn enter(&mut self) {
+        (self.since, self.phase_since) = (Instant::now(), Instant::now());
+        (self.sent, self.wait) = (None, RESEND);
+        (self.error, self.problem) = (None, None);
+        self.urgent = false;
+    }
+
+    fn due(&self) -> bool {
+        self.sent.is_none_or(|t| t.elapsed() >= self.wait)
+    }
+}
+
+pub(super) fn name(l: &Location) -> String {
     match l {
         Location::Fleet { agent_id, .. } => agent_id.to_string(),
         Location::External { backend_id, .. } => backend_id.to_string(),
@@ -133,8 +202,9 @@ struct Vetted {
     orb: OrbRecord,
     target: Location,
     memory: bool,
-    /// What the target will have to write, as last measured.
+    /// What the target will have to write, as last measured, and the room it needs besides.
     bytes: u64,
+    spare: u64,
 }
 
 fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
@@ -165,22 +235,20 @@ impl Core {
             }
         };
         let id = MoveId::generate();
-        self.moves.insert(
-            id,
-            Live {
-                amp_orb_id,
-                target: v.target.clone(),
-                memory: v.memory,
-                lose_processes,
-                checking: true,
-                since: Instant::now(),
-                bytes: 0,
-                sent: None,
-                wait: RESEND,
-                reply: Some(reply),
-            },
-        );
-        self.order(id, &v.orb, &v.target, MoveStep::Check { bytes: v.bytes });
+        let live = Live {
+            memory: v.memory,
+            lose_processes,
+            checking: true,
+            busy: true,
+            ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
+        };
+        self.moves.insert(id, live);
+        let check = MoveStep::Check {
+            bytes: v.bytes,
+            spare: v.spare,
+            memory: v.memory,
+        };
+        self.order(id, &v.orb, &v.target, check);
         Ok(())
     }
 
@@ -236,6 +304,12 @@ impl Core {
                 ),
                 _ => format!("{amp_orb_id} is already moving to {}", name(&m.target)),
             });
+        }
+        if let Some(s) = self.strays.get(&orb.id).filter(|s| s.unsettled) {
+            return no(format!(
+                "where {amp_orb_id} is is not certain: {}",
+                s.problem.as_deref().unwrap_or("its agents are being asked")
+            ));
         }
         if busy {
             return no(format!("{amp_orb_id} has a job running or queued"));
@@ -365,10 +439,20 @@ impl Core {
             true => used.allocated_bytes,
             false => used.allocated_bytes.saturating_sub(used.checkpoint_bytes),
         };
+        // An archive is unpacked before the orb boots, to about three times its size (the
+        // source says how much exactly once it is fenced).
+        let unpacked = if used.archived {
+            bytes.saturating_mul(3)
+        } else {
+            0
+        };
+        let spare = unpacked.saturating_add(self.wake_headroom(&orb));
         let held = self.pool_used(&cand, None).await?.held.disk_bytes;
         let room = cand.disk.map(|d| {
+            let limit = cap.disk_bytes.saturating_sub(d.allocated_bytes);
             d.free_bytes
                 .saturating_sub(d.reserve_bytes)
+                .min(if cap.disk_bytes == 0 { u64::MAX } else { limit })
                 .saturating_sub(held)
         });
         match room {
@@ -377,10 +461,12 @@ impl Core {
                     "{to} has not reported its disk yet"
                 ))));
             }
-            Some(room) if room < bytes => {
+            Some(room) if room < bytes.saturating_add(spare) => {
                 return no(format!(
-                    "{to} has no room for the orb's disk: it takes {}, {} are free",
+                    "{to} has no room for the orb's disk: it takes {} and {} more to wake, {} \
+                     are free",
                     gib(bytes),
+                    gib(spare),
                     gib(room)
                 ));
             }
@@ -396,27 +482,31 @@ impl Core {
             target,
             memory,
             bytes,
+            spare,
         }))
     }
 
-    /// Moves of this process that still wait for a check, fence or copy (they have
-    /// someone, or something, waiting; committed ones move no data).
+    /// What a wake of the orb is admitted for on its host's disk, about.
+    fn wake_headroom(&self, orb: &OrbRecord) -> u64 {
+        super::core::demand(&self.policy, &orb.spec.template).disk_bytes
+    }
+
+    /// Moves that send data through here, or are about to. Later phases send none, and can
+    /// wait long for an agent that is away.
     fn moves_in_flight(&self) -> usize {
-        self.moves
-            .values()
-            .filter(|l| l.checking || l.reply.is_some())
-            .count()
+        self.moves.values().filter(|l| l.busy).count()
     }
 
     /// Sends one step to `to`. Failures only mean that it is sent again later.
-    fn order(&mut self, id: MoveId, orb: &OrbRecord, to: &Location, step: MoveStep) {
+    pub(super) fn order(&mut self, id: MoveId, orb: &OrbRecord, to: &Location, step: MoveStep) {
         let Some(backend) = self.backends.get(to.backend_id()) else {
             return;
         };
         let kind = step.kind();
         let order = MoveOrder {
             id,
-            orb: self.definition(orb),
+            orb: orb.id,
+            definition: kind.needs_definition().then(|| self.definition(orb)),
             step,
         };
         if let Err(e) = backend.move_order(to, order) {
@@ -438,7 +528,7 @@ impl Core {
         }
     }
 
-    fn host(&self, at: &Location, orb: &OrbRecord) -> MoveHost {
+    pub(super) fn move_host(&self, at: &Location, orb: &OrbRecord) -> MoveHost {
         self.backends
             .get(at.backend_id())
             .and_then(|b| b.move_host(at, &orb.spec.template.target))
@@ -460,17 +550,17 @@ impl Core {
             .await
     }
 
-    /// After a restart: no transfer of the last process goes on, so moves that were not
-    /// committed are given up. Orders go out as the agents connect.
+    /// After a restart: no transfer of the last process goes on, so moves not committed here
+    /// are given up, once their target has confirmed that it has nothing. Orders go out as the
+    /// agents connect.
     pub(super) async fn recover_moves(&mut self) -> Result<()> {
         for m in self.db.call(|c| all_moves(c)).await? {
             tracing::info!(move_id = %m.id, orb = %m.orb, phase = m.phase.as_str(), from = %name(&m.source), to = %name(&m.target), "a move is not finished");
-            if matches!(m.phase, Phase::Fencing | Phase::Copying) {
-                let id = m.id;
-                self.db
-                    .call(move |c| advance(c, id, m.phase, Phase::Aborting))
-                    .await?;
-            }
+            let live = Live {
+                recovered: true,
+                ..Live::new(AmpOrbId::new(String::new()), m.target.clone(), None)
+            };
+            self.moves.insert(m.id, live);
         }
         Ok(())
     }
@@ -484,19 +574,68 @@ impl Core {
                 _ => Ok(()),
             };
         }
-        let Some((m, orb)) = self.load(r.id).await? else {
-            return self.unknown_move(from, r).await;
+        let Some((m, orb)) = self.load(r.id).await?.filter(|(m, _)| m.orb == r.orb) else {
+            return self.stray_reported(from, r).await;
         };
+        let recovered = self.moves.get(&m.id).is_none_or(|l| l.recovered);
         if let (Err(f), Some(l)) = (&r.result, self.moves.get_mut(&r.id)) {
             tracing::info!(move_id = %m.id, orb = %orb.id, host = %name(&from), step = ?r.step, error = %f.message, "a step of a move failed");
-            l.wait = (l.wait * 2).min(RESEND_MAX);
+            l.wait = (l.wait * 2).min(if l.urgent { RESEND_JOB } else { RESEND_MAX });
+            l.error = Some(format!("{}: {}", name(&from), f.message));
         }
         let (at_source, at_target) = (from == m.source, from == m.target);
+        // The target had the orb by this move, wherever it went since: it answers so to a
+        // step that comes too late.
+        let had_it = r.held.as_ref().is_some_and(|h| h.took);
         match (m.phase, r.step, r.result) {
-            (Phase::Fencing, MoveStepKind::Fence, Ok(f)) if at_source => {
+            // Its state is asked for as the row needs it.
+            (Phase::Fencing | Phase::Copying, MoveStepKind::Discard, Ok(_))
+                if at_target && recovered =>
+            {
+                self.abort_move(&m, "the coordinator restarted").await
+            }
+            // This database is older than the commit.
+            (Phase::Fencing | Phase::Copying, MoveStepKind::Discard, Err(_))
+                if at_target && recovered && had_it =>
+            {
+                self.was_committed(m).await
+            }
+            (Phase::Aborting, MoveStepKind::Unfence, Err(_))
+                if at_source
+                    && r.held
+                        .as_ref()
+                        .is_some_and(|h| h.holding == Holding::Released) =>
+            {
+                self.was_committed(m).await
+            }
+            (Phase::Committed, MoveStepKind::Discard, Ok(_)) if at_target => {
+                self.revert_move(m, "an operator cancelled the move").await
+            }
+            (Phase::Committed, MoveStepKind::Discard | MoveStepKind::Activate, Err(_))
+                if at_target && had_it =>
+            {
+                self.activated(m, orb, r.held).await
+            }
+            (Phase::Releasing, MoveStepKind::Query, Ok(_)) if from == orb.location => {
+                let Some(h) = r.held else { return Ok(()) };
+                if h.has_orb() {
+                    self.catch_up(&orb, &h).await?;
+                    self.order(m.id, &orb, &m.source, MoveStep::Release { leftover: None });
+                } else if let Some(l) = self.moves.get_mut(&m.id) {
+                    l.problem = Some(format!(
+                        "{} is to have the orb and does not say so: the copy on {} is kept",
+                        name(&from),
+                        name(&m.source)
+                    ));
+                }
+                Ok(())
+            }
+            // Of another part it had in moving the orb, or what it says as it connects.
+            (_, MoveStepKind::Query, Ok(_)) => Ok(()),
+            (Phase::Fencing, MoveStepKind::Fence, Ok(f)) if at_source && !recovered => {
                 self.fenced(m, orb, f).await
             }
-            (Phase::Fencing, MoveStepKind::Fence, Err(f)) if at_source => {
+            (Phase::Fencing, MoveStepKind::Fence, Err(f)) if at_source && !recovered => {
                 // Nothing is fenced. The checkpoint may be one this host itself could not
                 // restore: then it is no loss, if losing processes is all right.
                 let checkpoint = asleep_on(&orb.observation.state);
@@ -510,6 +649,7 @@ impl Core {
                             generation: orb.last_issued_generation,
                             checkpoint,
                             memory: false,
+                            to: name(&m.target),
                         };
                         self.order(m.id, &orb, &m.source, fence);
                         return Ok(());
@@ -522,29 +662,40 @@ impl Core {
                 }
                 self.abort_move(&m, &f.message).await
             }
-            (Phase::Copying, MoveStepKind::Export, Err(f)) if at_source => {
+            (Phase::Copying, MoveStepKind::Export, Err(f)) if at_source && !recovered => {
                 let why = format!("{}: {}", name(&m.source), f.message);
                 self.abort_move(&m, &why).await
             }
-            (Phase::Copying, MoveStepKind::Import, Ok(_)) if at_target => {
+            (Phase::Copying, MoveStepKind::Import, Ok(_)) if at_target && !recovered => {
                 self.commit_move(m, orb).await
             }
-            (Phase::Copying, MoveStepKind::Import, Err(f)) if at_target => {
+            (Phase::Copying, MoveStepKind::Import, Err(f)) if at_target && !recovered => {
                 let why = format!("{}: {}", name(&m.target), f.message);
                 self.abort_move(&m, &why).await
             }
-            // It was away when the move was given up, or its import just ended for that.
-            (Phase::Aborting, MoveStepKind::Import, _) if at_target => {
-                self.order(m.id, &orb, &m.target, MoveStep::Discard);
-                Ok(())
+            // Its import just ended for that; or thrown away, or not yet.
+            (Phase::Aborting, MoveStepKind::Import, _) if at_target => Ok(()),
+            (Phase::Aborting, MoveStepKind::Discard, result) if at_target => {
+                let r = MoveReport {
+                    id: m.id,
+                    orb: orb.id,
+                    step: MoveStepKind::Discard,
+                    result,
+                    held: r.held,
+                };
+                self.stray_reported(from, r).await
             }
             (Phase::Committed, MoveStepKind::Activate, Ok(_)) if at_target => {
-                self.activated(m, orb).await
+                self.activated(m, orb, r.held).await
             }
             // Only this answer, not any failure, means that the target has nothing.
             (Phase::Committed, MoveStepKind::Activate, Err(f))
                 if at_target && f.code == FailureCode::OrbDeleted =>
             {
+                // It may be left with part of a copy, which goes too.
+                if let Some(h) = r.held.filter(|h| h.holding == Holding::Partial) {
+                    self.note_stray(orb.id, &m.target, h.holding, m.id, h.peer);
+                }
                 self.revert_move(m, &f.message).await
             }
             (Phase::Aborting, MoveStepKind::Unfence, Ok(_))
@@ -585,16 +736,11 @@ impl Core {
         };
         let id = r.id;
         let live = Live {
-            amp_orb_id: amp,
-            target: v.target.clone(),
             memory: v.memory,
             lose_processes: lose,
-            checking: false,
-            since: Instant::now(),
-            bytes: 0,
-            sent: None,
-            wait: RESEND,
-            reply,
+            busy: true,
+            total: v.bytes,
+            ..Live::new(amp, v.target.clone(), reply)
         };
         self.moves.insert(id, live);
         let (orb, target) = (v.orb.id, v.target.clone());
@@ -613,6 +759,7 @@ impl Core {
             generation: v.orb.last_issued_generation,
             checkpoint: asleep_on(&v.orb.observation.state),
             memory: v.memory,
+            to: to.to_string(),
         };
         let source = v.orb.location.clone();
         self.order(id, &v.orb, &source, fence);
@@ -628,12 +775,23 @@ impl Core {
             return Ok(());
         };
         let id = m.id;
+        // Its word decides how much the target writes.
+        let size = orb.spec.template.resources;
+        if f.bytes > max_export(size) || f.unpacked > max_disk(size) {
+            let why = format!(
+                "{} says that it sends {}, more than an orb of its type can hold",
+                name(&m.source),
+                gib(f.bytes.max(f.unpacked))
+            );
+            return self.abort_move(&m, &why).await;
+        }
         self.db
             .call(move |c| advance(c, id, Phase::Fencing, Phase::Copying))
             .await?;
         crate::crash_point!("coordinator::move::copying");
         if let Some(l) = self.moves.get_mut(&id) {
-            l.since = Instant::now();
+            l.enter();
+            l.total = f.bytes;
         }
         if let Err(e) = backend.open_transfer(id, &m.source, &m.target) {
             let m = MoveRow {
@@ -647,6 +805,8 @@ impl Core {
             checkpoint: asleep_on(&orb.observation.state).filter(|_| memory),
             next_checkpoint: f.next_checkpoint,
             bytes: f.bytes,
+            spare: f.unpacked.saturating_add(self.wake_headroom(&orb)),
+            from: name(&m.source),
         };
         self.order(id, &orb, &m.target, MoveStep::Import(import));
         self.order(id, &orb, &m.source, MoveStep::Export);
@@ -671,18 +831,29 @@ impl Core {
         if let Some(b) = self.backend_of(&m.source) {
             b.close_transfer(id);
         }
+        if let Some(l) = self.moves.get_mut(&id) {
+            l.busy = false;
+            l.enter();
+        }
         tracing::info!(move_id = %id, orb = %orb.id, to = %name(&m.target), "orb moved: its new host is told");
         self.order(id, &orb, &m.target, MoveStep::Activate);
         Ok(())
     }
 
     /// The target has made it its orb: jobs for it go there, and the source's copy goes.
-    async fn activated(&mut self, m: MoveRow, orb: OrbRecord) -> Result<()> {
+    async fn activated(&mut self, m: MoveRow, orb: OrbRecord, held: Option<Held>) -> Result<()> {
         let id = m.id;
+        // Before a command can go out: a database that is behind would send stale ones.
+        if let Some(h) = held.as_ref().filter(|h| h.has_orb()) {
+            self.catch_up(&orb, h).await?;
+        }
         self.db
             .call(move |c| advance(c, id, Phase::Committed, Phase::Releasing))
             .await?;
         crate::crash_point!("coordinator::move::activated");
+        if let Some(l) = self.moves.get_mut(&id) {
+            l.enter();
+        }
         metrics::counter!("orbd_moves_total", "result" => "moved").increment(1);
         let how = match (
             self.moves.get(&id).map(|l| l.memory),
@@ -691,10 +862,37 @@ impl Core {
             (Some(true), _) | (None, Some(_)) => "with its memory",
             _ => "without memory: it boots from its disk on its next wake",
         };
-        let message = format!("from {} to {}, {how}", name(&m.source), name(&m.target));
-        self.answer(id, Ok(message));
-        self.order(id, &orb, &m.source, MoveStep::Release);
+        let cancelling = self.moves.get(&id).is_some_and(|l| l.cancelling);
+        self.answer(
+            id,
+            match cancelling {
+                false => Ok(format!(
+                    "from {} to {}, {how}",
+                    name(&m.source),
+                    name(&m.target)
+                )),
+                true => Err(GrpcStatus::failed_precondition(format!(
+                    "too late: the orb is on {} already",
+                    name(&m.target)
+                ))),
+            },
+        );
+        // The target has said that it has the orb, just now.
+        if held.as_ref().is_none_or(Held::has_orb) {
+            self.order(id, &orb, &m.source, MoveStep::Release { leftover: None });
+        }
         self.evaluate_orb(&orb).await;
+        // It may have gone on to a further agent.
+        if let Some(held) = held.filter(|h| !h.has_orb()) {
+            let r = MoveReport {
+                id,
+                orb: orb.id,
+                step: MoveStepKind::Query,
+                result: Ok(Fenced::default()),
+                held: Some(held),
+            };
+            self.stray_reported(m.target, r).await?;
+        }
         Ok(())
     }
 
@@ -714,32 +912,48 @@ impl Core {
         if let Some(b) = self.backend_of(&m.source) {
             b.close_transfer(id);
         }
+        let live = self.moves.get_mut(&id);
+        let recovered = live.as_ref().is_some_and(|l| l.recovered);
+        if let Some(l) = live {
+            l.busy = false;
+            l.enter();
+        }
         let status = GrpcStatus::aborted(format!("the orb stays on {}: {why}", name(&m.source)));
         self.answer(id, Err(status));
         if let Some((m, orb)) = self.load(id).await? {
-            // Sent once: a target that is away says what it still holds when it is back
-            // (`unknown_move`).
-            if phase == Phase::Copying {
-                self.order(id, &orb, &m.target, MoveStep::Discard);
+            // Until it is done; a target that is away says what it holds when it is back.
+            if phase == Phase::Copying && !recovered {
+                self.note_stray(orb.id, &m.target, Holding::Partial, id, name(&m.source));
+                self.resolve_stray(orb.id).await?;
             }
             self.drive_move(&m, &orb).await?;
         }
         Ok(())
     }
 
-    /// After the commit, the target turned out to have nothing of the orb and never to
-    /// have run it: it goes back to the source, which still has it.
+    /// The target has nothing of the orb and never ran it, or never will again and was sent
+    /// no command for it: it goes back to the source, which still has it.
     async fn revert_move(&mut self, m: MoveRow, why: &str) -> Result<()> {
         tracing::error!(move_id = %m.id, orb = %m.orb, target = %name(&m.target), reason = %why, "a moved orb is not on its new host; going back to the copy on its old one");
         metrics::counter!("orbd_moves_total", "result" => "reverted").increment(1);
         let id = m.id;
-        self.db.call(move |c| revert(c, id)).await?;
-        let status = GrpcStatus::aborted(format!(
-            "the orb stays on {}: {}: {why}",
-            name(&m.source),
-            name(&m.target)
-        ));
-        self.answer(id, Err(status));
+        self.db.call(move |c| revert(c, id, false)).await?;
+        let mut cancelled = false;
+        if let Some(l) = self.moves.get_mut(&id) {
+            l.enter();
+            cancelled = std::mem::take(&mut l.cancelling);
+        }
+        let from = name(&m.source);
+        self.answer(
+            id,
+            match cancelled {
+                true => Ok(format!("cancelled; the orb is on {from} again")),
+                false => Err(GrpcStatus::aborted(format!(
+                    "the orb stays on {from}: {}: {why}",
+                    name(&m.target)
+                ))),
+            },
+        );
         if let Some((m, orb)) = self.load(id).await? {
             self.drive_move(&m, &orb).await?;
         }
@@ -759,67 +973,136 @@ impl Core {
             .await?;
         self.moves.remove(&id);
         if let Some(orb) = orb {
+            self.stray_over(orb.id, &m.source, id);
+            self.resolve_stray(orb.id).await?;
             self.evaluate_orb(&orb).await;
         }
         Ok(())
     }
 
-    /// An agent holds something of a move that is over. What it says it holds is only
-    /// ever let go of if the orb is recorded where the other copy of it is.
-    async fn unknown_move(&mut self, from: Location, r: MoveReport) -> Result<()> {
-        let id = r.orb;
-        let Some(orb) = self.db.call(move |c| store::get_orb(c, id)).await? else {
-            tracing::warn!(move_id = %r.id, orb = %r.orb, host = %name(&from), "a host holds a move of an orb that is not known here; leaving it alone");
-            return Ok(());
-        };
-        let here = orb.location == from;
-        let step = match (r.step, &r.result) {
-            (MoveStepKind::Fence, Ok(_)) if here => MoveStep::Unfence,
-            (MoveStepKind::Import, _) if !here => MoveStep::Discard,
-            (MoveStepKind::Fence, Ok(_)) | (MoveStepKind::Import, _) => {
-                tracing::error!(move_id = %r.id, orb = %r.orb, host = %name(&from), location = %name(&orb.location), step = ?r.step, "a host holds a copy of an orb for a move that is not known here; leaving it alone");
-                return Ok(());
-            }
-            _ => return Ok(()),
-        };
-        self.order(r.id, &orb, &from, step);
-        Ok(())
+    /// The move of a row that was not committed was, as one of its agents says: this database
+    /// is a backup from before. What the agents say replaces the row.
+    async fn was_committed(&mut self, m: MoveRow) -> Result<()> {
+        tracing::warn!(move_id = %m.id, orb = %m.orb, phase = m.phase.as_str(), "a move recorded here as unfinished was committed: this database is an old one");
+        let id = m.id;
+        self.db.call(move |c| forget_move(c, id)).await?;
+        self.moves.remove(&id);
+        self.note_stray(m.orb, &m.source, Holding::Fenced, id, name(&m.target));
+        self.resolve_stray(m.orb).await
     }
 
     // ---- driving ----------------------------------------------------------------------
 
     /// Orders what is due next in a phase that waits for one answer.
     async fn drive_move(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
+        let live = self.moves.get(&m.id);
+        let recovered = live.is_none_or(|l| l.recovered);
+        let cancelling = live.is_some_and(|l| l.cancelling);
         let (at, step) = match m.phase {
+            Phase::Fencing | Phase::Copying if recovered => (&m.target, MoveStep::Discard),
             Phase::Fencing | Phase::Copying => return Ok(()),
             Phase::Aborting => (&m.source, MoveStep::Unfence),
+            Phase::Committed if cancelling => (&m.target, MoveStep::Discard),
             Phase::Committed => (&m.target, MoveStep::Activate),
-            Phase::Releasing => (&m.source, MoveStep::Release),
+            Phase::Releasing => return self.drive_release(m, orb).await,
         };
-        let host = self.host(at, orb);
+        let host = self.move_host(at, orb);
         if host.removed {
             return match m.phase {
+                Phase::Fencing | Phase::Copying => {
+                    self.abort_move_boxed(m.clone(), "its target was removed")
+                        .await
+                }
+                // No command for the orb has gone there.
                 Phase::Committed => self.revert_move_boxed(m.clone(), "it was removed").await,
-                // Its copy, or its fence, went with it.
+                // Its fence went with it.
                 _ => self.end_move(m.clone()).await,
             };
         }
         if !host.connected {
+            let away = format!("{} is not connected", name(at));
+            if let Some(l) = self.moves.get_mut(&m.id) {
+                l.problem = Some(away);
+            }
             return Ok(());
         }
         if host.support.is_none() {
             // Its orbd was downgraded, or its runtime is not there. Such an agent knows no
-            // fence, and one that does lifts it once it reports it (`unknown_move`). It
-            // must not be asked to run an orb it has not activated, though, and its copy
-            // stays until it can delete it.
+            // fence, and one that does says so once it is back (`strays`). It must not be
+            // asked to run an orb it has not activated, though.
             return match m.phase {
                 Phase::Aborting => self.end_move(m.clone()).await,
-                _ => Ok(()),
+                _ => {
+                    if let Some(l) = self.moves.get_mut(&m.id) {
+                        let why = "runs an orbd that knows no moves, or not the orb's runtime";
+                        l.problem = Some(format!("{} {why}", name(at)));
+                    }
+                    Ok(())
+                }
             };
+        }
+        if let Some(l) = self.moves.get_mut(&m.id) {
+            l.problem = None;
         }
         let at = at.clone();
         self.order(m.id, orb, &at, step);
         Ok(())
+    }
+
+    /// Asks the orb's agent whether it has the orb, before the source's copy goes. The copy
+    /// is the orb itself again if that agent was removed and never sent a command.
+    async fn drive_release(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
+        let source = self.move_host(&m.source, orb);
+        if source.removed {
+            return self.end_move(m.clone()).await;
+        }
+        let at = self.move_host(&orb.location, orb);
+        let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
+        let mut problem = None;
+        if at.removed && !deleted {
+            if orb.location == m.target && m.generation == Some(orb.last_issued_generation) {
+                let why = "it was removed before the orb was used there";
+                return self.revert_move_boxed(m.clone(), why).await;
+            }
+            problem = Some(format!(
+                "{} has the orb and was removed. The copy on {} is from before the orb ran \
+                 there; `orbd orb move <orb> --cancel --old-copy` goes back to it",
+                name(&orb.location),
+                name(&m.source)
+            ));
+        } else if !source.connected || source.support.is_none() {
+            problem = Some(format!(
+                "{} is not connected to delete its copy",
+                name(&m.source)
+            ));
+        } else if deleted {
+            self.order(m.id, orb, &m.source, MoveStep::Release { leftover: None });
+        } else if at.connected {
+            let l = self.moves.get(&m.id);
+            // Kept until the agent has answered otherwise.
+            problem = l
+                .and_then(|l| l.problem.clone())
+                .filter(|_| l.is_some_and(|l| l.sent.is_some()));
+            self.order(m.id, orb, &orb.location.clone(), MoveStep::Query);
+        } else {
+            problem = Some(format!(
+                "{} is not connected to confirm that it has the orb; until then {} keeps its copy",
+                name(&orb.location),
+                name(&m.source)
+            ));
+        }
+        if let Some(l) = self.moves.get_mut(&m.id) {
+            l.problem = problem;
+        }
+        Ok(())
+    }
+
+    fn abort_move_boxed<'a>(
+        &'a mut self,
+        m: MoveRow,
+        why: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.abort_move(&m, why).await })
     }
 
     fn revert_move_boxed<'a>(
@@ -845,25 +1128,35 @@ impl Core {
             self.answer(id, Err(GrpcStatus::unavailable(m)));
         }
         for m in self.db.call(|c| all_moves(c)).await? {
-            if m.source != *at && m.target != *at {
-                continue;
-            }
-            match m.phase {
-                Phase::Fencing | Phase::Copying => {
-                    let why = format!("{} disconnected, restarted or is stopping", name(at));
-                    self.abort_move(&m, &why).await?;
-                }
-                _ => {
-                    if let Some((m, orb)) = self.load(m.id).await? {
-                        self.drive_move(&m, &orb).await?;
-                    }
-                }
+            // The orb may have gone on since; its present agent confirms that it has it.
+            let party = m.source == *at || m.target == *at || m.phase == Phase::Releasing;
+            if party && let Err(e) = self.move_host_changed(&m, at).await {
+                tracing::error!(move_id = %m.id, orb = %m.orb, error = %format!("{e:#}"), "a move cannot go on");
             }
         }
+        self.strays_host_changed(at).await;
         Ok(())
     }
 
-    pub(super) async fn tick_moves(&mut self) -> Result<()> {
+    async fn move_host_changed(&mut self, m: &MoveRow, at: &Location) -> Result<()> {
+        let live = self.moves.get_mut(&m.id);
+        let recovered = live.as_ref().is_none_or(|l| l.recovered);
+        if matches!(m.phase, Phase::Fencing | Phase::Copying) && !recovered {
+            let why = format!("{} disconnected, restarted or is stopping", name(at));
+            return self.abort_move(m, &why).await;
+        }
+        if let Some(l) = live {
+            l.wait = RESEND;
+        }
+        match self.load(m.id).await? {
+            Some((m, orb)) => self.drive_move(&m, &orb).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Every second. A move, or what is left of one, that fails is tried again later and
+    /// keeps nothing else from going on.
+    pub(super) async fn tick_moves(&mut self) {
         let late: Vec<MoveId> = self
             .moves
             .iter()
@@ -874,49 +1167,254 @@ impl Core {
             let m = "the target did not answer in time";
             self.answer(id, Err(GrpcStatus::unavailable(m)));
         }
-        for m in self.db.call(|c| all_moves(c)).await? {
-            let bytes = self
-                .backend_of(&m.source)
-                .map(|b| b.transfer_bytes(m.id))
-                .unwrap_or(0);
-            let Some(l) = self.moves.get_mut(&m.id) else {
-                // Of an earlier process: from here on it is repeated like the others.
-                let l = Live {
-                    amp_orb_id: AmpOrbId::new(String::new()),
-                    target: m.target.clone(),
-                    memory: false,
-                    lose_processes: false,
-                    checking: false,
-                    since: Instant::now(),
-                    bytes: 0,
-                    sent: None,
-                    wait: RESEND,
-                    reply: None,
-                };
-                self.moves.insert(m.id, l);
-                continue;
-            };
-            if bytes > l.bytes {
-                l.bytes = bytes;
-                l.since = Instant::now();
-            }
-            let limit = match m.phase {
-                Phase::Fencing => FENCE_TIMEOUT,
-                Phase::Copying => COPY_STALLED,
-                _ => {
-                    if l.sent.is_none_or(|t| t.elapsed() >= l.wait)
-                        && let Some((m, orb)) = self.load(m.id).await?
-                    {
-                        self.drive_move(&m, &orb).await?;
-                    }
-                    continue;
+        let rows = self.db.call(|c| all_moves(c)).await.unwrap_or_else(|e| {
+            tracing::error!(error = %format!("{e:#}"), "reading moves");
+            Vec::new()
+        });
+        for m in &rows {
+            if let Err(e) = self.tick_move(m).await {
+                let why = format!("{e:#}");
+                tracing::error!(move_id = %m.id, orb = %m.orb, error = %why, "a move cannot go on");
+                if let Some(l) = self.moves.get_mut(&m.id) {
+                    (l.sent, l.wait) = (Some(Instant::now()), (l.wait * 2).min(RESEND_MAX));
+                    l.error = Some(why);
                 }
-            };
-            if l.since.elapsed() > limit {
-                let why = format!("nothing happened for {} s", limit.as_secs());
-                self.abort_move(&m, &why).await?;
             }
         }
+        self.tick_strays().await;
+        if let Err(e) = self.publish_moves().await {
+            tracing::error!(error = %format!("{e:#}"), "reading moves");
+        }
+    }
+
+    async fn tick_move(&mut self, m: &MoveRow) -> Result<()> {
+        let bytes = self
+            .backend_of(&m.source)
+            .map(|b| b.transfer_bytes(m.id))
+            .unwrap_or(0);
+        let Some(l) = self.moves.get_mut(&m.id) else {
+            return Ok(()); // never: a row has one from its start, or this process's
+        };
+        if bytes > l.bytes {
+            l.bytes = bytes;
+            l.since = Instant::now();
+        }
+        if m.phase == Phase::Committed && l.phase_since.elapsed() > ANSWER_WITHIN {
+            let (to, why) = (
+                name(&m.target),
+                l.error.as_deref().unwrap_or("no answer yet"),
+            );
+            let message = match l.cancelling {
+                false => format!(
+                    "committed; waiting for {to} ({why}). It goes on by itself: `orbd orb show` \
+                     says how far it is"
+                ),
+                true => format!(
+                    "waiting for {to} to confirm that it threw its copy away ({why}); the orb \
+                     then goes back to {}",
+                    name(&m.source)
+                ),
+            };
+            self.answer(m.id, Ok(message));
+        }
+        let l = &self.moves[&m.id];
+        let limit = match m.phase {
+            Phase::Fencing if !l.recovered => FENCE_TIMEOUT,
+            Phase::Copying if !l.recovered => COPY_STALLED,
+            _ => {
+                if l.due()
+                    && let Some((m, orb)) = self.load(m.id).await?
+                {
+                    self.drive_move(&m, &orb).await?;
+                }
+                return Ok(());
+            }
+        };
+        let all = limit + Duration::from_secs(l.total / COPY_MIN_RATE);
+        let why = if l.since.elapsed() > limit {
+            format!("nothing happened for {} s", limit.as_secs())
+        } else if m.phase == Phase::Copying && l.phase_since.elapsed() > all {
+            format!("the copy did not end within {} s", all.as_secs())
+        } else {
+            return Ok(());
+        };
+        self.abort_move(m, &why).await
+    }
+
+    /// Tells the operators' API how the moves are.
+    async fn publish_moves(&mut self) -> Result<()> {
+        let ids: Vec<OrbId> = self.strays.keys().copied().collect();
+        let (rows, orbs) = self
+            .db
+            .call(move |c| {
+                let rows = all_moves(c)?;
+                let mut orbs = HashMap::new();
+                for id in rows.iter().map(|m| m.orb).chain(ids) {
+                    if let Some(o) = store::get_orb(c, id)? {
+                        orbs.insert(id, o);
+                    }
+                }
+                Ok((rows, orbs))
+            })
+            .await?;
+        let next = |sent: Option<Instant>, wait: Duration| {
+            sent.map(|t| wait.saturating_sub(t.elapsed()))
+                .map_or(0, |d| unix_ms_now() + d.as_millis() as u64)
+        };
+        let mut out: HashMap<OrbId, pb::OrbMove> = HashMap::new();
+        for (id, s) in &self.strays {
+            let Some(orb) = orbs.get(id) else { continue };
+            let copies = Self::copies(s, &orb.location);
+            if copies.is_empty() && s.problem.is_none() {
+                continue;
+            }
+            let v = pb::OrbMove {
+                last_error: s.error.clone().unwrap_or_default(),
+                problem: s.problem.clone().unwrap_or_default(),
+                copies,
+                ..Default::default()
+            };
+            out.insert(*id, v);
+        }
+        // One that holds the orb after those that only clean up.
+        for m in rows
+            .iter()
+            .filter(|m| !m.phase.holds())
+            .chain(rows.iter().filter(|m| m.phase.holds()))
+        {
+            let Some(l) = self.moves.get(&m.id) else {
+                continue;
+            };
+            let v = out.entry(m.orb).or_default();
+            let copy = pb::OrbCopy {
+                agent_id: name(&m.source),
+                what: "the copy it moved from, set aside".into(),
+                stray: false,
+            };
+            if !m.phase.holds() && orbs.get(&m.orb).is_some_and(|o| o.location != m.source) {
+                v.copies.retain(|c| c.agent_id != copy.agent_id);
+                v.copies.push(copy);
+            }
+            (v.phase, v.from, v.to) = (m.phase.as_str().into(), name(&m.source), name(&m.target));
+            (v.bytes, v.total_bytes) = (l.bytes, l.total);
+            v.began_unix_ms = m.created_ms;
+            v.last_error = l.error.clone().unwrap_or_default();
+            v.next_try_unix_ms = match m.phase {
+                Phase::Fencing | Phase::Copying if !l.recovered => 0,
+                _ => next(l.sent, l.wait),
+            };
+            if let Some(p) = &l.problem {
+                v.problem = p.clone();
+            }
+        }
+        *self.move_views.lock().unwrap_or_else(|e| e.into_inner()) = out;
+        Ok(())
+    }
+
+    /// The live orb an operator named.
+    pub(super) async fn orb_named(
+        &self,
+        id: &AmpOrbId,
+    ) -> Result<std::result::Result<OrbRecord, GrpcStatus>> {
+        let (endpoints, amp) = (self.endpoints(), id.clone());
+        let mut found = self
+            .db
+            .call(move |c| {
+                let get =
+                    |ep: &AmpEndpointId| store::get_orb_by_identity(c, ep.as_str(), amp.as_str());
+                let all: Vec<_> = endpoints.iter().map(get).collect::<Result<_>>()?;
+                Ok(all.into_iter().flatten().collect::<Vec<_>>())
+            })
+            .await?;
+        Ok(match (found.pop(), found.len()) {
+            (Some(orb), 0) => Ok(orb),
+            (None, _) => Err(GrpcStatus::not_found(format!("no orb {id}"))),
+            (_, n) => Err(GrpcStatus::failed_precondition(format!(
+                "{id} names orbs under {} Amp endpoints",
+                n + 1
+            ))),
+        })
+    }
+
+    // ---- operators --------------------------------------------------------------------
+
+    /// `orbd orb move --cancel`.
+    pub(super) async fn cancel_move(
+        &mut self,
+        orb: OrbRecord,
+        old_copy: bool,
+        reply: MoveReply,
+    ) -> Result<()> {
+        let id = orb.id;
+        let rows = self.db.call(move |c| moves_of(c, id)).await?;
+        let refuse = |m: String| Err(GrpcStatus::failed_precondition(m));
+        let Some(m) = rows
+            .iter()
+            .find(|m| m.phase.holds())
+            .or_else(|| rows.last())
+            .cloned()
+        else {
+            let r = match old_copy {
+                true if self.take_old_copy(id).await? => {
+                    Ok("going back to the copy it was moved from".into())
+                }
+                _ => refuse("no move of the orb is unfinished".into()),
+            };
+            let _ = reply.send(r);
+            return Ok(());
+        };
+        let from = name(&m.source);
+        let r = match m.phase {
+            Phase::Fencing | Phase::Copying
+                if self.moves.get(&m.id).is_some_and(|l| !l.recovered) =>
+            {
+                self.abort_move(&m, "an operator cancelled the move")
+                    .await?;
+                Ok(format!("cancelled; the orb stays on {from}"))
+            }
+            Phase::Fencing | Phase::Copying | Phase::Aborting => Ok(format!(
+                "the move is being given up already; the orb stays on {from}"
+            )),
+            Phase::Committed => {
+                self.answer(
+                    m.id,
+                    Err(GrpcStatus::aborted("an operator cancelled the move")),
+                );
+                if let Some(l) = self.moves.get_mut(&m.id) {
+                    l.enter();
+                    l.cancelling = true;
+                    l.reply = Some(reply);
+                }
+                return self.drive_move(&m, &orb).await;
+            }
+            Phase::Releasing => {
+                let gone = self.move_host(&orb.location, &orb).removed;
+                match (gone, old_copy) {
+                    (true, true) => {
+                        let mid = m.id;
+                        self.db.call(move |c| revert(c, mid, true)).await?;
+                        tracing::warn!(move_id = %m.id, orb = %orb.id, "an operator chose the copy from before the orb ran on a removed host");
+                        if let Some(l) = self.moves.get_mut(&m.id) {
+                            l.enter();
+                        }
+                        if let Some((m, orb)) = self.load(m.id).await? {
+                            self.drive_move(&m, &orb).await?;
+                        }
+                        Ok(format!("back to the copy on {from}"))
+                    }
+                    (true, false) => refuse(format!(
+                        "{} has the orb and was removed; --old-copy goes back to the copy on \
+                         {from}, without what the orb did since it moved",
+                        name(&orb.location)
+                    )),
+                    (false, _) => refuse(format!(
+                        "the orb is on {} already; move it back with `orbd orb move`",
+                        name(&orb.location)
+                    )),
+                }
+            }
+        };
+        let _ = reply.send(r);
         Ok(())
     }
 
@@ -947,7 +1445,7 @@ impl Core {
             .db
             .call(
                 move |c| match store::get_orb_by_identity(c, ep.as_str(), aid.as_str())? {
-                    Some(o) => Ok(holding_move(c, o.id)?.map(|m| (m, o))),
+                    Some(o) => Ok(Some((holding_move(c, o.id)?, o))),
                     None => Ok(None),
                 },
             )
@@ -955,11 +1453,27 @@ impl Core {
         let Some((m, orb)) = found else {
             return Ok(None);
         };
+        let unsettled = self.strays.get(&orb.id).filter(|s| s.unsettled);
+        if m.is_none() && unsettled.is_none() {
+            return Ok(None);
+        }
         // An operator's job for the orb this one replaced: it will leave this one alone.
         if store::meant_for_another(head.fingerprint.as_deref(), orb.id) {
             return Ok(None);
         }
+        let Some(m) = m else {
+            return match unsettled.and_then(|s| s.problem.clone()) {
+                None => Ok(Some(Step::Waiting)),
+                Some(why) => {
+                    let why = format!("where the orb is is not certain: {why}");
+                    self.refuse_moving(head, &orb, why).await.map(Some)
+                }
+            };
+        };
+        let recovered = self.moves.get(&m.id).is_none_or(|l| l.recovered);
         let waits_for = match m.phase {
+            // Of an earlier process: its target says first that it has nothing.
+            Phase::Fencing | Phase::Copying if recovered => &m.target,
             Phase::Fencing | Phase::Copying => {
                 self.send_event(
                     head.invocation_id,
@@ -982,29 +1496,45 @@ impl Core {
             // It ended at once (its source knows no fence), which started what is queued.
             return Ok(Some(Step::Finished));
         }
-        let host = self.host(waits_for, &orb);
+        let host = self.move_host(waits_for, &orb);
         if host.connected && host.support.is_some() {
+            // It waits for one answer: asked for at once, and often.
+            if let Some(l) = self.moves.get_mut(&id)
+                && !l.urgent
+                && !l.busy
+            {
+                l.urgent = true;
+                l.wait = RESEND_JOB;
+                if l.sent.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                    l.sent = None; // at the next tick
+                }
+            }
             return Ok(Some(Step::Waiting));
         }
-        // As for any orb whose host is away. Never `start`: the host could be back by the
-        // time a command is sent, without the orb yet.
-        let r = refuse(
-            FailureCode::BackendUnavailable,
-            format!(
-                "the orb's host {} is unavailable, and a move of the orb is not finished",
-                name(waits_for)
-            ),
+        let why = format!(
+            "the orb's host {} is unavailable, and a move of the orb is not finished",
+            name(waits_for)
         );
+        self.refuse_moving(head, &orb, why).await.map(Some)
+    }
+
+    /// As for any orb whose host is away. Never `start`: the host could be back by the time
+    /// a command is sent, without the orb yet.
+    async fn refuse_moving(&mut self, head: &Req, orb: &OrbRecord, why: String) -> Result<Step> {
+        let r = refuse(FailureCode::BackendUnavailable, why);
         if matches!(head.action, ReqAction::Spawn { .. })
-            && let Some(step) = self.hold(head, Some(&orb), Some(r.clone())).await?
+            && let Some(step) = self.hold(head, Some(orb), Some(r.clone())).await?
         {
-            return Ok(Some(step));
+            return Ok(step);
         }
-        Ok(Some(self.finish_refused(head, Some(&orb), r).await?))
+        self.finish_refused(head, Some(orb), r).await
     }
 
     /// Boxed: jobs end moves, and the end of a move starts jobs.
-    fn evaluate_orb<'a>(&'a mut self, orb: &OrbRecord) -> futures::future::BoxFuture<'a, ()> {
+    pub(super) fn evaluate_orb<'a>(
+        &'a mut self,
+        orb: &OrbRecord,
+    ) -> futures::future::BoxFuture<'a, ()> {
         let (ep, amp) = (
             orb.identity.amp_endpoint.to_string(),
             orb.identity.amp_orb_id.to_string(),
@@ -1015,7 +1545,7 @@ impl Core {
 
 // --- store ---------------------------------------------------------------------------
 
-const COLS: &str = "id, orb_id, source_json, target_json, phase";
+const COLS: &str = "id, orb_id, source_json, target_json, phase, generation, created_ms";
 
 fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
     let bad = |i: usize, e: String| {
@@ -1034,6 +1564,8 @@ fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
             .find(|(_, n)| *n == phase)
             .ok_or_else(|| bad(4, format!("phase {phase}")))?
             .0,
+        generation: r.get::<_, Option<i64>>(5)?.map(|g| g as u64),
+        created_ms: r.get::<_, i64>(6)? as u64,
     })
 }
 
@@ -1051,6 +1583,25 @@ fn all_moves(c: &Connection) -> Result<Vec<MoveRow>> {
     Ok(st
         .query_map([], move_row)?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The unfinished moves of `orb`, oldest first.
+pub(super) fn moves_of(c: &Connection, orb: OrbId) -> Result<Vec<MoveRow>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT {COLS} FROM moves WHERE orb_id = ?1 ORDER BY created_ms"
+    ))?;
+    Ok(st
+        .query_map([orb.to_string()], move_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The agents those are between.
+pub(super) fn parties(c: &Connection, orb: OrbId) -> Result<Vec<Location>> {
+    let rows = moves_of(c, orb)?;
+    Ok(rows
+        .into_iter()
+        .flat_map(|m| [m.source, m.target])
+        .collect())
 }
 
 /// The move that keeps commands from `orb`, if any.
@@ -1122,6 +1673,76 @@ fn delete_move(c: &Connection, id: MoveId) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a move whatever its phase: the agents know better (`Core::was_committed`).
+fn forget_move(c: &Connection, id: MoveId) -> Result<()> {
+    c.execute("DELETE FROM moves WHERE id = ?1", [id.to_string()])?;
+    Ok(())
+}
+
+/// Records that `orb` is at `to`, whose last command for it was `generation`, in `state`:
+/// this database is older than the agents'. Commands sent from now on are newer than any
+/// that agent took. The state is left to an open command's outcome.
+pub(super) fn adopt(
+    c: &mut Connection,
+    orb: OrbId,
+    to: &Location,
+    generation: u64,
+    state: Option<&OrbState>,
+    now: u64,
+) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = store::get_orb(&tx, orb)? else {
+        bail!("orb {orb} is gone");
+    };
+    let open = store::open_command(&tx, orb)?.is_some();
+    if rec.location != *to {
+        if open {
+            bail!("orb {orb} has an open command");
+        }
+        // None of them says where it is any more; above all none may have `to` delete it.
+        tx.execute("DELETE FROM moves WHERE orb_id = ?1", [orb.to_string()])?;
+        let id = MoveId::generate();
+        // Only a committed move changes the location (`orbs_location_moves`).
+        tx.execute(
+            "INSERT INTO moves(id, orb_id, source_json, target_json, phase, observation_json,
+                created_ms)
+             SELECT ?1, id, location_json, ?3, 'committed', observation_json, ?4
+             FROM orbs WHERE id = ?2",
+            params![
+                id.to_string(),
+                orb.to_string(),
+                serde_json::to_string(to)?,
+                now as i64
+            ],
+        )?;
+        relocate(&tx, id, "target_json", to)?;
+        forget_move(&tx, id)?;
+    }
+    tx.execute(
+        "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
+        params![orb.to_string(), generation as i64],
+    )?;
+    if let Some(state) = state.filter(|_| !open) {
+        store::observe(
+            &tx,
+            orb,
+            state,
+            generation.max(rec.observation.generation),
+            now,
+        )?;
+        if *state == OrbState::known(StableOrbState::Running) {
+            let size = rec.spec.template.resources;
+            tx.execute(
+                "UPDATE reservations SET vcpus = ?2, memory_bytes = ?3, kind = 'running'
+                 WHERE orb_id = ?1",
+                params![orb.to_string(), size.vcpus, size.memory_bytes as i64],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Makes the target the orb's location: with the move's phase, the state the orb is in
 /// there and its reservation's pool, in one transaction. False, changing nothing, if
 /// the orb is not as it was when the move began.
@@ -1149,6 +1770,10 @@ fn commit(c: &mut Connection, id: MoveId, generation: u64, memory: bool) -> Resu
         return Ok(false);
     }
     advance(&tx, id, Phase::Copying, Phase::Committed)?;
+    tx.execute(
+        "UPDATE moves SET generation = ?2 WHERE id = ?1",
+        params![id.to_string(), generation as i64],
+    )?;
     let mut observation = orb.observation;
     if !memory && asleep_on(&observation.state).is_some() {
         observation.state = OrbState::known(StableOrbState::DiskOnlyStopped {
@@ -1164,22 +1789,37 @@ fn commit(c: &mut Connection, id: MoveId, generation: u64, memory: bool) -> Resu
     Ok(true)
 }
 
-/// Undoes [`commit`].
-fn revert(c: &mut Connection, id: MoveId) -> Result<()> {
+/// Undoes [`commit`]: the orb is what it was then, at the source. Refused once a command for
+/// it was issued, unless an operator gives up what it did since (`used`).
+fn revert(c: &mut Connection, id: MoveId, used: bool) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(m) = get_move(&tx, id)? else {
         bail!("move {id} is gone");
     };
+    let Some(orb) = store::get_orb(&tx, m.orb)? else {
+        bail!("orb {} is gone", m.orb);
+    };
     if store::open_command(&tx, m.orb)?.is_some() {
         bail!("orb {} has an open command", m.orb);
     }
-    advance(&tx, id, Phase::Committed, Phase::Aborting)?;
+    let unused = m.phase == Phase::Committed || m.generation == Some(orb.last_issued_generation);
+    if !matches!(m.phase, Phase::Committed | Phase::Releasing) || !(unused || used) {
+        bail!("move {id} cannot be undone");
+    }
+    advance(&tx, id, m.phase, Phase::Aborting)?;
     relocate(&tx, id, "source_json", &m.source)?;
-    tx.execute(
-        "UPDATE orbs SET observation_json =
-            (SELECT observation_json FROM moves WHERE id = ?1)
-         WHERE id = (SELECT orb_id FROM moves WHERE id = ?1)",
+    let before: String = tx.query_row(
+        "SELECT observation_json FROM moves WHERE id = ?1",
         [id.to_string()],
+        |r| r.get(0),
+    )?;
+    let before: VersionedObservation = serde_json::from_str(&before)?;
+    store::observe(
+        &tx,
+        m.orb,
+        &before.state,
+        before.generation,
+        before.observed_at_unix_ms,
     )?;
     tx.commit()?;
     Ok(())
@@ -1301,7 +1941,9 @@ mod tests {
         assert!(holding_move(&c, o).unwrap().is_some());
         advance(&c, id, Phase::Committed, Phase::Releasing).unwrap();
         assert!(holding_move(&c, o).unwrap().is_none());
-        assert!(revert(&mut c, id).is_err());
+        c.execute("UPDATE orbs SET last_issued_generation = 6", [])
+            .unwrap();
+        assert!(revert(&mut c, id, false).is_err(), "used since");
         copying(&mut c, o);
         assert!(
             insert_move(&mut c, MoveId::generate(), o, &at("c"), 1).is_err(),
@@ -1323,7 +1965,7 @@ mod tests {
             moved.observation.state.last_known(),
             StableOrbState::DiskOnlyStopped { .. }
         ));
-        revert(&mut c, id).unwrap();
+        revert(&mut c, id, false).unwrap();
         let back = store::get_orb(&c, o).unwrap().unwrap();
         assert_eq!(back.location, before.location);
         assert_eq!(back.observation.state, before.observation.state);
@@ -1348,5 +1990,59 @@ mod tests {
         assert!(!commit(&mut c, id, 5, true).unwrap());
         assert_eq!(store::get_orb(&c, o).unwrap().unwrap().location, at("a"));
         assert!(store::idle_orbs(&c, u64::MAX >> 1).unwrap().is_empty());
+    }
+
+    /// A database older than the agents': the orb is where they say, its next command is
+    /// newer than their last, and no old row can have that agent delete it.
+    #[test]
+    fn an_orb_is_adopted_where_its_agent_has_it() {
+        let mut c = test_connection();
+        let o = orb(&c);
+        let id = copying(&mut c, o);
+        assert!(commit(&mut c, id, 5, true).unwrap());
+        advance(&c, id, Phase::Committed, Phase::Releasing).unwrap();
+        let running = OrbState::known(StableOrbState::Running);
+        adopt(&mut c, o, &at("a"), 9, Some(&running), 100).unwrap();
+        let now = store::get_orb(&c, o).unwrap().unwrap();
+        assert_eq!((now.location, pool(&c).as_str()), (at("a"), "a"));
+        assert_eq!(now.last_issued_generation, 9);
+        assert_eq!(
+            (now.observation.state, now.observation.generation),
+            (running, 9)
+        );
+        assert!(
+            all_moves(&c).unwrap().is_empty(),
+            "nothing has a delete its copy"
+        );
+        // The same agent, only ahead.
+        adopt(&mut c, o, &at("a"), 11, None, 100).unwrap();
+        let now = store::get_orb(&c, o).unwrap().unwrap();
+        assert_eq!((now.location, now.last_issued_generation), (at("a"), 11));
+        adopt(&mut c, o, &at("a"), 3, None, 100).unwrap();
+        let now = store::get_orb(&c, o).unwrap().unwrap();
+        assert_eq!(now.last_issued_generation, 11, "never back");
+    }
+
+    /// The old copy is the orb again by itself only if no command went to the target.
+    #[test]
+    fn a_used_orb_goes_back_only_when_an_operator_says_so() {
+        for (used, choice, back) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut c = test_connection();
+            let o = orb(&c);
+            let id = copying(&mut c, o);
+            assert!(commit(&mut c, id, 5, true).unwrap());
+            advance(&c, id, Phase::Committed, Phase::Releasing).unwrap();
+            if used {
+                c.execute("UPDATE orbs SET last_issued_generation = 6", [])
+                    .unwrap();
+            }
+            assert_eq!(revert(&mut c, id, choice).is_ok(), back, "{used} {choice}");
+            let now = store::get_orb(&c, o).unwrap().unwrap();
+            assert_eq!(now.location, if back { at("a") } else { at("b") });
+        }
     }
 }

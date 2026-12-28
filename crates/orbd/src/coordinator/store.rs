@@ -182,6 +182,26 @@ fn reserve_for(c: &Connection, orb: OrbId, state: &OrbState) -> Result<()> {
     Ok(())
 }
 
+/// Records what an orb is as its move, or an agent that is ahead of this database, says.
+pub fn observe(
+    c: &Connection,
+    orb: OrbId,
+    state: &OrbState,
+    generation: u64,
+    at_ms: u64,
+) -> Result<()> {
+    let obs = VersionedObservation {
+        state: state.clone(),
+        generation,
+        observed_at_unix_ms: at_ms,
+    };
+    c.execute(
+        "UPDATE orbs SET observation_json = ?2, observation_generation = ?3 WHERE id = ?1",
+        params![orb.to_string(), js(&obs), generation as i64],
+    )?;
+    reserve_for(c, orb, state)
+}
+
 /// Applies what the orb's host reports outside any command: only that an orb recorded
 /// as running has stopped (its VM died with the host, or while the agent was down), or
 /// that an orb recorded asleep has lost its memory checkpoint (its agent dropped it past

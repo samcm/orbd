@@ -77,6 +77,18 @@ pub enum Msg {
         lose_processes: bool,
         reply: super::moves::MoveReply,
     },
+    /// `orbd orb move --cancel`.
+    CancelMove {
+        amp_orb_id: AmpOrbId,
+        old_copy: bool,
+        reply: super::moves::MoveReply,
+    },
+    /// `orbd orb delete-copy`.
+    DeleteCopy {
+        amp_orb_id: AmpOrbId,
+        agent: AgentId,
+        reply: super::moves::MoveReply,
+    },
     HookFinished {
         hook: Hook,
         result: std::result::Result<(), String>,
@@ -107,10 +119,13 @@ pub struct Core {
     last_reconcile: HashMap<OperationId, Instant>,
     /// Orbs an idle reclaim was attempted for, and when (retried at most hourly).
     last_reclaim: HashMap<OrbId, Instant>,
-    policy: Policy,
+    pub(super) policy: Policy,
     ticks: u64,
     waker: Option<Waker>,
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
+    pub(super) strays: HashMap<OrbId, super::strays::Stray>,
+    /// How the moves are, for operators; renewed every second.
+    pub move_views: super::moves::Views,
 }
 
 /// Placement and lifecycle policy from the coordinator config.
@@ -156,6 +171,8 @@ impl Core {
         Self {
             waker: None,
             moves: HashMap::new(),
+            strays: HashMap::new(),
+            move_views: Default::default(),
             db,
             key,
             epoch,
@@ -258,6 +275,40 @@ impl Core {
                 // An error drops `reply`, which its caller sees.
                 if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
+                }
+            }
+            Msg::CancelMove {
+                amp_orb_id,
+                old_copy,
+                reply,
+            } => {
+                let r = match self.orb_named(&amp_orb_id).await {
+                    Ok(Ok(orb)) => self.cancel_move(orb, old_copy, reply).await,
+                    Ok(Err(status)) => {
+                        let _ = reply.send(Err(status));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "cancelling a move failed");
+                }
+            }
+            Msg::DeleteCopy {
+                amp_orb_id,
+                agent,
+                reply,
+            } => {
+                let r = match self.orb_named(&amp_orb_id).await {
+                    Ok(Ok(orb)) => self.delete_copy(orb, agent, reply).await,
+                    Ok(Err(status)) => {
+                        let _ = reply.send(Err(status));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "deleting a copy of an orb failed");
                 }
             }
             Msg::HookFinished { hook, result } => {
@@ -1731,6 +1782,8 @@ impl Core {
         orbs: Vec<(OrbId, u64, OrbState)>,
     ) -> Result<()> {
         for (orb, generation, state) in orbs {
+            self.copy_reported(&location, orb, generation, &state)
+                .await?;
             let (loc, st, now) = (location.clone(), state.clone(), unix_ms_now());
             let replaced = self
                 .db
@@ -2131,7 +2184,7 @@ impl Core {
         }
 
         // 4. Moves: repeat unanswered orders, give up what stalls.
-        self.tick_moves().await?;
+        self.tick_moves().await;
 
         // 5. Housekeeping and metrics.
         if self.ticks.is_multiple_of(600) {

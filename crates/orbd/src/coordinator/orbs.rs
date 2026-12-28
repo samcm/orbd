@@ -32,6 +32,7 @@ pub struct OrbsService {
     pub(super) policy: Policy,
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
+    pub(super) moves: super::moves::Views,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -180,23 +181,41 @@ impl Orbs for OrbsService {
             return Err(Status::invalid_argument("which agent to move it to?"));
         }
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        self.core
-            .send(Msg::MoveOrb {
-                amp_orb_id,
-                to: crate::model::AgentId::new(r.to_agent),
-                lose_processes: r.lose_processes,
-                reply,
-            })
-            .await
-            .map_err(|_| Status::unavailable("coordinator is shutting down"))?;
-        let message = answer.await.map_err(|_| {
-            Status::unknown(
-                "the coordinator stopped or failed before the move finished: it gives the move \
-                 up, or finishes it if the orb had arrived (`orbd orb show` says where it is)",
-            )
-        })??;
-        Ok(Response::new(pb::MoveOrbResponse { message }))
+        self.ask(|reply| Msg::MoveOrb {
+            amp_orb_id,
+            to: crate::model::AgentId::new(r.to_agent),
+            lose_processes: r.lose_processes,
+            reply,
+        })
+        .await
+    }
+
+    async fn cancel_move(
+        &self,
+        request: Request<pb::CancelMoveRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::CancelMove {
+            amp_orb_id,
+            old_copy: r.old_copy,
+            reply,
+        })
+        .await
+    }
+
+    async fn delete_copy(
+        &self,
+        request: Request<pb::DeleteCopyRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::DeleteCopy {
+            amp_orb_id,
+            agent: crate::model::AgentId::new(r.agent_id),
+            reply,
+        })
+        .await
     }
 }
 
@@ -579,6 +598,12 @@ impl OrbsService {
                     .get(&orb.id)
                     .map(|left| *left == DeleteLeft::Finish),
                 moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
+                r#move: self
+                    .moves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&orb.id)
+                    .cloned(),
             });
         }
         out
@@ -622,6 +647,25 @@ impl OrbsService {
                 }
             },
         }
+    }
+
+    /// Sends the core a request about a move and waits for its answer.
+    async fn ask(
+        &self,
+        msg: impl FnOnce(super::moves::MoveReply) -> Msg,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.core
+            .send(msg(reply))
+            .await
+            .map_err(|_| Status::unavailable("coordinator is shutting down"))?;
+        let message = answer.await.map_err(|_| {
+            Status::unknown(
+                "the coordinator stopped or failed meanwhile: it gives a move up, or finishes \
+                 it if the orb had arrived (`orbd orb show` says where it is)",
+            )
+        })??;
+        Ok(Response::new(pb::MoveOrbResponse { message }))
     }
 
     /// The Amp id of the orb named exactly by `query` (see [`resolve_exact`]).

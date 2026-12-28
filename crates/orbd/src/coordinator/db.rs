@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS moves (
         ('fencing', 'copying', 'committed', 'releasing', 'aborting')),
     -- The orb's observation before the move, for the way back.
     observation_json TEXT NOT NULL,
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    -- The orb's last command at the commit: more since, and it was used at the target.
+    generation INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
@@ -201,6 +203,9 @@ impl Db {
         migrate(&mut conn, path, schema, version)?;
         let tx = conn.transaction()?;
         tx.execute_batch(always)?;
+        if !always.is_empty() && tx.prepare("SELECT generation FROM moves").is_err() {
+            tx.execute_batch("ALTER TABLE moves ADD COLUMN generation INTEGER")?;
+        }
         tx.commit()?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
