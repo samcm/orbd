@@ -32,6 +32,7 @@ struct Transfer {
     rx: Option<mpsc::Receiver<Part>>,
     cancel: CancellationToken,
     bytes: Arc<AtomicU64>,
+    parts: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -59,6 +60,7 @@ impl Transfers {
                 rx: Some(rx),
                 cancel: CancellationToken::new(),
                 bytes: Arc::default(),
+                parts: Arc::default(),
             },
         );
     }
@@ -70,11 +72,12 @@ impl Transfers {
         }
     }
 
-    /// Bytes passed on so far.
-    pub fn bytes(&self, id: MoveId) -> Option<u64> {
-        self.lock()
-            .get(&id)
-            .map(|t| t.bytes.load(Ordering::Relaxed))
+    /// Bytes, and parts, passed on so far.
+    pub fn progress(&self, id: MoveId) -> Option<(u64, u64)> {
+        self.lock().get(&id).map(|t| {
+            let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            (get(&t.bytes), get(&t.parts))
+        })
     }
 
     /// `agent` sends: returns once the target has taken everything, or it cannot.
@@ -88,14 +91,14 @@ impl Transfers {
             .map_err(|_| Status::deadline_exceeded("no data"))??
             .ok_or_else(|| Status::invalid_argument("no data"))?;
         let id = MoveId::parse(&first.move_id).map_err(|_| not_yours())?;
-        let (tx, cancel, bytes) = {
+        let (tx, cancel, bytes, parts) = {
             let mut all = self.lock();
             let t = all
                 .get_mut(&id)
                 .filter(|t| t.source == *agent)
                 .ok_or_else(not_yours)?;
             let tx = t.tx.take().ok_or_else(not_yours)?;
-            (tx, t.cancel.clone(), t.bytes.clone())
+            (tx, t.cancel.clone(), t.bytes.clone(), t.parts.clone())
         };
         let gone = || Status::aborted("the other agent stopped taking the orb");
         let pass = async {
@@ -108,7 +111,8 @@ impl Transfers {
                 };
                 tx.send(Ok(data)).await.map_err(|_| gone())?;
                 // An empty part says that the source reads on, through zeros.
-                bytes.fetch_add(len.max(1), Ordering::Relaxed);
+                bytes.fetch_add(len, Ordering::Relaxed);
+                parts.fetch_add(1, Ordering::Relaxed);
                 part = match from.message().await {
                     Ok(Some(p)) => p,
                     Ok(None) => return Ok(()),

@@ -551,6 +551,7 @@ async fn restore_files(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::AsyncReadExt;
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -576,17 +577,27 @@ async fn restore_files(
         let c = cancel.clone();
         let copy = tokio::task::spawn_blocking(move || unpack(from, output, disk_bytes, &c));
         // Both ends: zstd ends when its pipe closes, the copy when zstd does.
-        let (copied, out) = tokio::join!(copy, child.wait_with_output());
-        let out = out.map_err(|e| format!("zstd: {e}"))?;
+        // What it complains of is the archive's doing too: enough for a message, then its
+        // pipe closes.
+        let mut said = child.stderr.take().expect("piped").take(4096);
+        let mut err = Vec::new();
+        let (copied, _, out) = tokio::join!(
+            copy,
+            async {
+                let _ = said.read_to_end(&mut err).await;
+                drop(said);
+            },
+            child.wait()
+        );
+        let status = out.map_err(|e| format!("zstd: {e}"))?;
         let copied = copied.map_err(|e| e.to_string())?;
         if let Err(e) = &copied {
             return Err(e.to_string());
         }
-        if !out.status.success() {
+        if !status.success() {
             return Err(format!(
-                "zstd: {} {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                "zstd: {status} {}",
+                String::from_utf8_lossy(&err).trim()
             ));
         }
         let (t, d, c) = (tmp.to_owned(), dir.to_owned(), cancel.clone());

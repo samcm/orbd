@@ -58,18 +58,27 @@ const MAX_MOVES: usize = 4;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the source may take to fence, writing a sleep held in RAM included.
 const FENCE_TIMEOUT: Duration = Duration::from_secs(900);
-/// How long a copy may go without any data passing (at its end the target writes
+/// How long a copy may go without [`COPY_PARTS`] passing (at its end the target writes
 /// everything out and checks it).
 const COPY_STALLED: Duration = Duration::from_secs(300);
+/// Parts are of up to 1 MiB of data, or stand for 64 MiB of zeros.
+const COPY_PARTS: u64 = 16;
 /// An order without an answer, or answered with a failure, is repeated after this,
 /// doubling up to [`RESEND_MAX`].
 pub(super) const RESEND: Duration = Duration::from_secs(15);
 pub(super) const RESEND_MAX: Duration = Duration::from_secs(600);
 /// The same while a job waits for the answer.
 const RESEND_JOB: Duration = Duration::from_secs(3);
-/// The slowest a copy may be on the whole, besides [`COPY_STALLED`]: a source that sends
-/// just enough not to stall would hold the orb, and a slot, for good.
+/// The slowest a copy may be on the whole, besides [`COPY_STALLED`], for what it was
+/// expected to hold before its source said anything: one that sends just enough not to stall
+/// would hold the orb, and a slot, for good.
 const COPY_MIN_RATE: u64 = 256 << 10;
+
+/// The most a source may send of an orb last measured at `estimate`: it may have grown, and
+/// a filesystem that compresses counts less than is read.
+fn far_above(estimate: u64) -> u64 {
+    estimate.saturating_mul(4).saturating_add(4 * GIB)
+}
 /// Whoever asked for a move hears this long after the commit that it is only waiting.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
@@ -142,11 +151,17 @@ pub(super) struct Live {
     /// When this phase began.
     phase_since: Instant,
     bytes: u64,
-    /// The most bytes the copy has.
+    /// Parts passed when `since` was last set.
+    parts: u64,
+    /// The most bytes the copy has, as its source says.
     total: u64,
+    /// The same as last measured, before the move.
+    estimate: u64,
     /// The last order, when it went out, and how long to wait for its answer.
     sent: Option<Instant>,
     wait: Duration,
+    /// The order whose failure has made `wait` longer.
+    failed: Option<Instant>,
     error: Option<String>,
     /// Why it cannot go on.
     problem: Option<String>,
@@ -168,9 +183,12 @@ impl Live {
             since: Instant::now(),
             phase_since: Instant::now(),
             bytes: 0,
+            parts: 0,
             total: 0,
+            estimate: 0,
             sent: None,
             wait: RESEND,
+            failed: None,
             error: None,
             problem: None,
             reply,
@@ -205,6 +223,8 @@ struct Vetted {
     /// What the target will have to write, as last measured, and the room it needs besides.
     bytes: u64,
     spare: u64,
+    /// `bytes`, and memory not on disk yet.
+    estimate: u64,
 }
 
 fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
@@ -439,13 +459,9 @@ impl Core {
             true => used.allocated_bytes,
             false => used.allocated_bytes.saturating_sub(used.checkpoint_bytes),
         };
-        // An archive is unpacked before the orb boots, to about three times its size (the
-        // source says how much exactly once it is fenced).
-        let unpacked = if used.archived {
-            bytes.saturating_mul(3)
-        } else {
-            0
-        };
+        // An archive is unpacked before the orb boots. How much of the disk it fills only the
+        // source says, so there must be room for all of it.
+        let unpacked = if used.archived { need.disk_bytes } else { 0 };
         let spare = unpacked.saturating_add(self.wake_headroom(&orb));
         let held = self.pool_used(&cand, None).await?.held.disk_bytes;
         let room = cand.disk.map(|d| {
@@ -483,6 +499,10 @@ impl Core {
             memory,
             bytes,
             spare,
+            estimate: match memory {
+                true => bytes.saturating_add(need.memory_bytes),
+                false => bytes,
+            },
         }))
     }
 
@@ -580,7 +600,11 @@ impl Core {
         let recovered = self.moves.get(&m.id).is_none_or(|l| l.recovered);
         if let (Err(f), Some(l)) = (&r.result, self.moves.get_mut(&r.id)) {
             tracing::info!(move_id = %m.id, orb = %orb.id, host = %name(&from), step = ?r.step, error = %f.message, "a step of a move failed");
-            l.wait = (l.wait * 2).min(if l.urgent { RESEND_JOB } else { RESEND_MAX });
+            // Once, if it was sent twice (as each of two agents connected).
+            if l.failed != l.sent {
+                l.failed = l.sent;
+                l.wait = (l.wait * 2).min(if l.urgent { RESEND_JOB } else { RESEND_MAX });
+            }
             l.error = Some(format!("{}: {}", name(&from), f.message));
         }
         let (at_source, at_target) = (from == m.source, from == m.target);
@@ -740,6 +764,7 @@ impl Core {
             lose_processes: lose,
             busy: true,
             total: v.bytes,
+            estimate: v.estimate,
             ..Live::new(amp, v.target.clone(), reply)
         };
         self.moves.insert(id, live);
@@ -768,7 +793,7 @@ impl Core {
 
     async fn fenced(&mut self, m: MoveRow, orb: OrbRecord, f: Fenced) -> Result<()> {
         // A row without `Live` is one of another process, given up at the start.
-        let Some(memory) = self.moves.get(&m.id).map(|l| l.memory) else {
+        let Some((memory, estimate)) = self.moves.get(&m.id).map(|l| (l.memory, l.estimate)) else {
             return self.abort_move(&m, "the coordinator restarted").await;
         };
         let Some(backend) = self.backend_of(&m.source) else {
@@ -785,6 +810,19 @@ impl Core {
             );
             return self.abort_move(&m, &why).await;
         }
+        if f.bytes > far_above(estimate) {
+            let why = format!(
+                "{} says that it sends {}, far more than the {} last measured",
+                name(&m.source),
+                gib(f.bytes),
+                gib(estimate)
+            );
+            return self.abort_move(&m, &why).await;
+        }
+        let unpacked = match f.unpacked {
+            0 => 0,
+            n => n.max(size.disk_bytes),
+        };
         self.db
             .call(move |c| advance(c, id, Phase::Fencing, Phase::Copying))
             .await?;
@@ -805,7 +843,7 @@ impl Core {
             checkpoint: asleep_on(&orb.observation.state).filter(|_| memory),
             next_checkpoint: f.next_checkpoint,
             bytes: f.bytes,
-            spare: f.unpacked.saturating_add(self.wake_headroom(&orb)),
+            spare: unpacked.saturating_add(self.wake_headroom(&orb)),
             from: name(&m.source),
         };
         self.order(id, &orb, &m.target, MoveStep::Import(import));
@@ -1188,16 +1226,16 @@ impl Core {
     }
 
     async fn tick_move(&mut self, m: &MoveRow) -> Result<()> {
-        let bytes = self
+        let (bytes, parts) = self
             .backend_of(&m.source)
-            .map(|b| b.transfer_bytes(m.id))
-            .unwrap_or(0);
+            .map(|b| b.transfer_progress(m.id))
+            .unwrap_or_default();
         let Some(l) = self.moves.get_mut(&m.id) else {
             return Ok(()); // never: a row has one from its start, or this process's
         };
-        if bytes > l.bytes {
-            l.bytes = bytes;
-            l.since = Instant::now();
+        l.bytes = l.bytes.max(bytes);
+        if parts >= l.parts + COPY_PARTS {
+            (l.parts, l.since) = (parts, Instant::now());
         }
         if m.phase == Phase::Committed && l.phase_since.elapsed() > ANSWER_WITHIN {
             let (to, why) = (
@@ -1230,9 +1268,12 @@ impl Core {
                 return Ok(());
             }
         };
-        let all = limit + Duration::from_secs(l.total / COPY_MIN_RATE);
+        let all = limit + Duration::from_secs(l.estimate.saturating_add(GIB) / COPY_MIN_RATE);
         let why = if l.since.elapsed() > limit {
-            format!("nothing happened for {} s", limit.as_secs())
+            format!(
+                "nothing, or next to nothing, happened for {} s",
+                limit.as_secs()
+            )
         } else if m.phase == Phase::Copying && l.phase_since.elapsed() > all {
             format!("the copy did not end within {} s", all.as_secs())
         } else {
@@ -1679,6 +1720,15 @@ fn forget_move(c: &Connection, id: MoveId) -> Result<()> {
     Ok(())
 }
 
+/// A database put back from a backup is behind by less than this many commands for one orb.
+const MAX_BEHIND: u64 = 1 << 20;
+
+/// The last command an agent says it took for an orb, unless that is absurd: one near the
+/// largest number would leave none for the commands to come.
+pub(super) fn sane_generation(issued: u64, said: u64) -> Option<u64> {
+    (said <= issued.saturating_add(MAX_BEHIND)).then_some(said)
+}
+
 /// Records that `orb` is at `to`, whose last command for it was `generation`, in `state`:
 /// this database is older than the agents'. Commands sent from now on are newer than any
 /// that agent took. The state is left to an open command's outcome.
@@ -1694,6 +1744,8 @@ pub(super) fn adopt(
     let Some(rec) = store::get_orb(&tx, orb)? else {
         bail!("orb {orb} is gone");
     };
+    let issued = rec.last_issued_generation;
+    let generation = sane_generation(issued, generation).unwrap_or(issued);
     let open = store::open_command(&tx, orb)?.is_some();
     if rec.location != *to {
         if open {

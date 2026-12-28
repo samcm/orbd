@@ -38,8 +38,8 @@ pub static BASES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// Name of the file whose modification time records a base's last use.
 const LAST_USED: &str = "last_used";
 
-/// Deletes what earlier deletions of `orb` left in `trash` (its directory is renamed there
-/// first): a deletion is done only when no copy of the orb remains.
+/// Deletes what earlier deletions of `orb`, or of its checkpoints, left in `trash` (they are
+/// renamed there first): a deletion is done only when no copy of the orb remains.
 pub(crate) fn purge_trashed(trash: &Path, orb: OrbId) -> std::io::Result<()> {
     let prefix = format!("{orb}-");
     let entries = match std::fs::read_dir(trash) {
@@ -49,7 +49,14 @@ pub(crate) fn purge_trashed(trash: &Path, orb: OrbId) -> std::io::Result<()> {
     for e in entries {
         let e = e?;
         if e.file_name().to_string_lossy().starts_with(&prefix) {
-            fsutil::remove(&e.path())?;
+            match fsutil::remove(&e.path()) {
+                // Whoever put it there was deleting it too.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            if e.path().symlink_metadata().is_ok() {
+                fsutil::remove(&e.path())?;
+            }
         }
     }
     Ok(())

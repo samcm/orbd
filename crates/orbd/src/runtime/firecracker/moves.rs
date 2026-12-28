@@ -252,8 +252,9 @@ impl FirecrackerRuntime {
                     "the orb's archive is not of its disk".into(),
                 ));
             }
-            // It decides how much room is kept for restores here.
-            info.allocated_bytes = info.allocated_bytes.min(info.disk_bytes);
+            // How much room is kept for its restore here: what it says it fills of the disk
+            // is only the source's word.
+            info.allocated_bytes = info.disk_bytes;
             take(ARCHIVE, &to)?;
             write_json_atomic(&to.join(ARCHIVE_META), &info).map_err(io_err)?;
         }

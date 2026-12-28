@@ -844,8 +844,8 @@ impl ComputeBackend for FleetBackend {
         Ok(())
     }
 
-    fn transfer_bytes(&self, id: crate::model::MoveId) -> u64 {
-        self.inner.transfers.bytes(id).unwrap_or(0)
+    fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
+        self.inner.transfers.progress(id).unwrap_or_default()
     }
 
     fn close_transfer(&self, id: crate::model::MoveId) {

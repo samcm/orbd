@@ -181,7 +181,7 @@ pub struct Fenced {
     pub next_checkpoint: u64,
     /// The most bytes its export holds.
     pub bytes: u64,
-    /// What an archived disk in it takes once unpacked.
+    /// What an archived disk in it takes at most once unpacked.
     #[serde(default)]
     pub unpacked: u64,
 }

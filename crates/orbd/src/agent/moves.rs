@@ -571,7 +571,7 @@ async fn fence(sh: &Arc<Shared>, o: &MoveOrder, cancel: CancellationToken) -> An
         .export(orb, send.as_ref(), &ctx)
         .await
         .map_err(runtime_failure)?;
-    let unpacked = rt.archived(id).map_or(0, |a| a.allocated_bytes);
+    let unpacked = rt.archived(id).map_or(0, |a| a.disk_bytes);
     let bytes = tokio::task::spawn_blocking(move || bundle::data_bytes(&export.files))
         .await
         .map_err(failed)?

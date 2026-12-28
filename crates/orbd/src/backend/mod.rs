@@ -318,9 +318,9 @@ pub trait ComputeBackend: Send + Sync {
         Err(BackendError::Invalid("orbs cannot be moved here".into()))
     }
 
-    /// Bytes an open transfer has passed on.
-    fn transfer_bytes(&self, _id: crate::model::MoveId) -> u64 {
-        0
+    /// Bytes, and parts, an open transfer has passed on.
+    fn transfer_progress(&self, _id: crate::model::MoveId) -> (u64, u64) {
+        (0, 0)
     }
 
     /// Ends a transfer, finished or not. Idempotent.

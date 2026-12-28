@@ -125,7 +125,7 @@ pub(crate) fn is_data(part: &[u8]) -> bool {
 }
 
 /// How much is read without anything to send before the reader hears that it goes on.
-const QUIET: u64 = if cfg!(test) { 2 << 20 } else { 1 << 30 };
+const QUIET: u64 = if cfg!(test) { 2 << 20 } else { 64 << 20 };
 
 /// The most bytes the reader of an export of `files` will write.
 pub fn data_bytes(files: &[Source]) -> Result<u64> {
@@ -434,8 +434,10 @@ mod tests {
             },
         )
         .unwrap();
-        // The zeros that are allocated: read, and nothing of them sent.
-        assert_eq!(empty, 2, "says that it goes on");
+        // The zeros that are allocated: read, and nothing of them sent. Where the holes cannot
+        // be told, they are read too.
+        assert!(empty >= 2, "says that it goes on");
+        assert!(empty == 2 || cfg!(not(target_os = "linux")), "{empty}");
         all
     }
 
