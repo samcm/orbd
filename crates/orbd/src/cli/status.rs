@@ -209,6 +209,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   thread_checks_failing
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
+  orb_moved_itself    the coordinator moves an orb whose agent had no room to wake it, or
+                      did or tried to lately (`auto_move`)
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
   orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
@@ -310,6 +312,15 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     };
     for o in orbs {
         let (id, host) = (o.amp_orb_id.as_str(), o.host());
+        if let Some(a) = o
+            .auto_move
+            .as_ref()
+            .filter(|a| now.saturating_sub(a.began_unix_ms) < t.failure_window.as_millis() as u64)
+        {
+            let what = format!("{id}: automatic move {}", a.line(now));
+            let p = Problem::new(Severity::Info, "orb_moved_itself", what);
+            out.push(p.agent(host).orbs([id]));
+        }
         let Some(m) = &o.r#move else { continue };
         let old = m.phase.is_some() && m.age(now) > MOVE_TAKES_LONG;
         // An agent that restarts is back sooner.
@@ -923,6 +934,7 @@ mod tests {
             agent_id: Some(agent.into()),
             moving_to: None,
             r#move: None,
+            auto_move: None,
             backend_id: None,
             overflow_agent: false,
             orb_type: "4vcpu-8gb".into(),

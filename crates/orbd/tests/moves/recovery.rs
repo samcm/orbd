@@ -775,3 +775,29 @@ fn an_absurd_generation_does_not_stick() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
+
+/// What a target got is thrown away also when it says so while the move is being undone after
+/// a restart: before, it took no other move of the orb until it connected again.
+#[test]
+fn what_is_left_of_a_move_does_not_stop_the_next() {
+    let cut = "agent::move::damage=1*return(cut)";
+    let mut c = asleep_on_a(cut, "");
+    give_payload(&c, 5);
+    c.kill_coordinator();
+    c.start_coordinator("coordinator::move::aborting=return");
+    c.wait_connected(2);
+    let job = move_bg(&c, B);
+    c.wait_coordinator_crash(CRASH);
+    assert_ne!(job.join().unwrap().code, 0);
+    c.kill_agent(A);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_millis(500));
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    wait_until(Duration::from_secs(20), "the next move", || {
+        move_bg(&c, B).join().unwrap().code == 0
+    });
+    settle(&c, "next");
+    assert_eq!(holders(&c, c.orb_id("amp-1")), [B]);
+}

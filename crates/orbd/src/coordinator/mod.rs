@@ -8,9 +8,11 @@
 //! * `core` — the single actor owning admission, queueing, delivery and results.
 //! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
 //!   say something else than this database.
+//! * `auto_moves` — moving an orb by itself when its host has no room to wake it.
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
+mod auto_moves;
 mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;
@@ -202,9 +204,11 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .wake
             .clone()
             .map(|w| wake::Waker::start(w, core_tx.clone())),
-    );
+    )
+    .with_auto_moves(config.auto_move, config.auto_move_exclude.clone());
     core.recover().await.context("recovering commands")?;
     let moves = core.move_views.clone();
+    let auto_moves = core.auto_views();
 
     let threads = match &config.amp_api_token_file {
         Some(f) => Some(crate::amp::threads::spawn(
@@ -224,6 +228,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         policy,
         threads,
         moves,
+        auto_moves,
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

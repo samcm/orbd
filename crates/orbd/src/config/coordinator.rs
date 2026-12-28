@@ -27,7 +27,7 @@
 
 use super::{ConfigError, ResourcesConfig, load_yaml};
 use crate::model::{
-    AmpEndpointId, Arch, BackendId, BackendProfileId, CapabilityRequirements,
+    AgentId, AmpEndpointId, Arch, BackendId, BackendProfileId, CapabilityRequirements,
     CheckpointFailurePolicy, ExecutionTarget, NestedKvmRequirement, Offering, OfferingId,
     PausePolicy, RuntimeKind, SnapshotRequirement, SpecTemplate,
 };
@@ -96,6 +96,14 @@ pub struct CoordinatorConfig {
     /// image: its files and processes are gone and Amp runs setup again.
     #[serde(default = "default_idle_orb_ttl_days")]
     pub idle_orb_ttl_days: u64,
+    /// Whether a sleeping or stopped orb whose agent has no room to wake it is moved by
+    /// itself to one that has: `never` (the default), `keep_processes` (only where its
+    /// processes survive the move, or it has none), or `always`.
+    #[serde(default)]
+    pub auto_move: AutoMove,
+    /// Agents that no orb is moved to or from by itself.
+    #[serde(default)]
+    pub auto_move_exclude: Vec<AgentId>,
     /// Boat (boat.dev) sandboxes: offerings with `runtime: boat` (v1), or orb types of a
     /// Boat size that `prefer` allows on Boat (v2).
     pub boat: Option<BoatConfig>,
@@ -125,6 +133,16 @@ pub enum ConfigVersion {
     #[default]
     V1,
     V2,
+}
+
+/// `auto_move:` (see `coordinator::auto_moves`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoMove {
+    #[default]
+    Never,
+    KeepProcesses,
+    Always,
 }
 
 /// v2 `provider:`: one Amp orb provider with orb types.
@@ -1131,6 +1149,26 @@ mod tests {
                       provider: { token_file: /t/p, retired_token_files: [/t/p] }\n\
                       orb_types:\n  - { id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20 }\n";
         assert!(load_str(shared).unwrap_err().contains("/t/p is used twice"));
+    }
+
+    #[test]
+    fn orbs_move_by_themselves_only_if_told_to() {
+        let load = |more: &str| {
+            load_str(&format!(
+                "public_url: https://c.example:7443\n\
+                 offerings:\n  - id: fake-2vcpu-2gb\n    runtime: fake\n    \
+                 resources: {{ vcpus: 2, memory_mib: 2048, disk_gib: 4 }}\n{more}"
+            ))
+        };
+        assert_eq!(load("").unwrap().auto_move, AutoMove::Never);
+        let c = load("auto_move: keep_processes\nauto_move_exclude: [agent-2]\n").unwrap();
+        assert_eq!(c.auto_move, AutoMove::KeepProcesses);
+        assert_eq!(c.auto_move_exclude, [AgentId::new("agent-2")]);
+        assert_eq!(
+            load("auto_move: always\n").unwrap().auto_move,
+            AutoMove::Always
+        );
+        assert!(load("auto_move: sometimes\n").is_err());
     }
 
     #[test]

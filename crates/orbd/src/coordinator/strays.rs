@@ -618,6 +618,13 @@ impl Core {
         }
     }
 
+    /// Whether `at` still has part of `orb` by a move that was given up. It takes no other
+    /// move of the orb until that is thrown away, and only one of the two could be recorded.
+    pub(super) fn has_part(&self, orb: OrbId, at: &Location) -> bool {
+        let held = self.strays.get(&orb).and_then(|s| s.held.get(at));
+        held.is_some_and(|h| matches!(h.holding, Holding::Partial | Holding::Staged))
+    }
+
     /// Records that `at` may have part of a copy by the move `id`, to be thrown away.
     pub(super) fn note_stray(&mut self, orb: OrbId, at: &Location, id: MoveId, peer: String) {
         let s = self.strays.entry(orb).or_default();

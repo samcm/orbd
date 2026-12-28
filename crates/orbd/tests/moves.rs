@@ -6,6 +6,8 @@
 
 #[path = "moves/attack.rs"]
 mod attack;
+#[path = "moves/auto.rs"]
+mod auto;
 mod common;
 #[path = "moves/doubt.rs"]
 mod doubt;

@@ -12,7 +12,7 @@ use crate::backend::{
     Availability, BackendEvent, CancelRequest, CommandDelivery, CommandSecrets, ComputeBackend,
     OperationStatus, PlacementCandidate, PlacementRequest, ReconcileQuery,
 };
-use crate::config::coordinator::FLEET_BACKEND;
+use crate::config::coordinator::{AutoMove, FLEET_BACKEND};
 use crate::model::*;
 use crate::secrets::{PermittedGuestEnv, SecretKey};
 use anyhow::Result;
@@ -95,6 +95,11 @@ pub enum Msg {
         hook: Hook,
         result: std::result::Result<(), String>,
     },
+    /// How a move for want of room went (see `super::auto_moves`).
+    AutoMoved {
+        orb: OrbId,
+        result: std::result::Result<String, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +135,8 @@ pub struct Core {
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
+    /// Moves for want of room (`super::auto_moves`).
+    pub(super) auto: super::auto_moves::AutoMoves,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
 }
@@ -179,6 +186,7 @@ impl Core {
             moves: HashMap::new(),
             strays: HashMap::new(),
             unknown_orbs: HashSet::new(),
+            auto: Default::default(),
             move_views: Default::default(),
             db,
             key,
@@ -195,6 +203,15 @@ impl Core {
             policy,
             ticks: 0,
         }
+    }
+
+    pub fn with_auto_moves(mut self, when: AutoMove, exclude: Vec<AgentId>) -> Self {
+        self.auto = super::auto_moves::AutoMoves::new(when, exclude);
+        self
+    }
+
+    pub fn auto_views(&self) -> super::auto_moves::Views {
+        self.auto.views()
     }
 
     pub fn with_waker(mut self, waker: Option<Waker>) -> Self {
@@ -280,7 +297,10 @@ impl Core {
                 reply,
             } => {
                 // An error drops `reply`, which its caller sees.
-                if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
+                if let Err(err) = self
+                    .start_move(amp_orb_id, to, lose_processes, false, reply)
+                    .await
+                {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
                 }
             }
@@ -323,6 +343,11 @@ impl Core {
             Msg::HookFinished { hook, result } => {
                 if let Some(w) = &mut self.waker {
                     w.finished(hook, result);
+                }
+            }
+            Msg::AutoMoved { orb, result } => {
+                if let Err(err) = self.auto_moved(orb, result).await {
+                    tracing::error!(error = %format!("{err:#}"), "after an automatic move");
                 }
             }
         }
@@ -820,6 +845,15 @@ impl Core {
                 }
             }
         };
+        let planned = match &orb {
+            Some(o) if spawn && replaced.is_none() => {
+                match self.move_for_room(head, o, planned).await? {
+                    Some(p) => p,
+                    None => return Ok(Step::Waiting),
+                }
+            }
+            _ => planned,
+        };
         if replaced.is_some() {
             orb = None;
         }
@@ -843,6 +877,7 @@ impl Core {
         let (generation, orb_id) = (p.generation, p.orb_id);
         self.db.call(move |c| store::create_command(c, &p)).await?;
         crate::crash_point!("coordinator::command_committed");
+        self.auto.used(orb_id);
         if let Some(r) = snapshot_report {
             r.report(&head.amp_orb_id);
         }
@@ -1163,15 +1198,38 @@ impl Core {
             cand.location.backend_id().to_string(),
             cand.capacity_pool.clone(),
         );
-        self.db
+        let held = self.auto.held(&cand.location, exclude);
+        let mut used = self
+            .db
             .call(move |c| store::pool_used(c, &b, &p, exclude))
-            .await
+            .await?;
+        used.held = plus(used.held, held);
+        Ok(used)
+    }
+
+    /// What `orb`, at rest, lacks on its host `cand` to wake there. Checked net of what its
+    /// wake frees (`wake_demand`); once running it reserves its whole demand, that room being
+    /// then free space held for its next checkpoint.
+    pub(super) async fn wake_shortfalls(
+        &self,
+        backend: &Arc<dyn ComputeBackend>,
+        cand: &PlacementCandidate,
+        orb: &OrbRecord,
+        freed: Resources,
+    ) -> Result<Vec<(FailureCode, String)>> {
+        let release = backend.wake_releases(&orb.location).remove(&orb.id);
+        let state = &orb.observation.state;
+        let need = wake_demand(&self.policy, &orb.spec.template, state, release);
+        let mut used = self.pool_used(cand, Some(orb.id)).await?;
+        used.held.vcpus = used.held.vcpus.saturating_sub(freed.vcpus);
+        used.held.memory_bytes = used.held.memory_bytes.saturating_sub(freed.memory_bytes);
+        Ok(shortfalls(cand, &used, need))
     }
 
     /// What a running orb of `spec` reserves on its host. Disk is headroom, not the disk
     /// size: room to grow (at most to its size) plus, for memory-preserving sleep, its
     /// next memory checkpoint. What it has already written is in the host's free space.
-    fn demand(&self, spec: &SpecTemplate) -> Resources {
+    pub(super) fn demand(&self, spec: &SpecTemplate) -> Resources {
         demand(&self.policy, spec)
     }
 
@@ -1273,14 +1331,9 @@ impl Core {
                     let running =
                         matches!(orb.observation.state.last_known(), StableOrbState::Running);
                     if !running {
-                        // Checked net of what its wake frees (`wake_demand`); once
-                        // running it reserves its whole demand, that room being then
-                        // free space held for its next checkpoint.
-                        let release = backend.wake_releases(&orb.location).remove(&orb.id);
-                        let need =
-                            wake_demand(&self.policy, template, &orb.observation.state, release);
-                        let used = self.pool_used(&cand, Some(orb.id)).await?;
-                        let short = shortfalls(&cand, &used, need);
+                        let short = self
+                            .wake_shortfalls(&backend, &cand, orb, Resources::default())
+                            .await?;
                         if let Some(first) = short.first() {
                             return Ok(Err(refuse(
                                 first.0,
@@ -1543,12 +1596,12 @@ impl Core {
     }
 
     /// The room `cand` keeps for waking the orbs recently asleep or stopped on it (they
-    /// wake nowhere else unless an operator moves them): what the largest of their wakes needs, resource by
+    /// wake nowhere else unless they are moved): what the largest of their wakes needs, resource by
     /// resource ([`wake_demand`], with what the host reports each wake frees), computed
     /// by the database. Not for orbs being deleted, faulted, retired, asleep longer than
     /// [`WAKE_ROOM_RECENT`], or archived (their agent already keeps the largest archived
     /// disk's restore out of the free space it reports).
-    async fn wake_room(
+    pub(super) async fn wake_room(
         &self,
         backend: &Arc<dyn ComputeBackend>,
         cand: &PlacementCandidate,
@@ -2001,6 +2054,7 @@ impl Core {
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
+                self.auto.spawn_ended(&cmd, &orb, &outcome);
                 self.last_submit.remove(&key.operation_id);
                 self.last_cancel.remove(&key.operation_id);
                 self.last_reconcile.remove(&key.operation_id);
@@ -2649,7 +2703,7 @@ fn same_host(a: &Location, b: &Location) -> bool {
 /// them would keep new orbs off their hosts for as long as they are kept.
 pub(super) const WAKE_ROOM_RECENT: Duration = Duration::from_secs(24 * 3600);
 
-fn plus(a: Resources, b: Resources) -> Resources {
+pub(super) fn plus(a: Resources, b: Resources) -> Resources {
     Resources {
         vcpus: a.vcpus.saturating_add(b.vcpus),
         memory_bytes: a.memory_bytes.saturating_add(b.memory_bytes),
@@ -2679,8 +2733,8 @@ pub(super) struct Fit {
 ///    was created.
 /// 2. Not a host to avoid (one that refused this orb): only among hosts of the same
 ///    kind, so a refusal never moves an orb onto an overflow host.
-/// 3. One that still leaves room to wake its own orbs: they cannot wake anywhere else,
-///    while a new orb can go anywhere. Ahead of the project snapshot: missing it costs a
+/// 3. One that still leaves room to wake its own orbs: they wake elsewhere only once
+///    moved, if at all, while a new orb can go anywhere. Ahead of the project snapshot: missing it costs a
 ///    new orb a slower first boot; a host filled up for it leaves its sleeping orbs
 ///    unable to wake.
 /// 4. One holding the project snapshot the orb names (`wants_snapshot`).
@@ -2902,7 +2956,7 @@ fn refused_for_good(u: &store::Unstarted) -> Option<String> {
     }
 }
 
-fn describe(short: &[(FailureCode, String)]) -> String {
+pub(super) fn describe(short: &[(FailureCode, String)]) -> String {
     short
         .iter()
         .map(|(_, s)| s.as_str())

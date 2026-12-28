@@ -33,7 +33,8 @@
 //! away.
 //!
 //! [`Core::start_move`] is the whole interface: the `orbd orb move` command calls it, and
-//! anything else that wants an orb elsewhere can.
+//! anything else that wants an orb elsewhere can (`super::auto_moves`, which also has a job
+//! wait for the copy while the source has no room to wake the orb).
 //!
 //! Crash points: `coordinator::move::fencing`, `::copying`, `::staged`, `::committed`,
 //! `::activated`, `::aborting`, `::ending`.
@@ -53,7 +54,7 @@ use tokio::sync::oneshot;
 use tonic::Status as GrpcStatus;
 
 /// Moves checking, fencing or copying at once: their data all passes through here.
-const MAX_MOVES: usize = 4;
+pub(super) const MAX_MOVES: usize = 4;
 /// How long the target may take to say whether it would take an orb.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the source may take to fence, writing a sleep held in RAM included.
@@ -148,6 +149,8 @@ pub(super) struct Live {
     memory: bool,
     /// It may be left behind if it cannot.
     lose_processes: bool,
+    /// For a job that waits for it (`super::auto_moves`).
+    for_room: bool,
     /// Still asking the target: there is no row yet.
     checking: bool,
     /// Checking, fencing or copying: it takes one of [`MAX_MOVES`].
@@ -191,6 +194,7 @@ impl Live {
             target,
             memory: false,
             lose_processes: false,
+            for_room: false,
             checking: false,
             busy: false,
             recovered: false,
@@ -234,15 +238,15 @@ pub(super) fn name(l: &Location) -> String {
 }
 
 /// Everything a move needs, checked.
-struct Vetted {
+pub(super) struct Vetted {
     orb: OrbRecord,
     target: Location,
-    memory: bool,
+    pub memory: bool,
     /// What the target will have to write, as last measured, and the room it needs besides.
     bytes: u64,
     spare: u64,
     /// `bytes`, and memory not on disk yet.
-    estimate: u64,
+    pub estimate: u64,
 }
 
 fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
@@ -257,15 +261,17 @@ fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
 impl Core {
     /// Moves one orb to the agent `to`, answering `reply` once it is there, was refused,
     /// or stays where it is. `lose_processes`: also without its memory checkpoint, if the
-    /// target cannot restore it.
+    /// target cannot restore it. `for_room`: for a job of the orb that waits for the move.
     pub(super) async fn start_move(
         &mut self,
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
+        for_room: bool,
         reply: MoveReply,
     ) -> Result<()> {
-        let v = match self.vet_move(&amp_orb_id, &to, lose_processes).await? {
+        let v = self.vet_move(&amp_orb_id, &to, lose_processes, for_room);
+        let v = match v.await? {
             Ok(v) => v,
             Err(status) => {
                 let _ = reply.send(Err(status));
@@ -276,6 +282,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             lose_processes,
+            for_room,
             checking: true,
             busy: true,
             ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
@@ -292,11 +299,12 @@ impl Core {
 
     /// Checks everything the coordinator can see. Changes nothing; asked before the
     /// target is and again once it agreed.
-    async fn vet_move(
+    pub(super) async fn vet_move(
         &self,
         amp_orb_id: &AmpOrbId,
         to: &AgentId,
         lose_processes: bool,
+        for_room: bool,
     ) -> Result<std::result::Result<Vetted, GrpcStatus>> {
         let no = |m: String| Ok(Err(GrpcStatus::failed_precondition(m)));
         let endpoints = self.endpoints();
@@ -310,7 +318,7 @@ impl Core {
                         continue;
                     };
                     let busy = store::open_command(c, o.id)?.is_some()
-                        || !store::queued_for(c, ep.as_str(), id.as_str())?.is_empty();
+                        || !for_room && !store::queued_for(c, ep.as_str(), id.as_str())?.is_empty();
                     let deleting = store::is_tombstoned(c, o.id)?;
                     let moving = holding_move(c, o.id)?;
                     out.push((o, busy, deleting, moving));
@@ -388,6 +396,12 @@ impl Core {
             bail!("backend {backend_id} not configured");
         };
         let template = &orb.spec.template;
+        if self.has_part(orb.id, &target) {
+            return Ok(Err(GrpcStatus::unavailable(format!(
+                "{to} is still throwing away what it got of the orb in an earlier move: try again \
+                 in a moment"
+            ))));
+        }
         let runtime = match &template.target {
             ExecutionTarget::Fleet { runtime } => runtime.as_str(),
             ExecutionTarget::Provider { .. } => "provider",
@@ -478,7 +492,7 @@ impl Core {
         // source says, so there must be room for all of it.
         let unpacked = if used.archived { need.disk_bytes } else { 0 };
         let spare = unpacked.saturating_add(self.wake_headroom(&orb));
-        let held = self.pool_used(&cand, None).await?.held.disk_bytes;
+        let held = self.pool_used(&cand, Some(orb.id)).await?.held.disk_bytes;
         let room = cand.disk.map(|d| {
             let limit = cap.disk_bytes.saturating_sub(d.allocated_bytes);
             d.free_bytes
@@ -528,7 +542,7 @@ impl Core {
 
     /// Moves that send data through here, or are about to. Later phases send none, and can
     /// wait long for an agent that is away.
-    fn moves_in_flight(&self) -> usize {
+    pub(super) fn moves_in_flight(&self) -> usize {
         self.moves.values().filter(|l| l.busy).count()
     }
 
@@ -718,6 +732,17 @@ impl Core {
                 self.stray_reported(from, r).await
             }
             // Of another part it had in moving the orb, or what it says as it connects.
+            // What it got goes once the source has the orb again. After a restart this is all
+            // that says so, and it is said once, when the agent connects.
+            (Phase::Aborting, MoveStepKind::Query, Ok(_)) if at_target => {
+                if let Some(h) = r.held
+                    && matches!(h.holding, Holding::Partial | Holding::Staged)
+                {
+                    self.note_stray(orb.id, &from, m.id, h.peer);
+                    self.resolve_stray(orb.id).await?;
+                }
+                Ok(())
+            }
             (_, MoveStepKind::Query, Ok(_)) => Ok(()),
             (Phase::Fencing, MoveStepKind::Fence, Ok(f)) if at_source && !recovered => {
                 self.fenced(m, orb, f).await
@@ -820,10 +845,10 @@ impl Core {
             self.answer(r.id, Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
         }
-        let (amp, lose) = (l.amp_orb_id.clone(), l.lose_processes);
+        let (amp, lose, for_room) = (l.amp_orb_id.clone(), l.lose_processes, l.for_room);
         // Not counted against itself.
         let reply = self.moves.remove(&r.id).and_then(|l| l.reply);
-        let v = match self.vet_move(&amp, &to, lose).await? {
+        let v = match self.vet_move(&amp, &to, lose, for_room).await? {
             Ok(v) => v,
             Err(status) => {
                 if let Some(reply) = reply {
@@ -836,6 +861,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             lose_processes: lose,
+            for_room,
             busy: true,
             total: v.bytes,
             estimate: v.estimate,
@@ -1525,6 +1551,7 @@ impl Core {
             Phase::Fencing | Phase::Copying
                 if self.moves.get(&m.id).is_some_and(|l| !l.recovered) =>
             {
+                self.auto.cancelled(orb.id, true);
                 self.abort_move(&m, "an operator cancelled the move")
                     .await?;
                 Ok(format!("cancelled; the orb stays on {from}"))
@@ -1669,6 +1696,7 @@ impl Core {
             && !self.silent(&m, &orb, old_copy)
         {
             if let Some(reply) = b.reply {
+                self.auto.cancelled(orb.id, true);
                 let status = GrpcStatus::aborted("an operator cancelled the move");
                 self.answer(id, Err(status));
                 if let Some(l) = self.moves.get_mut(&id) {
@@ -1693,6 +1721,9 @@ impl Core {
                 let _ = reply.send(Err(GrpcStatus::failed_precondition(m)));
             }
             return Ok(());
+        }
+        if b.old_copy.is_some() {
+            self.auto.cancelled(orb.id, true);
         }
         match (m.phase, b.old_copy) {
             (Phase::Fencing | Phase::Copying, _) => self.abort_move(&m, &b.why).await?,
@@ -1838,6 +1869,9 @@ impl Core {
             // Of an earlier process: its target says first that it has nothing.
             Phase::Fencing | Phase::Copying if recovered => &m.target,
             Phase::Fencing | Phase::Copying => {
+                if let Some(step) = self.job_while_copying(head, &orb, &m).await? {
+                    return Ok(Some(step));
+                }
                 let what = "cancelling a move of the orb to another host";
                 self.send_progress(head.invocation_id, what.into());
                 Box::pin(self.abort_move(&m, "a job for it arrived")).await?;
@@ -1884,7 +1918,7 @@ impl Core {
         self.refuse_moving(head, &orb, why).await.map(Some)
     }
 
-    fn send_progress(&mut self, to: InvocationId, message: String) {
+    pub(super) fn send_progress(&mut self, to: InvocationId, message: String) {
         let progress = pb::DispatchProgress {
             operation_id: String::new(),
             phase: "moving".into(),

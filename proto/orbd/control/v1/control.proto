@@ -953,6 +953,9 @@ message OrbInfo {
   string moving_to = 23;
   // A move of the orb that is not finished, or what one left behind. Unset: neither.
   optional OrbMove move = 24;
+  // The coordinator moves it, or moved it lately (since it started, at most a day ago),
+  // without being told to.
+  optional AutoMove auto_move = 25;
 }
 
 message OrbMove {
@@ -973,6 +976,18 @@ message OrbMove {
   string problem = 9;
   // What other agents than the orb's have of it.
   repeated OrbCopy copies = 10;
+}
+
+message AutoMove {
+  string from = 1;
+  string to = 2;
+  // Why it could not wake at `from`.
+  string reason = 3;
+  uint64 began_unix_ms = 4;
+  // moving, moved, or failed.
+  string state = 5;
+  // Why it failed.
+  string error = 6;
 }
 
 message OrbCopy {

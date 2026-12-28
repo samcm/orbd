@@ -34,6 +34,9 @@ pub struct OrbJson {
     pub moving_to: Option<String>,
     /// An unfinished move of it, or what one left behind.
     pub r#move: Option<MoveJson>,
+    /// The coordinator moves it, or did in the last day (and since it started), because its
+    /// agent had no room to wake it (`auto_move`).
+    pub auto_move: Option<AutoMoveJson>,
     /// Backend of an orb outside the agent fleet (e.g. boat).
     pub backend_id: Option<String>,
     pub overflow_agent: bool,
@@ -181,6 +184,7 @@ impl OrbJson {
             agent_id: some(&o.agent_id),
             moving_to: some(&o.moving_to),
             r#move: o.r#move.as_ref().map(MoveJson::from_pb),
+            auto_move: o.auto_move.as_ref().map(AutoMoveJson::from_pb),
             backend_id: some(&o.backend_id),
             overflow_agent: o.overflow_agent,
             orb_type: o.offering_id.clone(),
@@ -592,6 +596,9 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
             kv("copy", format!("{}: {}", c.agent_id, c.what));
         }
     }
+    if let Some(a) = &o.auto_move {
+        kv("auto move", a.line(now));
+    }
     kv(
         "type",
         format!(
@@ -752,7 +759,7 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     }
     if o.blocked_by_room() {
         h.push(format!(
-            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
+            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs; with `auto_move` its thread's next message does that), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
             gib(o.memory_bytes)
         ));
     }
@@ -877,6 +884,45 @@ pub struct MoveJson {
     pub problem: Option<String>,
     /// What other agents than the orb's have of it. The orb is where `agent_id` says.
     pub copies: Vec<CopyJson>,
+}
+
+/// A move the coordinator began by itself (see `coordinator::auto_moves`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoMoveJson {
+    /// moving, moved or failed.
+    pub state: String,
+    pub from: String,
+    pub to: String,
+    /// What `from` lacked to wake the orb.
+    pub reason: String,
+    pub began_unix_ms: u64,
+    pub error: Option<String>,
+}
+
+impl AutoMoveJson {
+    fn from_pb(a: &pb::AutoMove) -> Self {
+        Self {
+            state: a.state.clone(),
+            from: a.from.clone(),
+            to: a.to.clone(),
+            reason: a.reason.clone(),
+            began_unix_ms: a.began_unix_ms,
+            error: some(&a.error),
+        }
+    }
+
+    pub fn line(&self, now: u64) -> String {
+        let (from, to) = (&self.from, &self.to);
+        let how = match self.state.as_str() {
+            "moving" => format!("moving from {from} to {to}"),
+            "moved" => format!("from {from} to {to}"),
+            _ => format!("tried from {from} to {to}"),
+        };
+        let ago = age(now.saturating_sub(self.began_unix_ms));
+        let error = self.error.iter().map(|e| format!("; it failed: {e}"));
+        let error: String = error.collect();
+        format!("{how}, begun {ago} ago, for: {}{error}", self.reason)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

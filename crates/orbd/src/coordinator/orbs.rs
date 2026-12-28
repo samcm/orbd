@@ -33,6 +33,7 @@ pub struct OrbsService {
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
+    pub(super) auto_moves: super::auto_moves::Views,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -612,6 +613,12 @@ impl OrbsService {
                 moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
                 r#move: self
                     .moves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&orb.id)
+                    .cloned(),
+                auto_move: self
+                    .auto_moves
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&orb.id)

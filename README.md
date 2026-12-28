@@ -298,19 +298,20 @@ A new orb goes to the agent with the most room that fits it: the most of whichev
 memory (capacity less running orbs) and its disk (free space less the reserve and running
 orbs' headroom) is scarcer, each as a share of the agent's own. Memory alone would send
 every new orb to the agent with the most free memory however full its disk, and orbs
-move between agents only when told to (`orbd orb move`). An agent started with
+move between agents only when told to (`orbd orb move`) or when one has no room to wake them
+and `auto_move` is set (below). An agent started with
 `ORBD_OVERFLOW=true`, e.g. on a laptop or a workstation that is not always on, gets one only
 when no other agent fits it, since an orb stays on its agent and cannot wake while that
 host is off. `orbd agent list` marks such agents `(overflow)`.
 
-Orbs asleep or stopped on an agent can wake only there, so a new orb, which can go
-anywhere, prefers an agent that still has room to wake the largest of the orbs that went
-to sleep or stopped there in the last 24 hours (their vCPUs, memory and disk headroom,
-each the most any of them needs; not archived, faulted or being deleted ones) once it
-takes the new orb, ranked by the room it has beyond that; only when no agent does is it
-placed without that room. This comes before the project snapshot (a new orb that misses
-its snapshot boots slower; one that fills an agent leaves that agent's sleeping orbs
-unable to wake).
+Orbs asleep or stopped on an agent can wake only there, unless they are moved, so a new orb,
+which can go anywhere, prefers an agent that still has room to wake the largest of the orbs
+that went to sleep or stopped there in the last 24 hours (their vCPUs, memory and disk
+headroom, each the most any of them needs; not archived, faulted or being deleted ones) once
+it takes the new orb, ranked by the room it has beyond that; only when no agent does is it
+placed without that room. This comes before the project snapshot (a new orb that misses its
+snapshot boots slower; one that fills an agent leaves that agent's sleeping orbs unable to
+wake).
 
 An orb whose first spawn was refused before anything was created (its agent said
 nothing of it exists there) is not tied to that agent. Its next spawn places it anew like
@@ -496,11 +497,12 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   failure of either agent, the coordinator or the network before then leaves the orb where
   it was; after then the move is finished as soon as they are back.
 - A job from Amp for the orb cancels a move that is still copying, and the orb wakes where
-  it was. In the short moment after the copy, the job waits and the orb wakes on its new
-  agent. Two waits are longer: a sleep held in RAM that is just being written to disk wakes
-  when that is done, and after a restart of the coordinator during a copy the orb waits until
-  its other agent has thrown away what it got. If that agent is gone for good, `--cancel
-  --old-copy` (below) ends the wait.
+  it was (with `auto_move`, below, not while its agent has no room to wake it). In the short
+  moment after the copy, the job waits and the orb wakes on its new agent. Two waits are
+  longer: a sleep held in RAM that is just being written to disk wakes when that is done,
+  and after a restart of the coordinator during a copy the orb waits until its other agent
+  has thrown away what it got. If that agent is gone for good, `--cancel --old-copy` (below)
+  ends the wait.
 - The data goes through the coordinator, compressed, over connections of its own, at idle
   CPU and I/O priority and at most `ORBD_MOVE_MIB_S` per agent (default 80, two thirds of a
   1 Gb/s link; 0: no limit): about a minute per 5 GB of data that does not compress. A copy
@@ -580,7 +582,48 @@ and before you remove an agent: each says what it has as it connects.
   and `orbd orb list` show none) and delete copies. An older agent does not know which copies
   it set aside.
 
-orbd never moves an orb by itself.
+**Automatic moves.** With `auto_move` in `orbd.yaml`, a sleeping or stopped orb that gets
+a message while its agent has no room to wake it (memory, vCPUs or disk) is moved to an agent
+that has, as `orbd orb move` does it, and wakes there. The message waits for it. orbd moves
+an orb by itself for no other reason.
+
+```yaml
+auto_move: keep_processes    # never (default), keep_processes or always
+auto_move_exclude: [agent-2] # no orb is moved to or from these by itself
+```
+
+- `keep_processes` moves an orb only where nothing is lost: one that sleeps with its processes in
+  memory goes only to an agent that can restore them. With `always` it also goes to
+  others, if there is none that can, and boots from its disk there: **its running processes
+  are lost** without anyone being asked.
+- It is off by default because it sends an orb's files, memory and secrets to other hosts (see
+  *Trust* above), and an upgrade should not begin to do that. Where you trust all agents alike,
+  `keep_processes` is a good choice.
+- The orb goes to an agent that is connected, not marked overflow or excluded, and can take it
+  (the rules of `orbd orb move`) with room to run it; rather to one that keeps its processes,
+  then to one that keeps room to wake its own sleeping orbs, then to the one with the most
+  room. That room is kept for the orb until it wakes there.
+- Waiting is better than moving when room is about to come: a pause or delete under way on
+  the agent that makes enough of it is waited for up to 30 seconds, and a copy is given up, and
+  the orb wakes where it was, if its agent has room again and there is a message for the orb.
+- A message can wait about 4 minutes. If the copy is expected to take longer (by the orb's size
+  on disk and the speed of earlier moves; 64 MiB/s before there were any), the message is refused
+  at once and says when to send it again. The copy goes on without it, so the next message
+  finds the orb where it can run. A copy expected to take over 30 minutes is not begun. Other
+  messages for the orb wait, or are refused, in the same way, also while an operator's move
+  copies it off a full agent.
+- At most 2 orbs are moved by themselves at a time; others wait up to a minute for their
+  turn. An orb that was moved by itself stays for 10 minutes, and so does one whose move an
+  operator cancelled. An agent to which a move failed (twice, if within seconds) is not
+  tried again for that orb for as long, and at most 3 moves of an orb are begun in that
+  time. A restart of the coordinator forgets this.
+- If the orb is not moved, the message is refused as without the setting, and says why for each
+  agent. An orb whose agent itself refuses it for want of room, though the coordinator found
+  some, is moved at the next message within 5 minutes. A wake that its agent has begun is not
+  moved, and hosts that are asleep (`wake:`) are not woken to take orbs.
+- `orbd status` (`orb_moved_itself`) and `orbd orb show` say which orbs were moved, where and
+  why, the coordinator logs it, and `orbd_auto_moves_total{result}` counts moves `begun`, and
+  how they ended: `moved`, `failed` or `cancelled`; and messages refused with the orb `not_moved`.
 
 Amp never deletes project snapshots either: it reuses one for at most 72 hours, then
 names a new one. Amp takes each new snapshot from an orb that may itself have started
