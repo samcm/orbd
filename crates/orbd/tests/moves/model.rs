@@ -269,8 +269,14 @@ impl World {
             restore(&self.c, "coordinator", &old);
             self.c.start_coordinator("");
         }
-        // The source is back alone, or first.
+        // The source may be back alone: it must not run the orb.
         if self.r.below(2) == 0 {
+            let target = 1 - source;
+            self.log.push(format!("stop {}", AGENTS[target]));
+            self.c.kill_agent(AGENTS[target]);
+            self.up[target] = false;
+        }
+        if self.r.below(3) > 0 {
             self.c.start_agent(&from, "");
             self.up[source] = true;
             self.job("spawn");
