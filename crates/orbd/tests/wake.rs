@@ -70,6 +70,30 @@ fn sleeps_when_idle_and_wakes_for_a_spawn() {
     );
 }
 
+/// Nor does one run while an orb that ran is on its way and is still to be woken.
+#[test]
+fn hosts_stay_awake_for_a_running_orbs_move() {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    let sleep = format!(
+        "  sleep_command: [sh, -c, \"echo sleep >> {}\"]\n  sleep_after_idle_secs: 2\n",
+        c.root().join("hooks.log").display()
+    );
+    let log = with_wake(&c, &sleep, false);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    // It is refused twice, with 5 s after each.
+    c.start_agent("agent-b", "agent::admit=2*return");
+    c.wait_connected(2);
+    let j = c.admin(&["orb", "move", "amp-1", "--to", "agent-b", "--running"]);
+    assert_ok(&j, "move");
+    wait_until(Duration::from_secs(60), "the orb to run", || {
+        c.fake_orb("agent-b", "amp-1").running
+    });
+    assert_eq!(hooks(&log), "");
+}
+
 #[test]
 fn spawn_fails_when_no_agent_connects_after_the_wake() {
     let mut c = Cluster::new(&["agent-a"], 2);

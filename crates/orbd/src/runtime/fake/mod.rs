@@ -267,6 +267,9 @@ impl Runtime for FakeRuntime {
             return Err(RuntimeError::Unsupported(super::EGRESS_REFUSED.into()));
         }
         delay("fake::start::delay", ctx).await?;
+        fail::fail_point!("fake::start::incompatible", |a| Err(
+            RuntimeError::CheckpointIncompatible(injected(a))
+        ));
         fail::fail_point!("fake::start", |a| Err(RuntimeError::Other(injected(a))));
         self.update(orb.id, |st| {
             if st.running {
@@ -318,6 +321,10 @@ impl Runtime for FakeRuntime {
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         check_ctx(ctx)?;
         delay("fake::checkpoint_and_stop::delay", ctx).await?;
+        // The guest runs on, as after any save that does not come to its end.
+        fail::fail_point!("fake::checkpoint_and_stop::late", |_| Err(
+            RuntimeError::DeadlineExceeded
+        ));
         fail::fail_point!("fake::checkpoint_and_stop", |a| Err(
             RuntimeError::CheckpointFailed(injected(a))
         ));

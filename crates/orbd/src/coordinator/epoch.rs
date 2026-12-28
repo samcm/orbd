@@ -60,6 +60,11 @@ pub fn bump(c: &mut Connection, now: u64) -> Result<u64> {
             tx.execute("DELETE FROM epochs", [])?;
             tx.execute("INSERT INTO epochs(epoch) VALUES (?1)", [last])?;
         }
+        // Nor does one that knows no such moves pass them on (`super::running`).
+        tx.execute(
+            "UPDATE running_moves SET epoch = ?1 WHERE epoch = ?2",
+            [next, last],
+        )?;
     }
     set(&tx, "controller_epoch", next)?;
     tx.execute("INSERT INTO epochs(epoch) VALUES (?1)", [next])?;

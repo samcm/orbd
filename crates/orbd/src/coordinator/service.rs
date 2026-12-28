@@ -114,6 +114,7 @@ impl DispatchService {
                 }
                 ReqAction::Pause {
                     snapshot_id: p.project_snapshot_id.filter(|s| !s.is_empty()),
+                    keep_running: false,
                 }
             }
             Some(pb::dispatch_request::Action::Delete(_)) => ReqAction::Delete,

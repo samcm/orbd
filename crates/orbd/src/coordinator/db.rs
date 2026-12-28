@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS running_moves (
     disk_bytes INTEGER NOT NULL,
     -- The invocation id of its last job of this move's.
     job TEXT NOT NULL,
+    -- The orb's last command, as long as nobody but this move gave it one.
+    generation INTEGER NOT NULL,
+    -- Of the coordinator that wrote it, or came right after that one (`super::epoch`).
+    epoch INTEGER NOT NULL,
     created_ms INTEGER NOT NULL,
     phase_ms INTEGER NOT NULL
 );

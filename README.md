@@ -522,16 +522,22 @@ agent, e.g. off one that has no room to wake it, and returns once it is there. W
 puts the orb to sleep, moves it with its memory and wakes it on the new agent. Its processes
 stand still all that time, minutes for a big orb, and then go on; connections it had open to
 elsewhere are likely to be gone. No processes are ever lost to it: it is refused, with the orb
-still running, if the new agent could not restore its memory, has no room to run it, or the
-orb's type does not keep its memory in a pause. Both agents need an orbd that has `--running`.
+still running, if the new agent could not restore its memory or has no room to run it, if the
+old one has no room to write its memory to disk, or if the orb's type does not keep its memory
+in a pause. If its memory then cannot be written after all, or not within four minutes, it runs
+on where it is. Both agents need an orbd that has `--running`.
 
 - If the move fails or is given up (`--cancel`) before it is committed, the orb wakes where it
-  was. After that it wakes on the new agent. Room to run it is kept on both until then.
+  was. After that it wakes on the new agent. Room to run it is kept on both until then; once
+  the move is given up, only on the old one.
 - A message for the orb meanwhile wakes it, by the same rules as above: where it was while the
   copy still runs, which ends the move, else on its new agent. If Amp pauses the orb meanwhile,
   it stays asleep.
 - A coordinator that restarts before the copy is committed gives the move up and wakes the orb.
-- A wake that fails is tried again for 30 minutes. After that, or if the memory turns out not
+  It does not if an orbd without `--running` ran in between, or if the orb's agent says that the
+  orb had other commands since (a restored database): Amp may have paused it.
+- A wake that fails is tried again for 30 minutes, not counting time in which the coordinator was
+  down, and at least once with the orb's agent connected. After that, or if the memory turns out not
   to be restorable, the orb stays asleep or stopped until its next message, and the log says so
   (`orbd_running_moves_total{result="not_woken"}`).
 - Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for

@@ -18,7 +18,7 @@ mod recovery;
 #[path = "moves/running.rs"]
 mod running;
 use common::*;
-use orbd::model::OrbId;
+use orbd::model::{InvocationId, OrbId};
 use orbd::runtime::fake::{load_orb_state, payload_file};
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;

@@ -17,6 +17,9 @@
 //! A job of anyone else's takes over, and the row goes: a spawn wakes the orb by itself, and
 //! whoever pauses or deletes it does not want it to run ([`superseded`], [`Core::let_sleep`]).
 //!
+//! Nor is it woken if someone else may have decided about it unseen: an orbd that knows no such
+//! moves ran in between, or the orb had other commands ([`drop_stale`]).
+//!
 //! The orb is only ever woken from its memory. If that is lost, it stays stopped until its next
 //! spawn: a booted guest needs what only Amp's spawn brings.
 //!
@@ -37,8 +40,16 @@ use tonic::Status as GrpcStatus;
 /// A wake that is refused, or fails, is tried again after this, doubling up to [`RETRY_MAX`].
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// After this the orb is left asleep, to wake with its next message.
+/// After this, of which its host was there for one try at least, the orb is left asleep, to
+/// wake with its next message.
 const GIVE_UP: Duration = Duration::from_secs(30 * 60);
+/// Feature `failpoints`: `coordinator::running::give_up=return(MS)` gives up sooner.
+fn give_up() -> Duration {
+    fail::fail_point!("coordinator::running::give_up", |ms| Duration::from_millis(
+        ms.and_then(|v| v.parse().ok()).unwrap_or(0)
+    ));
+    GIVE_UP
+}
 /// Whoever asked hears how the move went this long after it, though the orb does not run yet.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
@@ -72,6 +83,7 @@ pub(super) struct RunningRow {
     job: Option<InvocationId>,
     created_ms: u64,
     phase_ms: u64,
+    generation: u64,
 }
 
 /// What this process knows of it besides the row.
@@ -85,11 +97,14 @@ pub(super) struct Running {
     outcome: Option<Answer>,
     /// When that came.
     since: Instant,
-    /// When it was last tried to wake it, and how long to wait before the next time.
+    /// When it was last tried to wake it, since its host is there, and how long to wait before
+    /// the next time.
     tried: Option<Instant>,
     wait: Duration,
     error: Option<String>,
     reply: Option<MoveReply>,
+    /// When this process began to look after it.
+    began: Instant,
 }
 
 type Answer = std::result::Result<String, GrpcStatus>;
@@ -107,6 +122,7 @@ impl Running {
             wait: RETRY,
             error: None,
             reply,
+            began: Instant::now(),
         }
     }
 
@@ -117,6 +133,14 @@ impl Running {
 
     fn set(&mut self, outcome: Answer) {
         (self.outcome, self.moving, self.since) = (Some(outcome), None, Instant::now());
+    }
+
+    /// It will not be moved, for `why`: said to whoever asked once it runs again, or if that
+    /// takes long.
+    fn stay(&mut self, at: &str, why: &str) {
+        self.stay = Some(why.into());
+        let m = format!("the orb stays on {at}: {why}");
+        self.set(Err(GrpcStatus::aborted(m)));
     }
 
     /// Takes the move's answer, if it has come.
@@ -135,7 +159,8 @@ impl Running {
         let Some(reply) = self.reply.take() else {
             return;
         };
-        let _ = reply.send(match self.outcome.take() {
+        // Kept: it tells a move that is over from one that can be cancelled.
+        let _ = reply.send(match self.outcome.clone() {
             Some(Ok(m)) => Ok(format!("{m}{then}")),
             Some(Err(s)) => Err(GrpcStatus::new(s.code(), format!("{}{then}", s.message()))),
             None => Err(GrpcStatus::aborted(format!("the orb was not moved{then}"))),
@@ -194,18 +219,23 @@ impl Core {
             job: Some(job),
             created_ms: now,
             phase_ms: now,
+            generation: orb.last_issued_generation,
         };
+        let epoch = self.epoch;
         let backend = orb.location.backend_id().clone();
         let room = super::core::demand(&self.policy, &orb.spec.template);
         self.db
-            .call(move |c| insert(c, &row, &backend, room))
+            .call(move |c| insert(c, &row, &backend, room, epoch))
             .await?;
         self.running
             .insert(orb.id, Running::new(amp_orb_id, to.clone(), reply));
         crate::crash_point!("coordinator::running::recorded");
         tracing::info!(orb = %orb.id, from = %name(&orb.location), to = %to, "putting a running orb to sleep to move it");
         let (action, by) = (
-            ReqAction::Pause { snapshot_id: None },
+            ReqAction::Pause {
+                snapshot_id: None,
+                keep_running: true,
+            },
             store::by_operator(orb.id),
         );
         self.queue_job(job, &orb, action, by, now, None).await
@@ -213,11 +243,28 @@ impl Core {
 
     /// After a restart. Nobody waits for the moves of the last process any more.
     pub(super) async fn recover_running(&mut self) -> Result<()> {
+        let epoch = self.epoch;
+        let dropped = self.db.call(move |c| drop_stale(c, epoch)).await?;
+        if dropped > 0 {
+            tracing::warn!(
+                orbs = dropped,
+                "an orbd that cannot move running orbs ran in between: the orbs it found asleep on the way stay so until their next message"
+            );
+        }
         for r in self.db.call(|c| all(c)).await? {
             tracing::info!(orb = %r.orb, phase = r.phase.as_str(), "an orb ran before it was to be moved: it is woken again");
             let mut live = Running::new(AmpOrbId::new(String::new()), AgentId::new(r.to), None);
             live.stay = Some("the coordinator restarted".into());
             self.running.insert(r.orb, live);
+            self.stays_put(r.orb).await?;
+        }
+        Ok(())
+    }
+
+    /// `orb` will not go to the target any more, unless it did already: no room is kept there.
+    pub(super) async fn stays_put(&mut self, orb: OrbId) -> Result<()> {
+        if self.running.contains_key(&orb) {
+            self.db.call(move |c| keep_one(c, orb)).await?;
         }
         Ok(())
     }
@@ -292,15 +339,25 @@ impl Core {
         let Some(orb) = orb.filter(|_| !tomb) else {
             return self.end_running(&row, "; it was deleted").await;
         };
+        if row.generation != orb.last_issued_generation {
+            return self.outdated(id).await;
+        }
         let checking = self
             .moves
             .values()
             .any(|l| l.checking && l.amp_orb_id == live.amp_orb_id);
+        let failed = job.filter(|r| r.status != Status::Succeeded);
         if busy || holds || checking {
             live.answer_late();
+            // Its host went away while it put the orb to sleep, and says how that went when it
+            // is back. It is too late to move it then.
+            if let (Phase::Pausing, None, Some(f)) = (row.phase, &live.stay, failed) {
+                let why = format!("it was not put to sleep in time ({})", f.message);
+                live.stay(&name(&orb.location), &why);
+                self.stays_put(id).await?;
+            }
             return Ok(false);
         }
-        let failed = job.filter(|r| r.status != Status::Succeeded);
         match (&orb.observation.state, row.phase) {
             (
                 OrbState::Known {
@@ -348,12 +405,11 @@ impl Core {
                 },
                 Phase::Pausing | Phase::Moving,
             ) => {
-                if live.outcome.is_none() {
-                    let why = live.stay.as_deref().unwrap_or("the move did not begin");
-                    let m = format!("the orb stays on {}: {why}", name(&orb.location));
-                    live.set(Err(GrpcStatus::aborted(m)));
-                }
                 let at = name(&orb.location);
+                if live.outcome.is_none() {
+                    let why = live.stay.take();
+                    live.stay(&at, why.as_deref().unwrap_or("the move did not begin"));
+                }
                 self.db
                     .call(move |c| enter(c, id, Phase::Waking, Some(&at)))
                     .await?;
@@ -405,6 +461,9 @@ impl Core {
             failed.as_ref().and_then(code),
             Some(FailureCode::CheckpointIncompatible | FailureCode::UnsupportedCapability)
         );
+        if failed.as_ref().and_then(code) == Some(FailureCode::StaleGeneration) {
+            return self.outdated(orb.id).await;
+        }
         if let Some(f) = failed {
             live.error = Some(f.message);
         }
@@ -413,7 +472,13 @@ impl Core {
         } else if !host.connected {
             live.error = Some(format!("{at} is not connected"));
         }
-        let late = unix_ms_now().saturating_sub(row.phase_ms) > GIVE_UP.as_millis() as u64;
+        let able = host.connected && host.support.as_ref().is_some_and(|s| s.resume);
+        if !host.connected {
+            (live.tried, live.wait) = (None, RETRY);
+        }
+        let waited = Duration::from_millis(unix_ms_now().saturating_sub(row.phase_ms));
+        let tried = host.connected && !held && (live.tried.is_some() || !able);
+        let late = tried && waited.min(live.began.elapsed()) > give_up();
         if hopeless || late {
             let why = live.error.clone().unwrap_or_default();
             tracing::error!(orb = %orb.id, host = %at, error = %why, "an orb that ran before it was to be moved could not be woken");
@@ -424,8 +489,7 @@ impl Core {
             return self.end_running(row, &then).await;
         }
         live.answer_late();
-        let able = host.connected && host.support.is_some_and(|s| s.resume) && !held;
-        if !able || live.tried.is_some_and(|t| t.elapsed() < live.wait) {
+        if !able || held || live.tried.is_some_and(|t| t.elapsed() < live.wait) {
             return Ok(false);
         }
         if live.tried.replace(Instant::now()).is_some() {
@@ -437,6 +501,14 @@ impl Core {
         self.queue_job(job, orb, ReqAction::Resume, by, unix_ms_now(), None)
             .await?;
         crate::crash_point!("coordinator::running::queued");
+        Ok(true)
+    }
+
+    /// Its agent took other commands for the orb since: this database was put back. What they
+    /// left it as is as it should be.
+    async fn outdated(&mut self, id: OrbId) -> Result<bool> {
+        tracing::warn!(orb = %id, "an orb that ran before it was to be moved has had other commands since: it is not woken");
+        self.db.call(move |c| delete(c, id)).await?;
         Ok(true)
     }
 
@@ -452,17 +524,20 @@ impl Core {
     }
 
     /// `orbd orb move --cancel` before the move itself has begun: what to say.
-    pub(super) fn cancel_running(&mut self, orb: &OrbRecord) -> Option<String> {
-        let live = self.running.get_mut(&orb.id)?;
+    pub(super) async fn cancel_running(&mut self, orb: &OrbRecord) -> Result<Option<String>> {
         // Once moved, or given up already, there is nothing left to cancel.
-        if live.stay.is_some() || live.outcome.is_some() {
-            return None;
-        }
-        live.stay = Some("an operator cancelled the move".into());
+        let to_go = |l: &&mut Running| l.stay.is_none() && l.outcome.is_none();
+        let Some(live) = self.running.get_mut(&orb.id).filter(to_go) else {
+            return Ok(None);
+        };
+        let from = name(&orb.location);
+        live.stay(&from, "an operator cancelled the move");
         let amp = live.amp_orb_id.clone();
         self.end_check(&amp, GrpcStatus::aborted("an operator cancelled the move"));
-        let from = name(&orb.location);
-        Some(format!("cancelled; the orb stays on {from} and runs on"))
+        self.stays_put(orb.id).await?;
+        Ok(Some(format!(
+            "cancelled; the orb stays on {from} and runs on"
+        )))
     }
 
     /// Someone else's pause `job` found the orb asleep: it is not woken after its move.
@@ -473,7 +548,7 @@ impl Core {
 
 // --- store ---------------------------------------------------------------------------
 
-const COLS: &str = "orb_id, phase, from_pool, to_pool, job, created_ms, phase_ms";
+const COLS: &str = "orb_id, phase, from_pool, to_pool, job, created_ms, phase_ms, generation";
 
 fn row(r: &Row) -> rusqlite::Result<RunningRow> {
     let bad = |i: usize, e: String| {
@@ -492,6 +567,7 @@ fn row(r: &Row) -> rusqlite::Result<RunningRow> {
         job: InvocationId::parse(&r.get::<_, String>(4)?).ok(),
         created_ms: r.get::<_, i64>(5)? as u64,
         phase_ms: r.get::<_, i64>(6)? as u64,
+        generation: r.get::<_, i64>(7)? as u64,
     })
 }
 
@@ -505,11 +581,17 @@ fn get(c: &Connection, orb: OrbId) -> Result<Option<RunningRow>> {
     Ok(c.query_row(&sql, [orb.to_string()], row).optional()?)
 }
 
-fn insert(c: &Connection, r: &RunningRow, backend: &BackendId, room: Resources) -> Result<()> {
+fn insert(
+    c: &Connection,
+    r: &RunningRow,
+    backend: &BackendId,
+    room: Resources,
+    epoch: u64,
+) -> Result<()> {
     c.execute(
         "INSERT INTO running_moves(orb_id, phase, backend_id, from_pool, to_pool, vcpus,
-            memory_bytes, disk_bytes, job, created_ms, phase_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            memory_bytes, disk_bytes, job, created_ms, phase_ms, generation, epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             r.orb.to_string(),
             r.phase.as_str(),
@@ -522,8 +604,32 @@ fn insert(c: &Connection, r: &RunningRow, backend: &BackendId, room: Resources) 
             r.job.map(|j| j.to_string()).unwrap_or_default(),
             r.created_ms as i64,
             r.phase_ms as i64,
+            r.generation as i64,
+            epoch as i64,
         ],
     )?;
+    Ok(())
+}
+
+/// Drops the rows that an orbd without this table was started over. It wakes no orb for them,
+/// and a pause of Amp's, which finds the orb asleep, leaves no trace.
+fn drop_stale(c: &Connection, epoch: u64) -> Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM running_moves WHERE epoch <> ?1",
+        [epoch as i64],
+    )?)
+}
+
+/// Room is kept only where the orb is, unless it is on its way for good.
+fn keep_one(c: &Connection, orb: OrbId) -> Result<()> {
+    let committed = super::moves::holding_move(c, orb)?
+        .is_some_and(|m| m.phase == super::moves::Phase::Committed);
+    if let Some(o) = store::get_orb(c, orb)?.filter(|_| !committed) {
+        c.execute(
+            "UPDATE running_moves SET from_pool = ?2, to_pool = ?2 WHERE orb_id = ?1",
+            params![orb.to_string(), name(&o.location)],
+        )?;
+    }
     Ok(())
 }
 
@@ -554,8 +660,23 @@ fn delete(c: &Connection, orb: OrbId) -> Result<()> {
     Ok(())
 }
 
+/// `job` gives the orb its command `generation`.
+pub(super) fn commanded(
+    c: &Connection,
+    orb: OrbId,
+    job: InvocationId,
+    generation: u64,
+) -> Result<()> {
+    superseded(c, orb, job)?;
+    c.execute(
+        "UPDATE running_moves SET generation = ?2 WHERE orb_id = ?1",
+        params![orb.to_string(), generation as i64],
+    )?;
+    Ok(())
+}
+
 /// `job` is about to decide what the orb does: unless it is the move's own, that is over.
-pub(super) fn superseded(c: &Connection, orb: OrbId, job: InvocationId) -> Result<()> {
+fn superseded(c: &Connection, orb: OrbId, job: InvocationId) -> Result<()> {
     c.execute(
         "DELETE FROM running_moves WHERE orb_id = ?1 AND job <> ?2",
         params![orb.to_string(), job.to_string()],
@@ -587,6 +708,7 @@ mod tests {
             job: Some(job),
             created_ms: 1,
             phase_ms: 1,
+            generation: 1,
         };
         let reserved = |pool: &str, kind: &str| {
             let size = if kind == "running" {
@@ -614,7 +736,7 @@ mod tests {
             (u.held == room, u.running, u.orbs)
         };
         reserved("a", "running");
-        insert(&c, &row, &BackendId::new("fleet"), room).unwrap();
+        insert(&c, &row, &BackendId::new("fleet"), room, 1).unwrap();
         assert_eq!((held("a"), held("b")), ((true, 1, 1), (true, 0, 0)));
         reserved("a", "stopped");
         enter(&c, orb, Phase::Moving, None).unwrap();

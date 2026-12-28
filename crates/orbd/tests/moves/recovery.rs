@@ -775,3 +775,19 @@ fn an_absurd_generation_does_not_stick() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
+
+/// A target that comes back with a copy while the source has yet to take the orb back says so
+/// once. The copy goes all the same.
+#[test]
+fn a_target_back_during_an_abort_deletes_its_copy() {
+    let mut c = asleep_on_a(
+        "agent::move::unfenced=1*sleep(4000)",
+        "agent::move::staged=return",
+    );
+    let job = move_bg(&c, B);
+    c.wait_agent_crash(B, CRASH);
+    c.start_agent(B, "");
+    assert_eq!(job.join().unwrap().code, 1);
+    settle(&c, "back");
+    assert_only_on(&c, A, true, None, "back");
+}

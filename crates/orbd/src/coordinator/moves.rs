@@ -81,6 +81,8 @@ const COPY_MIN_RATE: u64 = 256 << 10;
 fn far_above(estimate: u64) -> u64 {
     estimate.saturating_mul(4).saturating_add(4 * GIB)
 }
+/// What runtimes want free besides an orb's memory to write that to disk.
+const SAVE_MARGIN: u64 = 256 << 20;
 /// Whoever asked for a move hears this long after the commit that it is only waiting.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
@@ -505,6 +507,29 @@ impl Core {
                  processes, pause it (`orbd orb pause`) and pass --lose-processes"
             ));
         }
+        if running {
+            // It would only go to sleep to find that out, and wake again.
+            let here = PlacementRequest {
+                target: template.target.clone(),
+                resources: template.resources,
+                existing: Some(orb.location.clone()),
+                project_snapshot: None,
+            };
+            let disk = self
+                .candidates(&backend, here)
+                .await
+                .and_then(|v| v.into_iter().find(|c| c.location == orb.location))
+                .and_then(|c| c.disk);
+            let save = need.memory_bytes.saturating_add(SAVE_MARGIN);
+            if let Some(d) = disk.filter(|d| d.free_bytes < save) {
+                return no(format!(
+                    "{from} has no room to write the orb's memory to its disk: that takes up to \
+                     {}, {} are free",
+                    gib(save),
+                    gib(d.free_bytes)
+                ));
+            }
+        }
         let used = self.pool_used(&cand, Some(orb.id)).await?;
         if runs {
             // Its disk is looked at below, with what is sent.
@@ -777,6 +802,19 @@ impl Core {
                 let r = MoveReport {
                     result: Ok(Fenced::default()),
                     held: Some(h),
+                    ..r
+                };
+                self.stray_reported(from, r).await
+            }
+            // It connects again and says what is left there, which goes. Not said twice.
+            (Phase::Aborting, MoveStepKind::Query, Ok(_))
+                if at_target
+                    && r.held.as_ref().is_some_and(|h| {
+                        matches!(h.holding, Holding::Partial | Holding::Staged)
+                    }) =>
+            {
+                let r = MoveReport {
+                    result: Ok(Fenced::default()),
                     ..r
                 };
                 self.stray_reported(from, r).await
@@ -1106,6 +1144,7 @@ impl Core {
             .call(move |c| advance(c, id, phase, Phase::Aborting))
             .await?;
         crate::crash_point!("coordinator::move::aborting");
+        self.stays_put(m.orb).await?;
         metrics::counter!("orbd_moves_total", "result" => "aborted").increment(1);
         tracing::warn!(move_id = %id, orb = %m.orb, reason = %why, "move given up; the orb stays on its host");
         if let Some(b) = self.backend_of(&m.source) {
@@ -1137,6 +1176,7 @@ impl Core {
         metrics::counter!("orbd_moves_total", "result" => "reverted").increment(1);
         let id = m.id;
         self.db.call(move |c| revert(c, id, false)).await?;
+        self.stays_put(m.orb).await?;
         let mut cancelled = false;
         if let Some(l) = self.moves.get_mut(&id) {
             l.enter();
@@ -1589,7 +1629,7 @@ impl Core {
         let id = orb.id;
         let rows = self.db.call(move |c| moves_of(c, id)).await?;
         if !rows.iter().any(|m| m.phase.holds())
-            && let Some(said) = self.cancel_running(&orb)
+            && let Some(said) = self.cancel_running(&orb).await?
         {
             let _ = reply.send(Ok(said));
             return Ok(());
@@ -1878,7 +1918,13 @@ impl Core {
     /// mind. See the module docs.
     pub(super) async fn job_while_moving(&mut self, head: &Req) -> Result<Option<Step>> {
         // The orb is stopped: a plain pause has nothing to do.
-        if matches!(head.action, ReqAction::Pause { snapshot_id: None }) {
+        if matches!(
+            head.action,
+            ReqAction::Pause {
+                snapshot_id: None,
+                ..
+            }
+        ) {
             return Ok(None);
         }
         let (ep, aid) = (head.amp_endpoint.clone(), head.amp_orb_id.clone());

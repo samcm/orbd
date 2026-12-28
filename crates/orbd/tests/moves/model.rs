@@ -102,6 +102,13 @@ impl World {
                 "{after}: old data runs on {on}\n{}",
                 self.log.join("\n")
             );
+            let s = load_orb_state(&state_dir(&self.c, on), self.id).unwrap();
+            assert_eq!(
+                s.map(|s| s.counters.boots),
+                Some(1),
+                "{after}: its memory was lost on {on}\n{}",
+                self.log.join("\n")
+            );
         }
     }
 

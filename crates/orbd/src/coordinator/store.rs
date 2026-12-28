@@ -1076,7 +1076,7 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
             bail!("orb generation changed concurrently");
         }
         // Any other job than its own takes over from a running orb's move.
-        super::running::superseded(&tx, p.orb_id, p.invocation_id)?;
+        super::running::commanded(&tx, p.orb_id, p.invocation_id, p.generation)?;
     }
     tx.execute(
         "INSERT INTO commands(operation_id, orb_id, generation, action_json, command_digest,

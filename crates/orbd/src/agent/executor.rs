@@ -728,6 +728,7 @@ impl Run {
         match &self.receipt.command.action {
             Action::Pause {
                 publish_snapshot: Some(_),
+                ..
             } => SnapshotDisposition::NotPublished { reason: why.into() },
             _ => SnapshotDisposition::NotRequested,
         }
@@ -774,7 +775,11 @@ impl Run {
 
     /// Best-effort cleanup after cancellation/deadline, bounded by the cleanup deadline.
     async fn cleanup(&self) {
-        let Action::Pause { .. } = self.receipt.command.action else {
+        let Action::Pause {
+            keep_running: false,
+            ..
+        } = self.receipt.command.action
+        else {
             return;
         };
         let PausePolicy::MemoryPreserving {
@@ -803,7 +808,9 @@ impl Run {
         match self.receipt.command.action.clone() {
             Action::Spawn => self.spawn().await,
             Action::Resume => self.resume().await,
-            Action::Pause { publish_snapshot } => self.pause(publish_snapshot).await,
+            Action::Pause {
+                publish_snapshot, ..
+            } => self.pause(publish_snapshot).await,
             Action::Delete => self.delete().await,
         }
     }
@@ -1002,6 +1009,11 @@ impl Run {
     /// not stopping, and the host would still fit another orb of this size without
     /// writing one (so admissions rarely wait on a write).
     fn may_hold(&self) -> Option<super::hold::Reservation<'_>> {
+        // A move writes the memory to disk at once anyway, and only now can the orb still run
+        // on if that fails.
+        if self.keeps_running() {
+            return None;
+        }
         // A pause that publishes a project snapshot holds too: the disk is copied from
         // the paused VM (see `clone_disk`).
         if self.sh.config.agent.sleep_hold.is_none()
@@ -1458,6 +1470,17 @@ impl Run {
         Ok(fin)
     }
 
+    /// Whether this pause must not cost the orb its processes.
+    fn keeps_running(&self) -> bool {
+        matches!(
+            self.receipt.command.action,
+            Action::Pause {
+                keep_running: true,
+                ..
+            }
+        )
+    }
+
     async fn stop_running(&mut self) -> Result<Finished, Flow> {
         let orb_id = self.orb().id;
         let op = self.receipt.operation_id;
@@ -1475,6 +1498,10 @@ impl Run {
                 ))
             }
             PausePolicy::MemoryPreserving { on_failure } => {
+                let on_failure = match self.keeps_running() {
+                    true => CheckpointFailurePolicy::KeepRunning,
+                    false => on_failure,
+                };
                 if self.progress.checkpoint_failed.is_none() {
                     let generation = match self.progress.pause {
                         Some(PausePlan::Checkpoint { generation }) => generation,

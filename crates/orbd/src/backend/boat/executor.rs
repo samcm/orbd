@@ -690,7 +690,8 @@ impl Executor {
         let publish = matches!(
             r.command.action,
             Action::Pause {
-                publish_snapshot: Some(_)
+                publish_snapshot: Some(_),
+                ..
             }
         );
         let snapshot = if publish {

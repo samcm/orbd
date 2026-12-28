@@ -485,9 +485,14 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let now = unix_ms_now();
     let work = now.saturating_add(d.work_remaining_ms);
     let cleanup = now.saturating_add(d.cleanup_remaining_ms).max(work);
-    let sealed_env = sh
-        .key
-        .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes());
+    // Nothing for a resume, so that an orbd without it, to which its receipt is a spawn, does
+    // not open it: it would start the orb without its environment.
+    let sealed_env = match p.command.action {
+        crate::model::Action::Resume => Vec::new(),
+        _ => sh
+            .key
+            .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes()),
+    };
     let new = NewReceipt {
         command: p.command,
         orb: p.orb,
@@ -778,6 +783,11 @@ mod tests {
             refused_by_policy(&off, &caps(true), &spawn(&kvm).action, &kvm),
             Some(crate::runtime::NESTED_KVM_REFUSED)
         );
+        // Nor woken after a move.
+        assert_eq!(
+            refused_by_policy(&off, &caps(true), &Action::Resume, &kvm),
+            Some(crate::runtime::NESTED_KVM_REFUSED)
+        );
         assert!(
             refused_by_policy(&off, &caps(true), &spawn(&preserved).action, &preserved).is_some()
         );
@@ -793,6 +803,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             assert_eq!(
@@ -826,6 +837,10 @@ mod tests {
             Some(crate::runtime::EGRESS_REFUSED)
         );
         assert_eq!(
+            refused_by_policy(&agent, &caps(false), &Action::Resume, &restricted),
+            Some(crate::runtime::EGRESS_REFUSED)
+        );
+        assert_eq!(
             refused_by_policy(&agent, &caps(true), &spawn.action, &restricted),
             None
         );
@@ -833,6 +848,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             let c = command(&restricted, action);

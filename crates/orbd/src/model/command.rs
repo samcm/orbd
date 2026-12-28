@@ -51,6 +51,9 @@ pub enum Action {
     Resume,
     Pause {
         publish_snapshot: Option<ProjectSnapshotKey>,
+        /// If its memory cannot be saved the orb runs on, whatever its pause policy says: it
+        /// is put to sleep only to be moved.
+        keep_running: bool,
     },
     Delete,
 }
@@ -77,6 +80,8 @@ enum StoredAction {
     },
     Pause {
         publish_snapshot: Option<ProjectSnapshotKey>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_running: bool,
     },
     Delete,
 }
@@ -86,7 +91,13 @@ impl From<StoredAction> for Action {
         match a {
             StoredAction::Spawn { resume: false } => Self::Spawn,
             StoredAction::Spawn { resume: true } => Self::Resume,
-            StoredAction::Pause { publish_snapshot } => Self::Pause { publish_snapshot },
+            StoredAction::Pause {
+                publish_snapshot,
+                keep_running,
+            } => Self::Pause {
+                publish_snapshot,
+                keep_running,
+            },
             StoredAction::Delete => Self::Delete,
         }
     }
@@ -97,7 +108,13 @@ impl From<Action> for StoredAction {
         match a {
             Action::Spawn => Self::Spawn { resume: false },
             Action::Resume => Self::Spawn { resume: true },
-            Action::Pause { publish_snapshot } => Self::Pause { publish_snapshot },
+            Action::Pause {
+                publish_snapshot,
+                keep_running,
+            } => Self::Pause {
+                publish_snapshot,
+                keep_running,
+            },
             Action::Delete => Self::Delete,
         }
     }

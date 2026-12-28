@@ -48,6 +48,8 @@ pub enum ReqAction {
     Resume,
     Pause {
         snapshot_id: Option<String>,
+        /// See `model::Action::Pause`: only for a pause that a move begins with.
+        keep_running: bool,
     },
     Delete,
 }
@@ -65,6 +67,8 @@ enum StoredReqAction {
     },
     Pause {
         snapshot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_running: bool,
     },
     Delete,
 }
@@ -81,7 +85,13 @@ impl From<StoredReqAction> for ReqAction {
                 image_ref,
                 snapshot_id,
             },
-            StoredReqAction::Pause { snapshot_id } => Self::Pause { snapshot_id },
+            StoredReqAction::Pause {
+                snapshot_id,
+                keep_running,
+            } => Self::Pause {
+                snapshot_id,
+                keep_running,
+            },
             StoredReqAction::Delete => Self::Delete,
         }
     }
@@ -103,7 +113,13 @@ impl From<ReqAction> for StoredReqAction {
                 snapshot_id: None,
                 resume: true,
             },
-            ReqAction::Pause { snapshot_id } => Self::Pause { snapshot_id },
+            ReqAction::Pause {
+                snapshot_id,
+                keep_running,
+            } => Self::Pause {
+                snapshot_id,
+                keep_running,
+            },
             ReqAction::Delete => Self::Delete,
         }
     }
@@ -119,8 +135,11 @@ impl ReqAction {
         match self {
             Self::Pause {
                 snapshot_id: Some(_),
+                ..
             } => JobBudget::SNAPSHOT_PAUSE,
-            Self::Pause { snapshot_id: None }
+            Self::Pause {
+                snapshot_id: None, ..
+            }
             | Self::Spawn { .. }
             | Self::Resume
             | Self::Delete => JobBudget::STANDARD,
@@ -334,6 +353,7 @@ impl CmdRow {
             (
                 Action::Pause {
                     publish_snapshot: Some(_),
+                    ..
                 },
                 Some(waiting_ms),
             ) => self
@@ -370,6 +390,7 @@ mod tests {
     fn pause(snapshot_id: Option<&str>) -> ReqAction {
         ReqAction::Pause {
             snapshot_id: snapshot_id.map(str::to_owned),
+            keep_running: false,
         }
     }
 
@@ -393,12 +414,18 @@ mod tests {
             Action::Resume
         );
         // The others are what they always were.
-        let pause = Action::Pause {
+        let pause = |keep_running| Action::Pause {
             publish_snapshot: None,
+            keep_running,
         };
         for (action, json) in [
             (Action::Spawn, r#"{"kind":"spawn"}"#),
-            (pause, r#"{"kind":"pause","publish_snapshot":null}"#),
+            (pause(false), r#"{"kind":"pause","publish_snapshot":null}"#),
+            // An older orbd passes over what it does not know.
+            (
+                pause(true),
+                r#"{"kind":"pause","publish_snapshot":null,"keep_running":true}"#,
+            ),
             (Action::Delete, r#"{"kind":"delete"}"#),
         ] {
             assert_eq!(serde_json::to_string(&action).unwrap(), json);
@@ -457,6 +484,7 @@ mod tests {
             generation: 1,
             action: Action::Pause {
                 publish_snapshot: publish.then(|| crate::model::ProjectSnapshotKey("k".into())),
+                keep_running: false,
             },
             command_digest: String::new(),
             fingerprint: None,

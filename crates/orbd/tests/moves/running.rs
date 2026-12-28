@@ -117,7 +117,8 @@ fn a_running_orb_that_cannot_move_is_not_disturbed() {
         &c,
         "coordinator",
         "INSERT INTO running_moves VALUES ('00000000-0000-0000-0000-000000000000', 'waking',
-            'fleet', 'agent-e', 'agent-e', 2, 2147483648, 0, '', 0, 0)",
+            'fleet', 'agent-e', 'agent-e', 2, 2147483648, 0, '', 0, 0, 1,
+            (SELECT value FROM meta WHERE key = 'controller_epoch'))",
     );
     for (to, why) in [
         (B, "cannot restore its memory"),
@@ -163,20 +164,237 @@ fn a_failed_move_leaves_the_orb_running() {
     });
 }
 
-/// It could not even be put to sleep and runs on, or lost its memory in the attempt.
+/// Its memory cannot be saved, or not in time: it runs on, though any other pause would stop
+/// it then.
 #[test]
-fn an_orb_that_cannot_sleep_is_not_moved() {
+fn an_orb_that_cannot_sleep_runs_on() {
+    let cases = [
+        ("fake::checkpoint_and_stop=1*return(disk-full)", "disk-full"),
+        ("fake::checkpoint_and_stop::late=1*return", "deadline"),
+    ];
+    each(&cases, |(a, why)| {
+        let c = runs_on_a(a, "");
+        let j = move_running(&c, B);
+        assert_eq!(j.code, 1, "[{why}] {}{}", j.stdout, j.stderr);
+        assert!(j.stderr.contains(why), "{}", j.stderr);
+        assert!(j.stderr.contains("runs on agent-a"), "{}", j.stderr);
+        assert!(moves(&c).is_empty());
+        assert_eq!(running(&c, c.orb_id("amp-1")), [A], "[{why}]");
+        let k = c.fake_orb(A, "amp-1").counters;
+        assert_eq!((k.cold_stops, k.checkpoints), (0, 0), "[{why}] {k:?}");
+        assert_runs_on(&c, A, None, why);
+    });
+    // One of Amp's or of an operator's stops it, as before.
     let c = runs_on_a("fake::checkpoint_and_stop=1*return(disk-full)", "");
+    assert_ne!(c.dispatch("pause", "amp-1", &[]).code, 0);
+    assert!(running(&c, c.orb_id("amp-1")).is_empty());
+}
+
+/// Nor is it put to sleep if its host has no room for its memory.
+#[test]
+fn a_host_without_room_for_the_memory_is_told_apart() {
+    let mut c = runs_on_a("", "");
+    c.kill_agent(A);
+    c.set_agent_yaml(
+        A,
+        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+         disk: { free_gib: 2, total_gib: 2000 }\n",
+    );
+    c.start_agent(A, "");
+    c.wait_connected(2);
     let j = move_running(&c, B);
-    assert_ne!(j.code, 0, "{}", j.stdout);
-    assert!(j.stderr.contains("disk-full"), "{}", j.stderr);
+    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("agent-a has no room to write"),
+        "{}",
+        j.stderr
+    );
+    let s = c.fake_orb(A, "amp-1");
+    assert!(s.running && s.counters.checkpoints == 0, "{s:?}");
+}
+
+/// The orb is asleep on `A` and its row says that it is to be woken.
+fn to_be_woken(a: &str) -> Cluster {
+    let mut c = runs_on_a(a, "");
+    c.kill_coordinator();
+    c.start_coordinator("coordinator::running::paused=return");
+    c.wait_connected(2);
+    let start = std::time::Instant::now();
+    while move_running(&c, B).code == 5 && c.coordinator_runs() && start.elapsed() < CRASH {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.wait_coordinator_crash(CRASH);
+    assert_eq!(unfinished(&c), 1);
+    assert!(!c.only_orb(A).running);
+    c
+}
+
+/// Someone else may have decided about the orb while no orbd that knows the row looked: it is
+/// left alone.
+#[test]
+fn an_outdated_row_wakes_nothing() {
+    let cases = [
+        // An older orbd ran in between: it raises the epoch, and that is all one sees of it.
+        "UPDATE meta SET value = value + 1 WHERE key = 'controller_epoch'",
+        // The database was put back, and the orb's agent has said so.
+        "UPDATE orbs SET last_issued_generation = last_issued_generation + 1",
+    ];
+    each(&cases, |change| {
+        let mut c = to_be_woken("");
+        recovery::sql(&c, "coordinator", change);
+        c.start_coordinator("");
+        c.wait_connected(2);
+        wait_until(CRASH, change, || unfinished(&c) == 0);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(running(&c, c.orb_id("amp-1")).is_empty(), "[{change}]");
+        assert_eq!(c.fake_orb(A, "amp-1").counters.restores, 0, "[{change}]");
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), change);
+        assert_eq!(c.fake_orb(A, "amp-1").counters.restores, 1, "[{change}]");
+    });
+}
+
+/// However long nobody looked after the orb, or its host was away, it is tried to wake it
+/// before that is given up.
+#[test]
+fn a_wake_is_tried_before_it_is_given_up() {
+    // The coordinator was away for long.
+    let mut c = to_be_woken("");
+    recovery::sql(&c, "coordinator", "UPDATE running_moves SET phase_ms = 1");
+    c.start_coordinator("");
+    c.wait_connected(2);
+    assert_runs_on(&c, A, None, "coordinator away");
+
+    // Its host was, for longer than one goes on.
+    let mut c = to_be_woken("");
+    c.kill_agent(A);
+    c.start_coordinator("coordinator::running::give_up=return(0)");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(unfinished(&c), 1);
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    assert_runs_on(&c, A, None, "host away");
+
+    // But not for ever.
+    let mut c = to_be_woken("");
+    c.kill_agent(A);
+    c.start_coordinator("coordinator::running::give_up=return(0)");
+    c.start_agent(A, "agent::admit=return");
+    c.wait_connected(2);
+    wait_until(CRASH, "it to be given up", || unfinished(&c) == 0);
+    assert!(running(&c, c.orb_id("amp-1")).is_empty());
+}
+
+/// A host that says it cannot restore the memory is not asked again.
+#[test]
+fn a_hopeless_wake_is_given_up_at_once() {
+    let c = runs_on_a("", "fake::start::incompatible=1*return(cpu)");
+    let j = move_running(&c, B);
+    assert_ok(&j, "move");
+    assert!(
+        j.stdout.contains("could not be woken on agent-b") && j.stdout.contains("cpu"),
+        "{}",
+        j.stdout
+    );
     assert_eq!(unfinished(&c), 0);
-    assert!(moves(&c).is_empty());
+    let metrics = c.metrics().unwrap();
+    let missed = r#"orbd_running_moves_total{result="not_woken"} 1"#;
+    assert!(metrics.contains(missed), "{metrics}");
+    assert_only_on(&c, B, true, None, "it keeps its memory");
+}
+
+/// A resume that is still queued when the orb runs already does nothing.
+#[test]
+fn a_late_resume_does_nothing() {
+    let mut c = runs_on_a("", "");
+    assert_ok(&move_running(&c, B), "move");
+    c.kill_coordinator();
+    let id = InvocationId::generate();
+    recovery::sql(
+        &c,
+        "coordinator",
+        &format!(
+            "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id,
+                action_json, fingerprint, status, start_ms, work_deadline_ms,
+                cleanup_deadline_ms, dispatch_deadline_ms)
+             SELECT '{id}', offering_id, amp_endpoint, amp_orb_id, action_json, fingerprint,
+                'queued', start_ms, work_deadline_ms, cleanup_deadline_ms, dispatch_deadline_ms
+             FROM requests WHERE action_json LIKE '%\"resume\":true%'"
+        ),
+    );
+    let db = rusqlite::Connection::open(recovery::db_of(&c, "coordinator")).unwrap();
+    let commands = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = commands();
+    c.start_coordinator("");
+    c.wait_connected(2);
+    let result = format!("SELECT result_json FROM requests WHERE invocation_id = '{id}'");
+    wait_until(CRASH, "it to be finished", || {
+        db.query_row(&result, [], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .is_some_and(|r| r.contains("orb is not asleep"))
+    });
+    assert_eq!(commands(), before);
+    assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
+}
+
+/// The coordinator's database is put back to within a move that is long over. Its agent knows
+/// better what became of the orb.
+#[test]
+fn an_old_database_does_not_wake_a_paused_orb() {
+    let mut c = to_be_woken("");
+    let old = recovery::backup(&c, "coordinator");
+    c.start_coordinator("");
+    c.wait_connected(2);
     let id = c.orb_id("amp-1");
-    assert_eq!(holders(&c, id), [A]);
-    // As after any pause that could not save it: the next message starts it.
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    assert_eq!(running(&c, id), [A]);
+    wait_until(CRASH, "it to run again", || {
+        running(&c, id) == [A] && unfinished(&c) == 0
+    });
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "Amp pauses it");
+    c.kill_coordinator();
+    recovery::restore(&c, "coordinator", &old);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    wait_until(CRASH, "the row to go", || unfinished(&c) == 0);
+    // As long as a second try would take.
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(running(&c, id).is_empty());
+    assert_eq!(c.fake_orb(A, "amp-1").counters.restores, 1);
+}
+
+/// Either agent is stopped as for an upgrade while the orb is copied.
+#[test]
+fn an_agent_stopped_in_the_copy_leaves_the_orb_running() {
+    each(&[A, B], |who| {
+        let mut c = runs_on_a("agent::move::part_ms=return(300)", "");
+        let want = payload(&c, 40);
+        let job = move_running_bg(&c, B);
+        wait_phase(&c, "copying");
+        c.terminate_agent(who, Duration::from_secs(60));
+        c.start_agent(who, "");
+        c.wait_connected(2);
+        job.join().unwrap();
+        assert_runs_on(&c, A, Some(&want), who);
+    });
+}
+
+/// An agent put back to an orbd that knows no resume finds one it took: it takes it for a
+/// spawn, whose environment it must not be able to open, or it would start the orb without.
+#[test]
+fn a_resume_holds_no_environment() {
+    let c = runs_on_a("", "");
+    assert_ok(&move_running(&c, B), "move");
+    let db = rusqlite::Connection::open(recovery::db_of(&c, B)).unwrap();
+    let sealed: Vec<u8> = db
+        .query_row(
+            "SELECT sealed_env FROM receipts WHERE command_json LIKE '%\"resume\":true%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(sealed.is_empty(), "{} bytes", sealed.len());
 }
 
 /// The coordinator stops at every step. Nobody waits for the move any more: one that is not
@@ -399,6 +617,63 @@ fn room_is_kept_on_both_hosts() {
     assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
 }
 
+/// The host the orb is on is lost while the orb goes to sleep, or is copied: it stays there,
+/// and the other one is free at once.
+#[test]
+fn a_lost_source_frees_the_target() {
+    let cases = [
+        (
+            "fake::checkpoint_and_stop::delay=return(600000)",
+            "pausing",
+            true,
+        ),
+        (
+            "fake::checkpoint_and_stop::delay=return(600000)",
+            "pausing",
+            false,
+        ),
+        ("agent::move::part_ms=return(300)", "copying", false),
+    ];
+    each(&cases, |(a, phase, cancel)| {
+        let mut c = Cluster::new(&[A, B], 4);
+        let one = "ORBD_CAPACITY_MEMORY_MIB".to_owned();
+        c.agent_env.push((one, "2048".into()));
+        let mut c = runs_on_a_with(c, a, "");
+        give_payload(&c, 40);
+        let job = move_running_bg(&c, B);
+        match *phase {
+            "pausing" => c.wait_open_command("amp-1"),
+            _ => wait_phase(&c, phase),
+        }
+        c.kill_agent(A);
+        c.wait_connected(1);
+        if *cancel {
+            let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+            assert_ok(&j, phase);
+        } else {
+            // Nor for longer than such a pause may take.
+            let past = "UPDATE requests SET dispatch_deadline_ms = 1 WHERE status = 'active'";
+            recovery::sql(&c, "coordinator", past);
+            let db = rusqlite::Connection::open(recovery::db_of(&c, "coordinator")).unwrap();
+            let kept = "SELECT COUNT(*) FROM running_moves WHERE to_pool = 'agent-b'";
+            wait_until(CRASH, "the room to be free", || {
+                db.query_row(kept, [], |r| r.get::<_, i64>(0)).unwrap() == 0
+            });
+        }
+        let job = job.join().unwrap();
+        assert_eq!(job.code, 1, "[{phase}] {}", job.stderr);
+        assert!(job.stderr.contains("stays on agent-a"), "{}", job.stderr);
+        // There is nothing left to cancel.
+        let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+        assert_eq!(j.code, 4, "[{phase}] {}{}", j.stdout, j.stderr);
+        assert_ok(&c.dispatch("spawn", "amp-2", &[]), phase);
+        assert!(c.fake_orb(B, "amp-2").running, "[{phase}]");
+        c.start_agent(A, "");
+        c.wait_connected(2);
+        assert_runs_on(&c, A, None, phase);
+    });
+}
+
 /// A host that has no memory to spare just then is asked again.
 #[test]
 fn a_refused_wake_is_tried_again() {
@@ -411,5 +686,8 @@ fn a_refused_wake_is_tried_again() {
         "{}",
         j.stdout
     );
+    // Nor is it cancelled any more, now that this was said.
+    let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
     assert_runs_on(&c, B, None, "tried again");
 }

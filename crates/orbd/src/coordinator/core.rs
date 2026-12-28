@@ -705,7 +705,7 @@ impl Core {
                         .await;
                 }
             }
-            ReqAction::Pause { snapshot_id } => {
+            ReqAction::Pause { snapshot_id, .. } => {
                 if orb.is_none() {
                     return self
                         .finish_plain(head, Status::Succeeded, "pause: orb does not exist")
@@ -1234,10 +1234,14 @@ impl Core {
         plan.action = match &head.action {
             ReqAction::Spawn { .. } => Action::Spawn,
             ReqAction::Resume => Action::Resume,
-            ReqAction::Pause { snapshot_id } => Action::Pause {
+            ReqAction::Pause {
+                snapshot_id,
+                keep_running,
+            } => Action::Pause {
                 publish_snapshot: snapshot_id
                     .as_deref()
                     .map(ProjectSnapshotKey::from_external),
+                keep_running: *keep_running,
             },
             ReqAction::Delete => Action::Delete,
         };
@@ -2410,7 +2414,10 @@ impl Core {
         }
         let orb = orbs.into_iter().next().expect("checked above");
         let action = match job {
-            OperatorJob::Pause => ReqAction::Pause { snapshot_id: None },
+            OperatorJob::Pause => ReqAction::Pause {
+                snapshot_id: None,
+                keep_running: false,
+            },
             OperatorJob::Delete { .. } => ReqAction::Delete,
         };
         tracing::info!(

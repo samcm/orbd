@@ -181,6 +181,9 @@ message ResumeAction {}
 message PauseAction {
   // When set, publish an immutable project snapshot with this key after stopping.
   optional string project_snapshot_key = 1;
+  // The orb runs on if it cannot be put to sleep with its memory, whatever its pause policy
+  // says: it is only paused to be moved. Sent to agents that know ResumeAction, as this.
+  bool keep_running = 2;
 }
 
 message DeleteAction {}
