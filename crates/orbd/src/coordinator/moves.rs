@@ -1568,7 +1568,9 @@ impl Core {
         };
         let Some(a) = l.asked.take() else {
             // Cancelling: asked before each try.
-            self.order(m.id, &orb, &m.target, MoveStep::Discard);
+            if m.phase == Phase::Committed {
+                self.order(m.id, &orb, &m.target, MoveStep::Discard);
+            }
             return Ok(());
         };
         let (id, to) = (m.id, name(&m.target));
@@ -1580,6 +1582,18 @@ impl Core {
                 (l.cancelling, l.reply) = (true, Some(a.reply));
             }
             self.order(id, &orb, &m.target, MoveStep::Discard);
+            return Ok(());
+        }
+        // As it is now: the move may have gone on, or an agent come or gone, since the order.
+        let back = a.old_copy
+            && match m.phase {
+                Phase::Fencing | Phase::Copying | Phase::Committed => self.silent(&m, &orb, true),
+                Phase::Releasing => self.move_host(&orb.location, &orb).removed,
+                Phase::Aborting => false,
+            };
+        if !back {
+            let m = "the move went on, or its agents changed, meanwhile: nothing was changed";
+            let _ = a.reply.send(Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
         }
         let why = "an operator chose the old copy";

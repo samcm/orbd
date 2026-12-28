@@ -84,6 +84,32 @@ fn a_cancel_asks_the_source_first() {
     assert_eq!(running(&c, id), [B]);
 }
 
+/// While the source is asked, the target takes the orb over: it keeps it.
+#[test]
+fn a_cancel_that_comes_too_late_changes_nothing() {
+    each(&[false, true], |old_copy| {
+        let mut c = asleep_on_a("", "fake::publish_import=1*return(broken)->1*sleep(1500)");
+        give_payload(&c, 1);
+        let id = c.orb_id("amp-1");
+        let _job = move_bg(&c, B);
+        wait_phase(&c, "committed");
+        c.kill_agent(A);
+        c.start_agent(A, "fake::inspect=sleep(3000)");
+        c.wait_connected(2);
+        std::thread::scope(|s| {
+            // Makes the target try again.
+            let spawn = s.spawn(|| c.dispatch("spawn", "amp-1", &[]));
+            std::thread::sleep(Duration::from_millis(700));
+            let args = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
+            let j = c.admin(&args[..if *old_copy { 5 } else { 4 }]);
+            assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+            assert_ok(&spawn.join().unwrap(), "spawn");
+        });
+        assert_eq!(running(&c, id), [B]);
+        assert_eq!(agent_of(&c), B);
+    });
+}
+
 /// A target removed after a plain restart of the coordinator: whoever asks hears what to do.
 /// So does whoever removes the source, whose copy is the only other one.
 #[test]
