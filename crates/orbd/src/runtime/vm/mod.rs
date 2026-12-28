@@ -38,6 +38,35 @@ pub static BASES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// Name of the file whose modification time records a base's last use.
 const LAST_USED: &str = "last_used";
 
+/// Deletes what earlier deletions of `orb` left in `trash` (its directory is renamed there
+/// first): a deletion is done only when no copy of the orb remains.
+pub(crate) fn purge_trashed(trash: &Path, orb: OrbId) -> std::io::Result<()> {
+    let prefix = format!("{orb}-");
+    let entries = match std::fs::read_dir(trash) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for e in entries {
+        let e = e?;
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            fsutil::remove(&e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Lowers the calling thread's CPU and I/O priority to idle (in a child before exec: the
+/// whole process's).
+pub(crate) fn idle_thread() {
+    // SAFETY: plain syscalls on the calling thread; failures leave the priority as is.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        nix::libc::setpriority(nix::libc::PRIO_PROCESS, 0, 19);
+        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT).
+        nix::libc::syscall(nix::libc::SYS_ioprio_set, 1, 0, 3 << 13);
+    }
+}
+
 /// Records that a base disk directory (`images/<key>`, `projects/<key>`) was used now.
 pub fn mark_used(dir: &Path) {
     let r = std::fs::File::create(dir.join(LAST_USED))
