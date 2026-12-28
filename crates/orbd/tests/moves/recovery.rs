@@ -556,3 +556,22 @@ fn a_restored_coordinator_learns_of_a_later_fence() {
     settle(&c, "restored");
     assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
 }
+
+/// A fence the coordinator does not know of, whatever the reason, is no dead end: the agent
+/// says so when it refuses a command, and the next one goes through.
+#[test]
+fn an_unknown_fence_is_found_by_the_next_spawn() {
+    let c = asleep_on_a("agent::move::damage=1*return(cut)", "");
+    assert_eq!(move_to(&c, B, &[]).code, 1);
+    settle(&c, "given up");
+    sql(
+        &c,
+        A,
+        "UPDATE moves SET state = 'fenced' WHERE state = 'unfenced'",
+    );
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert!(j.stderr.contains("being moved"), "{}", j.stderr);
+    assert!(running(&c, c.orb_id("amp-1")).is_empty());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "the next spawn");
+    assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+}

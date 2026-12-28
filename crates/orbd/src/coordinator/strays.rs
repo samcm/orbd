@@ -345,7 +345,11 @@ impl Core {
                 (s.sent, s.wait) = (None, RESEND);
             }
             (Ok(_), None) => {
-                s.held.remove(&from);
+                // A late answer about one move says nothing of another.
+                let over = |h: &Held| h.move_id == Some(r.id) || r.step == MoveStepKind::Release;
+                if s.held.get(&from).is_some_and(over) {
+                    s.held.remove(&from);
+                }
                 (s.sent, s.wait, s.error) = (None, RESEND, None);
                 if r.step == MoveStepKind::Release
                     && let Some(p) = s.purge.take_if(|p| p.at == from)

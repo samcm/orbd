@@ -251,13 +251,15 @@ fn send_report(
     });
 }
 
-/// What this agent holds of every orb it had a part in moving, as answers to queries.
-pub(super) async fn reports(sh: &Shared) -> anyhow::Result<()> {
+/// What this agent holds of every orb it had a part in moving, or of `only` that one, as
+/// answers to queries.
+pub(super) async fn reports(sh: &Shared, only: Option<OrbId>) -> anyhow::Result<()> {
     let all = sh
         .db
-        .call(|c| {
+        .call(move |c| {
             db::moved_orbs(c)?
                 .into_iter()
+                .filter(|o| only.is_none_or(|only| only == *o))
                 .map(|o| Ok((o, db::held(c, o, None)?)))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })

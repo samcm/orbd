@@ -288,7 +288,7 @@ async fn session_loop(
     for r in sh.db.call(|c| db::list_unacked(c)).await? {
         sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
     }
-    super::moves::reports(sh).await?;
+    super::moves::reports(sh, None).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(50)));
     loop {
         tokio::select! {
@@ -484,6 +484,8 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     {
         Decision::Rejected(f) => {
             sh.send_control(rejected_event(key.into(), f.code, f.message));
+            // Maybe because it is not this agent's now, which the coordinator should know.
+            super::moves::reports(sh, Some(orb_id)).await?;
         }
         Decision::Replay(r) => {
             sh.send_control(accepted_event(key.into()));
