@@ -194,6 +194,7 @@ impl Orbs for OrbsService {
             amp_orb_id,
             to: crate::model::AgentId::new(r.to_agent),
             lose_processes: r.lose_processes,
+            change_pool: r.change_pool,
             reply,
         })
         .await

@@ -521,7 +521,8 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
 - Only `firecracker` orbs, between agents of one architecture that both run an orbd that can
   move orbs. It is refused, with nothing changed, for a running orb (pause it first), one
   that is faulted, being deleted or has a job, and when the other agent is away, short of
-  disk, too small for the orb, or does not allow its image or egress policy.
+  disk, too small for the orb, in another [pool](#pools) (without `--change-pool`), or does not
+  allow its image or egress policy.
 - The disk always moves (an archived one as it is, but the other agent must have room for all
   of the disk). The memory checkpoint moves only to an
   agent that can restore it: the same Firecracker, host kernel release, CPU model, stepping,
@@ -766,6 +767,7 @@ or orb type that names none is in the pool `default`, and so is an agent with an
   `spill_to` can only list offerings of the same pool.
 - An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
   given later. One that never started, and is placed anew (above), goes to its type's pool.
+- `orbd orb move` to an agent of another pool needs `--change-pool`.
 - `orbd agent list`, `orbd status` and `orbd orb show` say each agent's pool once one is named.
   `orbd status` warns of an orb type whose pool has no agent (`pool_empty`), e.g. a misspelt one.
 - Project snapshots stay on their agent: an orb does not leave its pool for one.

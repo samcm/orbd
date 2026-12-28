@@ -79,6 +79,7 @@ pub enum Msg {
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
+        change_pool: bool,
         reply: super::moves::MoveReply,
     },
     /// `orbd orb move --cancel`.
@@ -299,10 +300,12 @@ impl Core {
                 amp_orb_id,
                 to,
                 lose_processes,
+                change_pool,
                 reply,
             } => {
+                let start = self.start_move(amp_orb_id, to, lose_processes, change_pool, reply);
                 // An error drops `reply`, which its caller sees.
-                if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
+                if let Err(err) = start.await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
                 }
             }

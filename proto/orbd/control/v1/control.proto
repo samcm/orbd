@@ -1103,6 +1103,8 @@ message MoveOrbRequest {
   // Move the orb without its memory checkpoint if the target cannot restore it. Without
   // this such a move is refused.
   bool lose_processes = 3;
+  // Also to an agent of another pool.
+  bool change_pool = 5;
 }
 
 message CancelMoveRequest {

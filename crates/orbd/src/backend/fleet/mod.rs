@@ -981,6 +981,7 @@ impl ComputeBackend for FleetBackend {
                     format: m.format,
                     restore_identity: m.restore_identity.clone(),
                 }),
+            pool: slot.pool(),
         })
     }
 

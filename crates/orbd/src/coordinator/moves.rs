@@ -257,12 +257,13 @@ fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
 impl Core {
     /// Moves one orb to the agent `to`, answering `reply` once it is there, was refused,
     /// or stays where it is. `lose_processes`: also without its memory checkpoint, if the
-    /// target cannot restore it.
+    /// target cannot restore it. `change_pool`: also to an agent of another pool.
     pub(super) async fn start_move(
         &mut self,
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
+        change_pool: bool,
         reply: MoveReply,
     ) -> Result<()> {
         let v = match self.vet_move(&amp_orb_id, &to, lose_processes).await? {
@@ -272,6 +273,16 @@ impl Core {
                 return Ok(());
             }
         };
+        let pool = |at| self.move_host(at, &v.orb).pool.unwrap_or_default();
+        let (from, other) = (pool(&v.orb.location), pool(&v.target));
+        if from != other && !change_pool {
+            let _ = reply.send(Err(GrpcStatus::failed_precondition(format!(
+                "{to} is in pool {other}, and the orb in pool {from} on {}. Pass --change-pool \
+                 to move it to the other pool",
+                name(&v.orb.location)
+            ))));
+            return Ok(());
+        }
         let id = MoveId::generate();
         let live = Live {
             memory: v.memory,

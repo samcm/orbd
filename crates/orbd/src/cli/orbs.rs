@@ -1030,6 +1030,7 @@ pub async fn move_to(
     orb: &str,
     to: &str,
     lose_processes: bool,
+    change_pool: bool,
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
@@ -1037,6 +1038,7 @@ pub async fn move_to(
         amp_orb_id: orb.to_owned(),
         to_agent: to.to_owned(),
         lose_processes,
+        change_pool,
     });
     let r = tokio::select! {
         r = ask => r,

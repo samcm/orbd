@@ -256,6 +256,8 @@ pub struct MoveHost {
     pub runs: Option<bool>,
     /// Set if it said then that it can move orbs of that runtime.
     pub support: Option<crate::model::MoveSupport>,
+    /// The pool it is in; None if it has not connected since this process started.
+    pub pool: Option<PoolId>,
 }
 
 #[async_trait]

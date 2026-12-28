@@ -217,10 +217,13 @@ enum OrbCommand {
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
+        /// Also move it to an agent of another pool, which the orb then belongs to.
+        #[arg(long)]
+        change_pool: bool,
         /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
         /// where it is; after, it goes back once the new agent has confirmed that it threw
         /// its copy away. Refused once the orb is there.
-        #[arg(long, conflicts_with_all = ["to", "lose_processes"])]
+        #[arg(long, conflicts_with_all = ["to", "lose_processes", "change_pool"])]
         cancel: bool,
         /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
         /// removed: go back to the old agent's copy without asking it. What the orb did there,
@@ -636,6 +639,7 @@ fn main() -> anyhow::Result<()> {
             orb,
             to,
             lose_processes,
+            change_pool,
             cancel: _,
             old_copy,
             op,
@@ -643,7 +647,8 @@ fn main() -> anyhow::Result<()> {
             let socket = socket(&op.coordinator)?;
             match to {
                 Some(to) => {
-                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose_processes, op.json).await
+                    let (lose, pool) = (lose_processes, change_pool);
+                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose, pool, op.json).await
                 }
                 None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
             }
