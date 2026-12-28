@@ -315,9 +315,16 @@ impl AgentControl for Service {
             )));
         }
         let agent = AgentId::new(cert_agent);
+        inner
+            .hear_epoch(&agent, &cert.key_sha256, hello.highest_epoch)
+            .await
+            .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let Some((sid, cancel, rx)) = inner.open_session(&agent, &cert.key_sha256, hello) else {
             return Err(denied(agent.as_str(), "not an active agent with this key"));
         };
+        if let Err(e) = inner.all_heard().await {
+            tracing::error!(error = %format!("{e:#}"), "recording that every agent has connected");
+        }
         metrics::counter!("orbd_fleet_messages_total", "type" => "hello").increment(1);
         tracing::info!(%agent, session = %sid, "agent session opened");
 

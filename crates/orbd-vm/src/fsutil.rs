@@ -15,6 +15,13 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
+/// [`create_private_dir`], and `dir` is there after a power cut too: syncing what is in a
+/// directory does not promise the directory's own entry.
+pub fn create_private_dir_durable(dir: &Path) -> std::io::Result<()> {
+    create_private_dir(dir)?;
+    fsync_dir(parent(dir))
+}
+
 pub fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }

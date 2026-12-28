@@ -15,7 +15,7 @@ pub mod jail;
 pub mod net;
 pub mod reflink;
 
-pub use orbd_vm::fsutil::{self, create_private_dir};
+pub use orbd_vm::fsutil::{self, create_private_dir, create_private_dir_durable};
 pub use orbd_vm::process;
 
 use super::{LogStream, OpContext, RuntimeError};

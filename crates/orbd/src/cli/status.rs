@@ -40,6 +40,10 @@ pub struct AgentJson {
     pub disk_limit_bytes: u64,
     pub enrolled_unix_ms: u64,
     pub certificate_expires_unix_ms: u64,
+    /// Set while it refuses this coordinator, having seen this higher epoch.
+    pub refused_epoch: Option<u64>,
+    /// It has connected since the coordinator started.
+    pub heard: bool,
 }
 
 impl AgentJson {
@@ -83,21 +87,27 @@ impl AgentJson {
             disk_limit_bytes: cap.disk_bytes,
             enrolled_unix_ms: a.enrolled_unix_ms,
             certificate_expires_unix_ms: a.certificate_expires_unix_ms,
+            refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
+            heard: a.heard,
         }
     }
 }
 
-pub async fn agents(socket: &Path) -> Result<Vec<AgentJson>, CliError> {
-    Ok(admin_client(socket)
+/// The agents, and when the coordinator's database was found to be from a backup, if agents
+/// are still to connect since.
+async fn list_agents(socket: &Path) -> Result<(Vec<AgentJson>, Option<u64>), CliError> {
+    let r = admin_client(socket)
         .await?
         .list_agents(pb::ListAgentsRequest {})
         .await
         .map_err(|s| CliError::from_status(&s, Some("listing agents")))?
-        .into_inner()
-        .agents
-        .iter()
-        .map(AgentJson::from_pb)
-        .collect())
+        .into_inner();
+    let agents = r.agents.iter().map(AgentJson::from_pb).collect();
+    Ok((agents, Some(r.restored_unix_ms).filter(|ms| *ms > 0)))
+}
+
+pub async fn agents(socket: &Path) -> Result<Vec<AgentJson>, CliError> {
+    Ok(list_agents(socket).await?.0)
 }
 
 /// `orbd agent list`: one line per agent, or `{"agents": [...]}` with `json`.
@@ -177,6 +187,7 @@ pub enum Severity {
 pub const PROBLEM_KINDS_HELP: &str = "\
 Problem kinds (stable; `kind` in --json), worst first:
   agent_disconnected  an agent is gone (error; warning with no orbs; info for overflow agents)
+  agent_refuses       an agent has seen a coordinator with a higher epoch and refuses this one
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
   orb_cannot_wake     an orb's wake was refused lately and still would be
@@ -184,6 +195,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   orb_failing         an orb's spawn, pause or delete failed lately (info when a refused
                       spawn fits now)
   orb_command_stuck   a command has been in flight for over 10 minutes
+  database_restored   the coordinator's database was put back from a backup, and agents have
+                      not connected since
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
@@ -384,6 +397,28 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     for a in agents.iter().filter(|a| a.state != "removed") {
         let id = a.agent_id.as_str();
         let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == id).collect();
+        if let Some(seen) = a.refused_epoch {
+            out.push(
+                Problem::new(
+                    Severity::Error,
+                    "agent_refuses",
+                    format!(
+                        "{id} refuses this coordinator, having seen one with a higher epoch \
+                         ({seen}): either another coordinator runs with a copy of this one's \
+                         state directory, or this database was put back from a backup and the \
+                         clock was ahead before"
+                    ),
+                )
+                .agent(id)
+                .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
+                .hint(
+                    "stop the other coordinator, or, if this is the one to keep and no other \
+                     runs, `orbd agent take-over` and restart this one"
+                        .into(),
+                ),
+            );
+            continue;
+        }
         if a.state == "disconnected" {
             let severity = match (a.overflow, a.orbs) {
                 (true, _) => Severity::Info,
@@ -653,6 +688,30 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     out
 }
 
+/// What is wrong with the coordinator's database, if it is from a backup (noticed at `at`).
+fn restored(agents: &[AgentJson], at: u64, now: u64) -> Problem {
+    let missing: Vec<&str> = agents
+        .iter()
+        .filter(|a| a.state != "removed" && !a.heard)
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    Problem::new(
+        Severity::Warning,
+        "database_restored",
+        format!(
+            "the coordinator's database was put back from a backup (noticed {} ago): it does not \
+             know what happened since, such as orbs that moved. Not connected since: {}",
+            age(now.saturating_sub(at)),
+            missing.join(", ")
+        ),
+    )
+    .hint(
+        "connect every agent before using orbs that may have moved: each says what it has as it \
+         connects. One that is gone for good: `orbd agent remove`"
+            .into(),
+    )
+}
+
 /// `agent-1: 2, agent-2: 1`: how many of `orbs` each host holds.
 fn per_host(orbs: &[&OrbJson]) -> String {
     let mut per: BTreeMap<&str, u32> = BTreeMap::new();
@@ -682,7 +741,7 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
-    let agents = agents(socket).await?;
+    let (agents, restored_at) = list_agents(socket).await?;
     let listed = fetch(socket).await?;
     let orbs: Vec<OrbJson> = listed
         .orbs
@@ -702,8 +761,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )
             .hint("checked again every 15 minutes; see `amp_api_token_file`".into()),
         );
-        problems.sort_by_key(|p| p.severity);
     }
+    problems.extend(restored_at.map(|at| restored(&agents, at, now)));
+    problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
     if json {
         #[derive(Serialize)]
@@ -874,6 +934,8 @@ mod tests {
             disk_limit_bytes: 900 * G,
             enrolled_unix_ms: 0,
             certificate_expires_unix_ms: 0,
+            refused_epoch: None,
+            heard: state == "connected",
         }
     }
 

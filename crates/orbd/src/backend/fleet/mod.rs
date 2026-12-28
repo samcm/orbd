@@ -31,10 +31,12 @@ use super::{
 };
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
+use crate::coordinator::epoch;
+use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    Resources,
+    Resources, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -77,6 +79,14 @@ struct Inner {
     shutdown: CancellationToken,
 }
 
+/// Whether the agent at `at` was removed for good, by the database.
+pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
+    match at {
+        Location::Fleet { agent_id, .. } => registry::is_removed(c, agent_id.as_str()),
+        Location::External { .. } => Ok(false),
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Every registered agent, removed ones included.
@@ -84,6 +94,8 @@ struct State {
     /// Operation id -> key, learned from submits and agent messages; needed because
     /// `LogChunk` carries only the operation id. Removed on acknowledge/reject.
     op_keys: HashMap<OperationId, CommandKey>,
+    /// When the database was found to be an old one, until every agent has connected since.
+    restored: Option<u64>,
 }
 
 struct AgentSlot {
@@ -96,6 +108,8 @@ struct AgentSlot {
     hello: Option<pb::Hello>,
     heartbeat: Option<(pb::Heartbeat, Instant)>,
     unavailable_reason: String,
+    /// It refuses this coordinator: the higher epoch it has seen.
+    refused: Option<u64>,
     /// Project snapshot keys the agent holds: from its Hello, plus later publications.
     snapshots: HashSet<String>,
 }
@@ -120,6 +134,7 @@ impl AgentSlot {
             hello: None,
             heartbeat: None,
             unavailable_reason: String::new(),
+            refused: None,
             snapshots: HashSet::new(),
         }
     }
@@ -135,7 +150,10 @@ impl FleetBackend {
         controller_epoch: u64,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(BackendHandle, admin::AdminService)> {
-        let mut state = State::default();
+        let mut state = State {
+            restored: db.call(|c| epoch::restored(c)).await?,
+            ..Default::default()
+        };
         for row in db.call(|c| registry::load(c)).await? {
             state
                 .agents
@@ -253,6 +271,7 @@ impl Inner {
         slot.snapshots = hello.project_snapshot_keys.iter().cloned().collect();
         slot.hello = Some(hello);
         slot.unavailable_reason.clear();
+        slot.refused = None;
         let _ = tx.send(pb::CoordinatorEvent {
             event: Some(pb::coordinator_event::Event::Welcome(pb::Welcome {
                 session_id: id.to_string(),
@@ -277,12 +296,76 @@ impl Inner {
         Some((id, cancel, rx))
     }
 
-    /// Revokes `agent` (durably first) and ends its live session.
-    async fn remove(&self, agent: &AgentId) -> anyhow::Result<bool> {
-        let id = agent.as_str().to_owned();
-        if !self.db.call(move |c| registry::remove(c, &id)).await? {
-            return Ok(false);
+    /// What an agent that connects says of the epochs it has seen (see `coordinator::epoch`).
+    /// Err: it would refuse this coordinator.
+    async fn hear_epoch(&self, agent: &AgentId, key_sha256: &str, seen: u64) -> anyhow::Result<()> {
+        if seen == 0 || seen == self.controller_epoch {
+            return Ok(());
         }
+        let (id, key, now) = (
+            agent.as_str().to_owned(),
+            key_sha256.to_owned(),
+            unix_ms_now(),
+        );
+        let (active, missing) = self
+            .db
+            .call(move |c| {
+                let active = registry::is_active(c, &id, &key)?;
+                Ok((active, active && epoch::heard(c, seen, now)?))
+            })
+            .await?;
+        if !active {
+            return Ok(()); // refused for that
+        }
+        let mut st = self.lock();
+        if missing && st.restored.is_none() {
+            st.restored = Some(now);
+            tracing::warn!(%agent, seen, "an agent knows of a later start of the coordinator than this database, which is from a backup; orbs may have moved since: connect every agent before using them");
+        }
+        if seen <= self.controller_epoch {
+            return Ok(());
+        }
+        if let Some(slot) = st.agents.get_mut(agent) {
+            slot.refused = Some(seen);
+        }
+        anyhow::bail!(
+            "agent {agent} has seen a coordinator with a higher epoch ({seen}, this one has {}); \
+             see `orbd status` on the coordinator",
+            self.controller_epoch
+        )
+    }
+
+    /// Once every agent has connected, it no longer matters that the database is an old one:
+    /// each has said what it holds.
+    async fn all_heard(&self) -> anyhow::Result<()> {
+        {
+            let mut st = self.lock();
+            let silent = |s: &AgentSlot| !s.removed && s.hello.is_none();
+            if st.restored.is_none() || st.agents.values().any(silent) {
+                return Ok(());
+            }
+            st.restored = None;
+        }
+        self.db.call(|c| epoch::all_heard(c)).await
+    }
+
+    /// Revokes `agent` (durably first) and ends its live session.
+    async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
+        let (id, at) = (agent.as_str().to_owned(), self.location(agent));
+        let can = self.abilities(agent);
+        let done = self
+            .db
+            .call(move |c| registry::remove(c, &id, &at, &can, force))
+            .await?;
+        if !matches!(done, registry::Removal::Removed(_)) {
+            return Ok(done);
+        }
+        self.revoke(agent);
+        self.all_heard().await?;
+        Ok(done)
+    }
+
+    fn revoke(&self, agent: &AgentId) {
         let mut st = self.lock();
         if let Some(slot) = st.agents.get_mut(agent) {
             slot.removed = true;
@@ -302,7 +385,23 @@ impl Inner {
         }
         Self::update_connected_gauge(&st);
         tracing::info!(%agent, "agent removed");
-        Ok(true)
+    }
+
+    fn abilities(&self, agent: &AgentId) -> Abilities {
+        let st = self.lock();
+        let slot = st.agents.get(agent);
+        let runtimes = slot
+            .and_then(|s| s.hello.as_ref())
+            .map(|h| h.runtimes.as_slice())
+            .unwrap_or_default();
+        Abilities {
+            connected: slot.is_some_and(|s| s.session.is_some()),
+            moves: runtimes
+                .iter()
+                .filter(|r| r.moves.is_some())
+                .map(|r| r.kind)
+                .collect(),
+        }
     }
 
     /// Ends session `sid` if it is still the current one.
@@ -803,13 +902,13 @@ impl ComputeBackend for FleetBackend {
         let agent = self.inner.agent_of(location).ok()?;
         let st = self.inner.lock();
         let slot = st.agents.get(&agent)?;
+        let hello = slot.hello.as_ref();
+        let runtime = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
         Some(super::MoveHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
-            support: slot
-                .hello
-                .as_ref()
-                .and_then(|h| h.runtimes.iter().find(|r| r.kind == kind))
+            runs: hello.map(|_| runtime.is_some()),
+            support: runtime
                 .and_then(|r| r.moves.as_ref())
                 .map(|m| crate::model::MoveSupport {
                     format: m.format,

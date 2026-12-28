@@ -1,6 +1,8 @@
 //! `orbd.control.v1.Admin` (local unix socket): join tokens and the agent registry.
 
-use super::{Inner, registry};
+use super::Inner;
+use super::registry::{self, Removal};
+use crate::coordinator::epoch;
 use crate::coordinator::store::{self, PoolUse};
 use crate::model::{AgentId, unix_ms_now};
 use crate::pki::{self, JoinToken};
@@ -105,23 +107,72 @@ impl Admin for AdminService {
                     orbs: used.orbs,
                     running_orbs: used.running,
                     overflow: s.hello.as_ref().is_some_and(|h| h.overflow),
+                    refused_epoch: s.refused.unwrap_or_default(),
+                    heard: s.hello.is_some(),
                 }
             })
             .collect();
-        Ok(Response::new(pb::ListAgentsResponse { agents }))
+        Ok(Response::new(pb::ListAgentsResponse {
+            agents,
+            restored_unix_ms: st.restored.unwrap_or_default(),
+        }))
+    }
+
+    async fn take_over(
+        &self,
+        _: Request<pb::TakeOverRequest>,
+    ) -> Result<Response<pb::TakeOverResponse>, Status> {
+        let refused: Vec<(String, u64)> = self
+            .0
+            .lock()
+            .agents
+            .iter()
+            .filter(|(_, s)| !s.removed)
+            .filter_map(|(id, s)| Some((id.to_string(), s.refused?)))
+            .filter(|(_, seen)| *seen < epoch::MAX)
+            .collect();
+        let Some(seen) = refused.iter().map(|(_, e)| *e).max() else {
+            return Err(Status::failed_precondition(
+                "no agent refuses this coordinator: nothing was changed",
+            ));
+        };
+        self.0
+            .db
+            .call(move |c| Ok(epoch::take_over(c, seen).map_err(|e| format!("{e:#}"))))
+            .await
+            .map_err(internal)?
+            .map_err(Status::failed_precondition)?;
+        tracing::warn!(
+            seen,
+            "an operator has this coordinator go above every other one at its next start"
+        );
+        Ok(Response::new(pb::TakeOverResponse {
+            agent_ids: refused.into_iter().map(|(id, _)| id).collect(),
+        }))
     }
 
     async fn remove_agent(
         &self,
         request: Request<pb::RemoveAgentRequest>,
     ) -> Result<Response<pb::RemoveAgentResponse>, Status> {
-        let id = AgentId::new(request.into_inner().agent_id);
-        if !self.0.remove(&id).await.map_err(internal)? {
-            return Err(Status::not_found(format!(
+        let r = request.into_inner();
+        let id = AgentId::new(r.agent_id);
+        match self.0.remove(&id, r.force).await.map_err(internal)? {
+            Removal::Unknown => Err(Status::not_found(format!(
                 "no agent or join token for {id}"
-            )));
+            ))),
+            Removal::Refused(t) => Err(Status::failed_precondition(format!(
+                "{id} was not removed: that is for good, it can never connect again, and these \
+                 orbs would be lost with their disks:\n  {}\nMove or delete them first. If the \
+                 agent is dead for good, `orbd agent remove {id} --force` removes it all the \
+                 same: they stay recorded on it, and no job for them works any more",
+                t.held.join("\n  ")
+            ))),
+            Removal::Removed(t) => Ok(Response::new(pb::RemoveAgentResponse {
+                lost: t.held,
+                moves: t.others,
+            })),
         }
-        Ok(Response::new(pb::RemoveAgentResponse {}))
     }
 }
 
@@ -146,6 +197,22 @@ fn status(s: Status) -> anyhow::Error {
     anyhow::anyhow!("{}", s.message())
 }
 
+/// `orbd agent take-over`: returns what to do next.
+pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
+    let r = client(socket)
+        .await?
+        .take_over(pb::TakeOverRequest {})
+        .await
+        .map_err(status)?
+        .into_inner();
+    Ok(format!(
+        "restart the coordinator now: from then on {} accept{} it, and no coordinator that \
+         started before",
+        r.agent_ids.join(", "),
+        if r.agent_ids.len() == 1 { "s" } else { "" }
+    ))
+}
+
 /// Creates a join token; returns it as one line.
 pub async fn cli_join_token(
     socket: &std::path::Path,
@@ -165,13 +232,21 @@ pub async fn cli_join_token(
     Ok(r.into_inner().token)
 }
 
-pub async fn cli_remove(socket: &std::path::Path, agent_id: &str) -> anyhow::Result<()> {
-    client(socket)
+/// `orbd agent remove`: returns what became of the orbs the agent had to do with, one line
+/// each.
+pub async fn cli_remove(
+    socket: &std::path::Path,
+    agent_id: &str,
+    force: bool,
+) -> anyhow::Result<Vec<String>> {
+    let r = client(socket)
         .await?
         .remove_agent(pb::RemoveAgentRequest {
             agent_id: agent_id.to_owned(),
+            force,
         })
         .await
-        .map_err(status)?;
-    Ok(())
+        .map_err(status)?
+        .into_inner();
+    Ok([r.lost, r.moves].concat())
 }

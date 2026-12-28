@@ -13,9 +13,11 @@
 
 mod core;
 pub(crate) mod db;
+pub(crate) mod epoch;
 mod logs;
 mod moves;
 pub mod orbs;
+pub(crate) mod removal;
 mod service;
 pub(crate) mod store;
 mod strays;
@@ -96,7 +98,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     let ca = crate::pki::Ca::load_or_create(&state_dir.join("pki"), first_init)?;
     let db = db::Db::open(&config.db_path())?;
     let epoch = db
-        .call(|c| store::bump_epoch(c, crate::model::unix_ms_now()))
+        .call(|c| epoch::bump(c, crate::model::unix_ms_now()))
         .await?;
     tracing::info!(epoch, "coordinator controller epoch");
 

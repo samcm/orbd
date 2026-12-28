@@ -24,7 +24,10 @@ const SCHEMA_VERSION: i64 = 2;
 /// A location changes only together with the move that explains it: from its source to
 /// its target once `committed`, and back only if the target turned out not to have the
 /// orb (`aborting`).
+///
+/// `epochs`: the epoch of each start (see `super::epoch`), added in the same way.
 const MOVES: &str = r#"
+CREATE TABLE IF NOT EXISTS epochs (epoch INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS moves (
     id TEXT PRIMARY KEY,
     orb_id TEXT NOT NULL REFERENCES orbs(id),

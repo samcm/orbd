@@ -11,6 +11,8 @@ mod common;
 mod doubt;
 #[path = "moves/model.rs"]
 mod model;
+#[path = "moves/operator.rs"]
+mod operator;
 #[path = "moves/recovery.rs"]
 mod recovery;
 use common::*;
@@ -724,7 +726,7 @@ fn a_lost_target_gives_the_orb_back() {
         c.kill_agent(B);
         c.wait_connected(1);
         if *how == "removed" {
-            assert_ok(&c.admin(&["agent", "remove", B]), "agent remove");
+            assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "agent remove");
         } else {
             let state = state_dir(&c, B);
             for f in ["agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm"] {

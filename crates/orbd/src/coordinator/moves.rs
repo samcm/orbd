@@ -575,7 +575,7 @@ impl Core {
             .unwrap_or_default()
     }
 
-    fn backend_of(&self, at: &Location) -> Option<Arc<dyn ComputeBackend>> {
+    pub(super) fn backend_of(&self, at: &Location) -> Option<Arc<dyn ComputeBackend>> {
         self.backends.get(at.backend_id()).cloned()
     }
 
@@ -643,6 +643,12 @@ impl Core {
             (Phase::Fencing | Phase::Copying, MoveStepKind::Discard, Ok(_))
                 if at_target && recovered =>
             {
+                self.tell_waiting(&orb, &format!(
+                    "the coordinator restarted while the orb was being moved to {to}, which says that it has nothing of it: it stays on {from}",
+                    to = name(&m.target),
+                    from = name(&m.source),
+                ))
+                .await?;
                 self.abort_move(&m, "the coordinator restarted").await
             }
             // This database is older than the commit.
@@ -859,6 +865,19 @@ impl Core {
         Ok(())
     }
 
+    /// A line in the output of the jobs that wait for `orb`.
+    async fn tell_waiting(&mut self, orb: &OrbRecord, line: &str) -> Result<()> {
+        let i = orb.identity.clone();
+        let waiting = self
+            .db
+            .call(move |c| store::queued_for(c, i.amp_endpoint.as_str(), i.amp_orb_id.as_str()))
+            .await?;
+        for q in waiting {
+            self.send_progress(q.invocation_id, line.to_owned());
+        }
+        Ok(())
+    }
+
     async fn fenced(&mut self, m: MoveRow, orb: OrbRecord, f: Fenced) -> Result<()> {
         // A row without `Live` is one of another process, given up at the start.
         let Some((memory, estimate)) = self.moves.get(&m.id).map(|l| (l.memory, l.estimate)) else {
@@ -931,7 +950,8 @@ impl Core {
             .call(move |c| commit(c, id, generation, memory))
             .await?;
         if !moved {
-            return self.abort_move(&m, "the orb was used meanwhile").await;
+            let why = "the orb was used, or its target removed, meanwhile";
+            return self.abort_move(&m, why).await;
         }
         crate::crash_point!("coordinator::move::committed");
         if let Some(b) = self.backend_of(&m.source) {
@@ -1796,6 +1816,18 @@ impl Core {
             if matches!(head.action, ReqAction::Delete) && self.lost(&orb) {
                 return Ok(None);
             }
+            // Only for an operator: by Amp's word alone no orb is given up that another agent
+            // may have.
+            if matches!(head.action, ReqAction::Delete)
+                && head.fingerprint == Some(store::by_operator(orb.id))
+                && let Some(peer) = self.delete_gone(&orb).await?
+            {
+                let what = format!("delete: the orb was on {peer}, which is gone; forgotten here");
+                return self
+                    .finish_plain(head, Status::Succeeded, &what)
+                    .await
+                    .map(Some);
+            }
             let why = doubt.unwrap_or_default();
             let why = format!("it is not certain where the orb is: {why}");
             return self.refuse_moving(head, &orb, why).await.map(Some);
@@ -1921,7 +1953,7 @@ fn get_move(c: &Connection, id: MoveId) -> Result<Option<MoveRow>> {
     .optional()?)
 }
 
-fn all_moves(c: &Connection) -> Result<Vec<MoveRow>> {
+pub(super) fn all_moves(c: &Connection) -> Result<Vec<MoveRow>> {
     let mut st = c.prepare_cached(&format!("SELECT {COLS} FROM moves ORDER BY created_ms"))?;
     Ok(st
         .query_map([], move_row)?
@@ -2044,6 +2076,9 @@ pub(super) fn adopt(
         if open {
             bail!("orb {orb} has an open command");
         }
+        if crate::backend::fleet::is_removed(&tx, to)? {
+            bail!("{} was removed meanwhile", name(to));
+        }
         // None of them says where it is any more; above all none may have `to` delete it.
         tx.execute("DELETE FROM moves WHERE orb_id = ?1", [orb.to_string()])?;
         let id = MoveId::generate();
@@ -2111,6 +2146,7 @@ fn commit(c: &mut Connection, id: MoveId, generation: u64, memory: bool) -> Resu
         || memory && asleep_on(&orb.observation.state).is_none()
         || store::open_command(&tx, m.orb)?.is_some()
         || store::is_tombstoned(&tx, m.orb)?
+        || crate::backend::fleet::is_removed(&tx, &m.target)?
     {
         return Ok(false);
     }
@@ -2334,6 +2370,17 @@ mod tests {
         .unwrap();
         assert!(!commit(&mut c, id, 5, true).unwrap());
         assert_eq!(store::get_orb(&c, o).unwrap().unwrap().location, at("a"));
+        // Nor to an agent that was removed meanwhile.
+        c.execute_batch(
+            "DELETE FROM delete_tombstones;
+             INSERT INTO agents VALUES ('b', 'k', 1, 1, 2)",
+        )
+        .unwrap();
+        assert!(!commit(&mut c, id, 5, true).unwrap());
+        assert!(adopt(&mut c, o, &at("b"), 5, None, 9).is_err());
+        c.execute("UPDATE agents SET removed_ms = NULL", [])
+            .unwrap();
+        assert!(commit(&mut c, id, 5, true).unwrap());
         assert!(store::idle_orbs(&c, u64::MAX >> 1).unwrap().is_empty());
     }
 

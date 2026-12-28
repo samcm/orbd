@@ -320,7 +320,7 @@ fn the_last_copy_outlives_a_removed_target() {
         std::fs::remove_dir_all(state_dir(&c, B)).unwrap();
         c.wait_connected(0);
         std::thread::sleep(Duration::from_secs(2));
-        let removed = c.admin(&["agent", "remove", B]);
+        let removed = c.admin(&["agent", "remove", B, "--force"]);
         assert_ok(&removed, "agent remove");
         assert!(
             removed.stderr.contains("amp-1") && removed.stderr.contains("may still have a copy"),
@@ -725,7 +725,7 @@ fn a_claim_is_followed_only_by_order() {
         c.wait_connected(2);
         std::thread::sleep(Duration::from_secs(2));
         if *removed {
-            assert_ok(&c.admin(&["agent", "remove", A]), "agent remove");
+            assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "agent remove");
         }
         std::thread::sleep(Duration::from_secs(4));
         assert_eq!(agent_of(&c), A);

@@ -607,7 +607,12 @@ impl Core {
         self.finish_req(req, result).await
     }
 
-    async fn finish_plain(&mut self, req: &Req, status: Status, msg: &str) -> Result<Step> {
+    pub(super) async fn finish_plain(
+        &mut self,
+        req: &Req,
+        status: Status,
+        msg: &str,
+    ) -> Result<Step> {
         self.finish_req(req, StoredResult::plain(status, msg))
             .await?;
         Ok(Step::Finished)

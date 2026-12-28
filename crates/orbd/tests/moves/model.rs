@@ -419,9 +419,15 @@ impl World {
             });
         }
         let phases: Vec<_> = moves(&self.c).into_iter().map(|m| m.1).collect();
-        let j = self.c.admin(&["agent", "remove", AGENTS[gone]]);
+        let mut j = self.c.admin(&["agent", "remove", AGENTS[gone]]);
+        // Without force only if the orb is not lost by that.
+        let by_force = j.code != 0;
+        if by_force {
+            assert!(j.stderr.contains("amp-1: "), "{}", j.stderr);
+            j = self.c.admin(&["agent", "remove", AGENTS[gone], "--force"]);
+        }
         self.log.push(format!(
-            "{from} with {at_source}, the other with {at_target}, {ms} ms: remove {} in {phases:?}, restarted: {restarted}: {} {}",
+            "{from} with {at_source}, the other with {at_target}, {ms} ms: remove {} in {phases:?}, by force: {by_force}, restarted: {restarted}: {} {}",
             AGENTS[gone],
             j.code,
             j.stderr.trim()
@@ -436,6 +442,7 @@ impl World {
 
         let left = AGENTS[left];
         let has = self.has_all(left);
+        assert!(has || by_force, "lost\n{}", self.log.join("\n"));
         let mut spawn = self.job("spawn");
         if spawn.code != 0 && has {
             let args = ["orb", "move", "amp-1", "--cancel", "--old-copy"];

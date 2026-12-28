@@ -110,27 +110,6 @@ fn req_row(row: &Row) -> rusqlite::Result<Req> {
     })
 }
 
-// --- meta ----------------------------------------------------------------------------
-
-/// Durably raises and returns the controller epoch: agents refuse any lower than the highest
-/// they have seen. At least the time in ms, so that this database put back from a backup,
-/// started fewer times since than before, is still taken for the latest.
-pub fn bump_epoch(c: &mut Connection, now: u64) -> Result<u64> {
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO meta(key, value) VALUES ('controller_epoch', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = max(value + 1, ?1)",
-        [now as i64],
-    )?;
-    let v: i64 = tx.query_row(
-        "SELECT value FROM meta WHERE key = 'controller_epoch'",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.commit()?;
-    Ok(v as u64)
-}
-
 // --- reads ---------------------------------------------------------------------------
 
 pub fn get_orb_by_identity(c: &Connection, ep: &str, orb: &str) -> Result<Option<OrbRecord>> {
@@ -200,6 +179,31 @@ pub fn observe(
         params![orb.to_string(), js(&obs), generation as i64],
     )?;
     reserve_for(c, orb, state)
+}
+
+/// Records `orb` as deleted without a command: no agent has it any more.
+pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = get_orb(&tx, orb)? else {
+        bail!("orb {orb} is gone");
+    };
+    if open_command(&tx, orb)?.is_some() || super::moves::holding_move(&tx, orb)?.is_some() {
+        bail!("orb {orb} was used meanwhile");
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            rec.identity.amp_endpoint.as_str(),
+            rec.identity.amp_orb_id.as_str(),
+            orb.to_string(),
+            now as i64
+        ],
+    )?;
+    let deleted = OrbState::known(StableOrbState::Deleted);
+    observe(&tx, orb, &deleted, rec.observation.generation, now)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Applies what the orb's host reports outside any command: only that an orb recorded
@@ -2022,27 +2026,5 @@ pub(crate) mod tests {
         for id in [pending, young, ran, live] {
             assert!(left(&c, id));
         }
-    }
-
-    /// Each start has a higher epoch, also after a clock step back or from a backup.
-    #[test]
-    fn epochs_only_rise() {
-        let mut c = crate::coordinator::db::test_connection();
-        assert_eq!(bump_epoch(&mut c, 1_000).unwrap(), 1_000);
-        let backup: i64 = c
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'controller_epoch'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(bump_epoch(&mut c, 900).unwrap(), 1_001);
-        assert_eq!(bump_epoch(&mut c, 2_000).unwrap(), 2_000);
-        c.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'controller_epoch'",
-            [backup],
-        )
-        .unwrap();
-        assert_eq!(bump_epoch(&mut c, 3_000).unwrap(), 3_000);
     }
 }

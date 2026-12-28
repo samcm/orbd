@@ -1232,7 +1232,9 @@ pub fn release(orb: OrbId, state_dir: &Path) {
 /// lowest free one, durably claimed.
 fn allocate(dir: &Path, orb: OrbId) -> Result<u32, String> {
     let _g = ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir)
+        .and_then(|()| super::fsutil::fsync_dir(dir.parent().unwrap_or(dir)))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     let owner = orb.to_string();
     let mut used = std::collections::HashSet::new();
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
@@ -1379,6 +1381,12 @@ fn build_namespace(
     })
 }
 
+/// The MAC address of every orb's gateway, its TAP (each is alone with its guest in a
+/// namespace). A guest that wakes with its memory still has the one it knew: with another
+/// one, on a TAP built again or on the host the orb was moved to, what it sends is lost
+/// until it asks again, up to a minute later.
+const GATEWAY_MAC: &str = "52:54:01:00:00:01";
+
 /// A persistent TAP in `netns`, owned by `owner` if given.
 fn build_tap(netns: &str, owner: Option<Ids>) -> Result<(), String> {
     let mut args: Vec<String> = ["-n", netns, "tuntap", "add", "dev", TAP, "mode", "tap"]
@@ -1392,7 +1400,8 @@ fn build_tap(netns: &str, owner: Option<Ids>) -> Result<(), String> {
             o.gid.to_string(),
         ]);
     }
-    ip(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    ip(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    ip(&["-n", netns, "link", "set", TAP, "address", GATEWAY_MAC])
 }
 
 /// A TAP's owner and group (None each: anyone with `CAP_NET_ADMIN`).

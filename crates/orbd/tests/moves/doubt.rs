@@ -124,7 +124,7 @@ fn what_removing_an_agent_does_is_said() {
         c.start_coordinator("");
         c.kill_agent(gone);
         c.wait_connected(1);
-        let j = c.admin(&["agent", "remove", gone]);
+        let j = c.admin(&["agent", "remove", gone, "--force"]);
         assert_ok(&j, "agent remove");
         if *gone == A {
             assert!(j.stderr.contains("is given up"), "{}", j.stderr);
@@ -294,7 +294,7 @@ fn an_old_coordinator_never_takes_the_old_copy_by_itself() {
         restore(&c, "coordinator", &old);
         c.start_coordinator("");
         c.wait_connected(0);
-        assert_ok(&c.admin(&["agent", "remove", B]), "agent remove");
+        assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "agent remove");
         c.start_agent(A, "");
         c.wait_connected(1);
         std::thread::sleep(Duration::from_secs(4));
@@ -419,7 +419,7 @@ fn an_orb_that_went_through_a_retired_agent() {
     c.wait_connected(2);
     std::thread::sleep(Duration::from_secs(5));
     refused(&c);
-    assert_ok(&c.admin(&["agent", "remove", B]), "remove");
+    assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "remove");
     let j = locate(&c, C, false);
     assert_ok(&j, "locate");
     assert!(j.stdout.contains("agent-c has the orb"), "{}", j.stdout);

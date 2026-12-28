@@ -240,8 +240,10 @@ pub struct MoveHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
-    /// Set if it said, when it last connected, that it can move orbs of the runtime asked
-    /// about.
+    /// Whether it has the runtime asked about, as it said when it last connected; None if it
+    /// has not since this process started.
+    pub runs: Option<bool>,
+    /// Set if it said then that it can move orbs of that runtime.
     pub support: Option<crate::model::MoveSupport>,
 }
 

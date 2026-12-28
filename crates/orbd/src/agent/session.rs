@@ -103,6 +103,7 @@ pub(super) async fn run_loop(sh: &Arc<Shared>) {
 
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
+    let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
@@ -133,6 +134,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
         capacity: Some(sh.capacity.into()),
         project_snapshot_keys,
         overflow: sh.config.agent.overflow,
+        highest_epoch,
     })))
 }
 

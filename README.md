@@ -282,9 +282,12 @@ image then feeds root-run tar and ext4 tooling on every agent. An agent with
 `images.builder` (macOS) builds in that container instead.
 
 `orbd agent list` and `orbd agent remove <id>`
-manage agents; a removed agent's orbs stay on it, unavailable, and can no longer be moved
-off it (`orbd orb move`, below, needs both agents). Removing one names the unfinished moves
-it is part of and what becomes of them. `orbd agent list` shows
+manage agents. Removing one is for good: it can never connect again. It is therefore refused
+while orbs that are not deleted are recorded on the agent, or it has the only copy of one that
+is being moved; it lists them, and which of them `orbd orb move <orb> --to <agent>` (below) can
+still move off it (both agents must be connected for that). An agent that is dead for good is
+removed with `--force`: its orbs stay recorded on it, and no job for them works any more, a
+delete neither. Either way it says what becomes of unfinished moves. `orbd agent list` shows
 each agent's orbs, its reservations against its capacity, and its disk: free, allocated
 by orbd, reserved and limit (also exported as `orbd_agent_disk_*_bytes` and
 `orbd_reserved_disk_bytes`).
@@ -537,13 +540,25 @@ longer fit. orbd then does not guess: the orb gets no commands, nothing is delet
 - `orbd orb locate <amp orb id> --on <agent>` settles it. It asks every agent, prints what each
   has of the orb, with the number of the last command it took and when it was last used, and
   makes that agent's the orb. It wants `--force` when another agent has a newer copy or cannot
-  be asked, and refuses while another agent runs the orb. Start all agents first.
+  be asked (it is away, or its orbd is too old; agents that do not run such orbs do not count),
+  and refuses while another agent runs the orb. Start all agents first.
 - Other copies stay, unused; `orbd status` shows them. `orbd orb delete-copy <amp orb id> --on
   <agent>` deletes one once the orb's own agent confirms that it has the orb, at least as
-  recent. It wants `--force` unless the two agents or the coordinator know of the move by which
-  the orb left there: that may be the only copy.
+  recent. If there is no copy, it says so, and it leaves files that the agent's records do not
+  explain. It wants `--force` unless the two agents or the coordinator know of the move by
+  which the orb left there: that may be the only copy.
 - An orb whose agent has nothing of it any more is not started on an empty disk. If no other
-  agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over.
+  agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over. So
+  does `orbd orb delete --force` if its agent says that it moved the orb to one that was removed.
+- `orbd status` says that the coordinator's database is from a backup, if agents know of a later
+  start of the coordinator, until all of them have connected. Connect them before you use orbs
+  that may have moved. Nothing is blocked by it.
+- Agents refuse a coordinator that started before one they have seen, by a number (its epoch)
+  that rises with the clock: this is what keeps them from obeying two coordinators with a copy
+  of the same state directory. They also refuse one put back from a backup if its clock was
+  ahead before. `orbd status` names them. If no other coordinator runs, `orbd agent take-over`,
+  then a restart of the coordinator, has them accept it. orbd does not do so by itself, as two
+  running coordinators would then take the agents from each other in turn.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
   after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`

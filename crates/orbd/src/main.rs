@@ -126,9 +126,23 @@ enum AgentCommand {
     /// List enrolled agents (run on the coordinator).
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     List(OperatorArgs),
-    /// Revoke an agent for good; its orbs stay recorded on it, unavailable.
+    /// Have the agents that refuse this coordinator accept it from its next start on
+    /// (`orbd status` names them). They refuse it because they have seen one with a higher
+    /// epoch: its clock was ahead before a backup was put back, or another coordinator runs
+    /// with a copy of the state directory. Make sure that none does: agents then obey only
+    /// this one.
+    TakeOver {
+        #[command(flatten)]
+        coordinator: CoordinatorArgs,
+    },
+    /// Revoke an agent for good: it can never connect again. Refused while orbs are on it,
+    /// which would be lost with it; it lists them, and which of them can be moved.
     Remove {
         agent_id: String,
+        /// Though orbs are on it, e.g. because the agent is dead for good. They stay
+        /// recorded on it, and no job for them works any more.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         coordinator: CoordinatorArgs,
     },
@@ -538,21 +552,29 @@ fn main() -> anyhow::Result<()> {
             orbd::cli::status::agent_list(&socket(&op.coordinator)?, op.json).await
         }),
         Command::Agent {
+            manage: Some(AgentCommand::TakeOver { coordinator }),
+            ..
+        } => rt.block_on(async {
+            println!(
+                "{}",
+                admin::cli_take_over(&admin_socket(&coordinator)?).await?
+            );
+            Ok(())
+        }),
+        Command::Agent {
             manage:
                 Some(AgentCommand::Remove {
                     agent_id,
+                    force,
                     coordinator,
                 }),
             ..
         } => rt.block_on(async {
             let socket = admin_socket(&coordinator)?;
-            for l in orbd::cli::orbs::moves_of_agent(&socket, &agent_id)
-                .await
-                .unwrap_or_default()
-            {
+            for l in admin::cli_remove(&socket, &agent_id, force).await? {
                 eprintln!("{l}");
             }
-            admin::cli_remove(&socket, &agent_id).await
+            Ok(())
         }),
         Command::Status {
             check,

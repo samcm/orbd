@@ -70,8 +70,8 @@ use super::vm::jail::{self, Ids, Jailer};
 use super::vm::net::{self, NetAttachment};
 use super::vm::process::{self, CpuIdentity, KernelIdentity, LaunchKind, Process, VmmIdentity};
 use super::vm::{
-    OrbLocks, SAVES, adopt_net, bounded, copy_disk, create_private_dir, file_digest, io_err, log,
-    log_tail, machine_id, on_path, publish_project,
+    OrbLocks, SAVES, adopt_net, bounded, copy_disk, create_private_dir, create_private_dir_durable,
+    file_digest, io_err, log, log_tail, machine_id, on_path, publish_project,
 };
 use super::{
     ArchiveInfo, CheckpointInfo, FlushOutcome, GuestControl, HeldSleep, OpContext, Runtime,
@@ -298,7 +298,7 @@ impl FirecrackerRuntime {
             RuntimeError::Other(format!("firecracker runtime: {what}: {e}"))
         };
         for d in ["orbs", "projects", "staging", "trash"] {
-            create_private_dir(&state_dir.join(d)).map_err(|e| other(d, &e))?;
+            create_private_dir_durable(&state_dir.join(d)).map_err(|e| other(d, &e))?;
         }
         let fc_run = run_dir.join("firecracker");
         std::fs::create_dir_all(&fc_run).map_err(|e| other("run dir", &e))?;

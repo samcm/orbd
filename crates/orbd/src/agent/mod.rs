@@ -538,6 +538,11 @@ pub async fn run(
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.agent.state_dir)?;
+    // Its own entry too: another agent deletes its copy of an orb once it is in there. The
+    // parent may not be readable to this agent, which then did not create it either.
+    if let Some(parent) = config.agent.state_dir.canonicalize()?.parent() {
+        let _ = orbd_vm::fsutil::fsync_dir(parent);
+    }
     std::fs::create_dir_all(&config.agent.run_dir)?;
     let _lock = acquire_lock(&config.agent.run_dir.join("agent.lock"))?;
     let first_init = !config.db_path().exists();

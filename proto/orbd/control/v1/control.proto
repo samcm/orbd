@@ -468,6 +468,9 @@ message Hello {
   // Overflow agent (e.g. a laptop or workstation): a new orb goes here only when no other
   // agent fits it.
   bool overflow = 8;
+  // The highest controller epoch the agent has accepted (0: none, or an older agent). It
+  // refuses a coordinator with a lower one.
+  uint64 highest_epoch = 9;
 }
 
 message Heartbeat {
@@ -778,9 +781,13 @@ service Admin {
   rpc CreateJoinToken(CreateJoinTokenRequest) returns (CreateJoinTokenResponse);
   rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
   // Revokes an agent for good: its outstanding join tokens, live session, renewal and
-  // reconnects. Its orbs stay recorded on it (unavailable): they cannot be moved off a
-  // host that is gone, nor deleted.
+  // reconnects. FAILED_PRECONDITION, changing nothing, while orbs are recorded on it or it
+  // has the only copy of one, unless forced: those stay recorded on it (unavailable), and
+  // cannot be moved off a host that is gone, nor deleted.
   rpc RemoveAgent(RemoveAgentRequest) returns (RemoveAgentResponse);
+  // The operator says that no other coordinator runs: from its next start on, the agents
+  // that refuse this one because they have seen a higher epoch accept it.
+  rpc TakeOver(TakeOverRequest) returns (TakeOverResponse);
 }
 
 message CreateJoinTokenRequest {
@@ -822,10 +829,24 @@ message AgentInfo {
   uint64 memory_available_bytes = 15;
   uint64 memory_reserve_bytes = 16;
   bool overflow = 17; // as in Hello
+  // Set while it refuses this coordinator: the higher epoch it has seen.
+  uint64 refused_epoch = 18;
+  // It has connected since this coordinator started.
+  bool heard = 19;
 }
 
 message ListAgentsResponse {
   repeated AgentInfo agents = 1;
+  // When agents were found to know of a later start of the coordinator than its database,
+  // which was therefore put back from a backup; 0 once every agent has connected since.
+  uint64 restored_unix_ms = 2;
+}
+
+message TakeOverRequest {}
+
+message TakeOverResponse {
+  // The agents that refused this coordinator; it goes above their epochs at its next start.
+  repeated string agent_ids = 1;
 }
 
 // Also served on the admin socket: the coordinator's orbs.
@@ -1074,6 +1095,12 @@ message MoveOrbResponse {
 
 message RemoveAgentRequest {
   string agent_id = 1;
+  bool force = 2;
 }
 
-message RemoveAgentResponse {}
+message RemoveAgentResponse {
+  // One line for each orb that was on it, or that only it had.
+  repeated string lost = 1;
+  // One line for each move it was part of whose orb is elsewhere.
+  repeated string moves = 2;
+}

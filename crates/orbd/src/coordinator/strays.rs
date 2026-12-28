@@ -42,15 +42,21 @@ type Answers = HashMap<Location, Held>;
 pub(super) enum Reach {
     Here,
     Away,
+    /// Connected, with an orbd that knows no moves.
+    Old,
+    /// It does not have the orb's runtime, so it can have got nothing of the orb.
+    Unfit,
     /// For good.
     Removed,
 }
 
 impl Reach {
     fn of(h: &MoveHost) -> Self {
-        match (h.removed, h.connected && h.support.is_some()) {
-            (true, _) => Self::Removed,
-            (_, true) => Self::Here,
+        match (h.removed, h.connected, h.runs) {
+            (true, ..) => Self::Removed,
+            (_, true, _) if h.support.is_some() => Self::Here,
+            (_, _, Some(false)) => Self::Unfit,
+            (_, true, _) => Self::Old,
             _ => Self::Away,
         }
     }
@@ -226,11 +232,15 @@ fn locate(
             }
             // Gone for good, and only of interest if it had the orb.
             (None, Reach::Removed) if at != location => continue,
+            // Unless it listed the orb.
+            (None, Reach::Unfit) if at != location && !held.contains_key(at) => continue,
             (None, reach) => {
                 silent.push(host.clone());
                 match reach {
                     Reach::Removed => "was removed",
                     Reach::Away => "is not connected",
+                    Reach::Old => "runs an orbd too old to say what it has",
+                    Reach::Unfit => "does not run orbs of this type now, so it cannot say",
                     Reach::Here => "does not answer",
                 }
                 .into()
@@ -299,6 +309,21 @@ fn delete(location: &Location, o: &Order, held: &Answers) -> std::result::Result
     let Some(copy) = held.get(&o.at).filter(|h| h.checked) else {
         return Err(format!("{from} does not say what it has"));
     };
+    // Never "deleted" for what is still there, or never was.
+    let not = match copy.holding {
+        Holding::Orb | Holding::Fenced | Holding::NoDisk => None,
+        Holding::Nothing | Holding::Deleted | Holding::Released => Some(""),
+        Holding::Unclear => Some(
+            ". If you do not need them, delete the orb's directory in orbs/ in its state \
+             directory there",
+        ),
+        Holding::Partial | Holding::Staged => {
+            Some(". That goes by itself once the orb's agent has said that it has the orb")
+        }
+    };
+    if let Some(more) = not {
+        return Err(format!("{from} {}{more}", copy.says()));
+    }
     if !matches!(own.holding, Holding::Orb | Holding::Deleted) || copy.generation > own.generation {
         return Err(format!(
             "{at} does not say that it has the orb, at least as recent as the copy: that may be \
@@ -339,6 +364,41 @@ impl Core {
             .get(&orb.id)
             .and_then(|s| s.held.get(&orb.location));
         own.is_some_and(Held::is_lost)
+    }
+
+    /// The agent the orb went to by its own agent's word, if that one is gone for good, or not
+    /// known here: then nobody can say more, and only a delete makes sense. Not while another
+    /// agent has something of it.
+    fn went_with(&self, orb: &OrbRecord) -> Option<String> {
+        let held = &self.strays.get(&orb.id)?.held;
+        let own = held.get(&orb.location)?;
+        let peer = peer_of(&orb.location, &own.peer)?;
+        let host = self
+            .backend_of(&peer)?
+            .move_host(&peer, &orb.spec.template.target);
+        let elsewhere = held
+            .iter()
+            .any(|(at, h)| *at != orb.location && !h.is_lost() && h.holding != Holding::Released);
+        (own.checked
+            && own.holding == Holding::Released
+            && host.is_none_or(|h| h.removed)
+            && !elsewhere)
+            .then(|| name(&peer))
+    }
+
+    /// An operator's delete of an orb that went to an agent which is gone: its own agent has
+    /// nothing to delete, and would refuse. Returns that agent.
+    pub(super) async fn delete_gone(&mut self, orb: &OrbRecord) -> Result<Option<String>> {
+        let Some(peer) = self.went_with(orb) else {
+            return Ok(None);
+        };
+        let id = orb.id;
+        tracing::warn!(orb = %id, %peer, "an operator gives up an orb that went to an agent which is gone");
+        self.db
+            .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
+            .await?;
+        self.strays.remove(&id);
+        Ok(Some(peer))
     }
 
     fn reach(&self, at: &Location, orb: &OrbRecord) -> Reach {
@@ -501,7 +561,10 @@ impl Core {
         };
         let exists = store::has_disk(&orb);
         let own = s.held.get(&orb.location);
-        let problem = own.and_then(|h| doubt(&orb.location, h, &rows, exists));
+        let mut problem = own.and_then(|h| doubt(&orb.location, h, &rows, exists));
+        if let (Some(why), Some(_)) = (&mut problem, self.went_with(&orb)) {
+            why.push_str(NOBODY);
+        }
         let checked = own.is_some_and(|h| h.checked && !h.may_change());
         let certain = own.filter(|h| h.checked && h.has_orb()).is_some() && problem.is_none();
         let changed = s.problem != problem;
@@ -950,21 +1013,61 @@ mod tests {
         assert!(e.contains("a runs the orb now"), "{e}");
         // Only by force.
         let away = [("a", Reach::Away), ("b", Reach::Here)];
+        let old = [all[0], all[1], ("c", Reach::Old)];
         let removed = [("a", Reach::Removed), ("b", Reach::Here)];
         for (hosts, said, why) in [
             (
-                &all,
+                &all[..],
                 vec![("a", has(Fenced, 6, "b")), b.clone()],
                 "a newer copy",
             ),
             (&all, vec![("a", has(Orb, 5, "")), b.clone()], "as recorded"),
             (&all, vec![b.clone()], "cannot be asked"),
             (&away, vec![b.clone()], "cannot be asked"),
+            (
+                &old,
+                vec![gone.clone(), b.clone()],
+                "c runs an orbd too old to say",
+            ),
             (&removed, vec![b.clone()], "cannot be asked"),
         ] {
             let e = try_it(false, hosts, &said).unwrap_err();
             assert!(e.contains(why) && e.contains("--force"), "{e}");
             assert!(try_it(true, hosts, &said).is_ok());
+        }
+    }
+
+    /// An agent that has no use for such orbs counts only if it has listed this one.
+    #[test]
+    fn agents_of_another_kind_do_not_count() {
+        let hosts = [("a", Reach::Here), ("b", Reach::Here), ("c", Reach::Unfit)];
+        let mut said = vec![("a", has(Released, 5, "b")), ("b", has(Orb, 5, "a"))];
+        let try_it =
+            |said: &[(&str, Held)]| locate(&at("a"), 5, &order("b", false, &hosts), &answers(said));
+        let all = try_it(&said).unwrap();
+        assert!(!all.contains("\n  c "), "{all}");
+        said.push(("c", Held::new(Orb)));
+        let e = try_it(&said).unwrap_err();
+        assert!(e.contains("c does not run orbs of this type now"), "{e}");
+
+        let host = |connected, runs, moves: bool| MoveHost {
+            removed: false,
+            connected,
+            runs,
+            support: moves.then(|| MoveSupport {
+                format: 1,
+                restore_identity: String::new(),
+            }),
+        };
+        for (h, reach) in [
+            (host(true, Some(true), true), Reach::Here),
+            (host(true, Some(true), false), Reach::Old),
+            (host(true, Some(false), false), Reach::Unfit),
+            (host(false, Some(false), false), Reach::Unfit),
+            (host(false, Some(true), true), Reach::Away),
+            (host(false, None, false), Reach::Away),
+        ] {
+            assert_eq!(Reach::of(&h), reach, "{h:?}");
         }
     }
 

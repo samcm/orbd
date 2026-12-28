@@ -1936,6 +1936,12 @@ impl SecondHost {
     /// Starts agent `id` there. It sees its state directory at `agent-a`'s path, as two
     /// hosts set up alike do.
     fn start(&self, c: &mut Cluster, id: &str, failpoints: &str) {
+        self.start_as(c, id, failpoints, "", &[]);
+    }
+
+    /// The same on a host that differs: `first` runs in its shell before the agent, which is
+    /// started through `through`.
+    fn start_as(&self, c: &mut Cluster, id: &str, failpoints: &str, first: &str, through: &[&str]) {
         let own = c.root().join("agents").join(id).join("state");
         let seen = state(c);
         std::fs::create_dir_all(&own).unwrap();
@@ -1944,12 +1950,13 @@ impl SecondHost {
             cmd.args(["netns", "exec", &self.netns])
                 .args(["unshare", "--mount", "--propagation", "private"])
                 .args(["sh", "-euc"])
-                .arg(
+                .arg(format!(
                     "mount -t tmpfs tmpfs /run/netns; mount --bind \"$1\" \"$2\"; \
-                     shift 2; exec \"$@\"",
-                )
+                     shift 2; {first} exec \"$@\""
+                ))
                 .arg("sh")
                 .args([&own, &seen])
+                .args(through)
                 .arg(agent.get_program())
                 .args(agent.get_args().map(|a| match a == own.as_os_str() {
                     true => seen.as_os_str(),
@@ -2106,6 +2113,83 @@ fn orbs_move_between_agents() {
     assert_eq!(wait_marker(&on_a), (false, id), "the same disk");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     assert!(!on_a.exists() && !on_b.exists());
+}
+
+/// Memory goes only to a host that is alike: not to one with another kernel, microcode or CPU
+/// model. There the orb goes without it, if told to, and boots from its disk.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn memory_does_not_move_to_a_different_host() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        return;
+    }
+    let mut c = cluster(1);
+    let second = SecondHost::new(&c);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    let (_, id) = wait_marker(&on_a);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let edited = |sed: &str| {
+        format!(
+            "sed -E '{sed}' /proc/cpuinfo >/run/netns/cpuinfo; \
+             ! cmp -s /proc/cpuinfo /run/netns/cpuinfo || exit 9; \
+             mount --bind /run/netns/cpuinfo /proc/cpuinfo;"
+        )
+    };
+    let hosts = [
+        (
+            "microcode",
+            edited(r"s/^(microcode\s*:).*/\1 0x1/"),
+            &[][..],
+        ),
+        ("CPU model", edited(r"s/^(model\s*:).*/\1 1/"), &[]),
+        (
+            "CPU name",
+            edited(r"s/^(model name\s*:).*/\1 Another CPU/"),
+            &[],
+        ),
+        // Its release then begins with 2.6.
+        ("kernel", String::new(), &["setarch", "--uname-2.6"]),
+    ];
+    for (what, first, through) in &hosts {
+        second.start_as(&mut c, "agent-b", "", first, through);
+        c.wait_connected(2);
+        let j = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+        assert_eq!(j.code, 4, "another {what}: {}{}", j.stdout, j.stderr);
+        assert!(
+            j.stderr.contains("--lose-processes"),
+            "{what}: {}",
+            j.stderr
+        );
+        eprintln!("another {what}: {}", j.stderr.trim());
+        assert_eq!(checkpoint_files(&on_a).len(), 1);
+        if *what != "kernel" {
+            c.kill_agent("agent-b");
+            wait_until(Duration::from_secs(20), "agent session ended", || {
+                c.connected_agents() == Some(1)
+            });
+        }
+    }
+    let j = c.admin(&[
+        "orb",
+        "move",
+        "amp-1",
+        "--to",
+        "agent-b",
+        "--lose-processes",
+    ]);
+    assert_ok(&j, "without its memory");
+    let on_b = c
+        .root()
+        .join("agents/agent-b/state/orbs")
+        .join(on_a.file_name().unwrap());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "boot there");
+    assert_eq!(wait_marker(&on_b), (false, id), "the same disk");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
 /// The agent before the switch in [`carry_over`].
@@ -3099,6 +3183,118 @@ fn restricted_egress_reaches_only_its_allowlist() {
         }
         assert!(!table().contains(": goto egress"), "{}", table());
     }
+}
+
+/// An orb with restricted egress moves with its policy: on each agent it wakes on, with its
+/// memory, it reaches its allowlist and nothing else.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_moved_orb_keeps_its_restricted_egress() {
+    use upstream::a;
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        return;
+    }
+    let _up = upstream::start(vec![
+        (
+            "allowed.orbd.test",
+            vec![a("allowed.orbd.test", [1, 0, 0, 1])],
+        ),
+        (
+            "denied.orbd.test",
+            vec![a("denied.orbd.test", [1, 1, 1, 1])],
+        ),
+    ]);
+    let mut c = cluster(1);
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let egress = r#"{ domains: [allowed.orbd.test], allow: ["tcp:9.9.9.9:443"] }"#;
+    std::fs::write(
+        &path,
+        format!("{}\n    egress: {egress}\n", yaml.trim_end()),
+    )
+    .unwrap();
+    c.agent_env.push(("ORBD_DNS".into(), upstream::ADDR.into()));
+    let second = SecondHost::new(&c);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    let spawn = |c: &Cluster, probe: &[&str]| {
+        let envs = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_PROBE";
+        let env = [("E2E_PROBE", &*probe.join(" ")), ("ORB_ENVS", envs)];
+        let job = c.dispatch("spawn", "amp-1", &env);
+        assert_ok(&job, "spawn");
+        output(&job)
+    };
+    let all = [
+        ("allowed.orbd.test:443", "open"),
+        ("9.9.9.9:443", "open"),
+        ("allowed.orbd.test:80", "dropped"),
+        ("1.1.1.1:443", "dropped"),
+        ("denied.orbd.test:443", "unresolved"),
+    ];
+    let targets = all.map(|(t, _)| t);
+    let check = |orb: &Path, from: usize| {
+        let got = probes(orb, from, &targets);
+        for (t, want) in all {
+            assert_eq!(got[t], want, "{t}");
+        }
+    };
+    spawn(&c, &targets);
+    let on_a = orb_dir(&c);
+    let on_b = c
+        .root()
+        .join("agents/agent-b/state/orbs")
+        .join(on_a.file_name().unwrap());
+    check(&on_a, 0);
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(2);
+    let table = |netns: Option<&str>| {
+        let nft = ["nft", "list", "table", "inet", "orbd"];
+        let args = match netns {
+            Some(n) => [&["ip", "netns", "exec", n][..], &nft].concat(),
+            None => nft.to_vec(),
+        };
+        let out = std::process::Command::new(args[0])
+            .args(&args[1..])
+            .output();
+        String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
+    };
+    let move_to = |to: &str, from: &Path| {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        let j = c.admin(&["orb", "move", "amp-1", "--to", to]);
+        assert_ok(&j, to);
+        assert!(j.stdout.contains("with its memory"), "{}", j.stdout);
+        wait_until(Duration::from_secs(20), "the source's copy deleted", || {
+            !from.exists()
+        });
+    };
+
+    // That agent's namespace reaches nothing outside: its rules are looked at instead, and
+    // that the orb reaches its DNS proxy.
+    move_to("agent-b", &on_a);
+    let from = console(&on_b).len();
+    let said = spawn(&c, &["denied.orbd.test:443", "1.1.1.1:443"]);
+    assert!(said.contains("restored checkpoint"), "{said}");
+    let t = table(Some(&second.netns));
+    assert_eq!(t.matches(": goto egress").count(), 1, "{t}");
+    assert!(t.contains("9.9.9.9"), "its allow rule: {t}");
+    let got = probes(&on_b, from, &["denied.orbd.test:443", "1.1.1.1:443"]);
+    assert_ne!(got["1.1.1.1:443"], "open");
+    assert_eq!(got["denied.orbd.test:443"], "unresolved");
+    let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
+    assert!(log.contains("not on the orb type's egress list"), "{log}");
+    assert!(!table(None).contains(": goto egress"), "{}", table(None));
+
+    // And back, where the internet is.
+    move_to("agent-a", &on_b);
+    let from = console(&on_a).len();
+    let said = spawn(&c, &targets);
+    assert!(said.contains("restored checkpoint"), "{said}");
+    check(&on_a, from);
+    let t = table(None);
+    assert_eq!(t.matches(": goto egress").count(), 1, "{t}");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
 /// An archived disk needs the room of what it unpacks to, not only its own.

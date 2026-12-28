@@ -634,6 +634,8 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
             "wake check",
             if starting {
                 "starting now".into()
+            } else if let Some((who, what)) = o.r#move.as_ref().and_then(MoveJson::holds_wake) {
+                format!("waits for {who} to {what}")
             } else if o.wake_blockers.is_empty() {
                 "fits on its agent now".into()
             } else {
@@ -912,6 +914,15 @@ impl MoveJson {
         Duration::from_millis(now.saturating_sub(self.began_unix_ms))
     }
 
+    /// The agent a wake waits for, and what it is to do first.
+    fn holds_wake(&self) -> Option<(&str, &'static str)> {
+        Some(match self.phase.as_deref()? {
+            "committed" => (self.to.as_deref()?, "take the orb over"),
+            "aborting" => (self.from.as_deref()?, "take the orb back"),
+            _ => return None,
+        })
+    }
+
     /// How far it is, in one line.
     pub fn line(&self, now: u64) -> String {
         let or = |s: &Option<String>| s.clone().unwrap_or_default();
@@ -1006,53 +1017,6 @@ pub async fn copy(
     };
     let r = r.map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: {not}"))))?;
     done(orb, "copy", r.into_inner().message, json)
-}
-
-/// What removing `agent` does to unfinished moves, one line each.
-pub async fn moves_of_agent(socket: &Path, agent: &str) -> Result<Vec<String>, CliError> {
-    let orbs = orbs_client(socket)
-        .await?
-        .list_orbs(pb::ListOrbsRequest {})
-        .await
-        .map_err(|s| CliError::from_status(&s, None))?
-        .into_inner()
-        .orbs;
-    let mut out = Vec::new();
-    for o in &orbs {
-        let Some(m) = &o.r#move else { continue };
-        let (from, to, here) = (&m.from, &m.to, o.agent_id == agent);
-        // Then this database may be older than what the orb did there.
-        let restarted = match to == agent {
-            true => {
-                " (if the coordinator restarted since it began, only by `orbd orb move <id> --cancel --old-copy`)"
-            }
-            false => "",
-        };
-        let what = match m.phase.as_str() {
-            "fencing" | "copying" if from == agent || to == agent => {
-                format!("its move from {from} to {to} is given up{restarted}")
-            }
-            "committed" if to == agent => {
-                format!("it goes back to {from}, if that says that it still has it{restarted}")
-            }
-            "committed" if from == agent => format!(
-                "it is moving to {to}, which has not taken it over yet; the copy here, the only \
-                 other one, is given up"
-            ),
-            "aborting" if from == agent => {
-                format!("it was to stay on this agent; {to} may still have a copy, or nobody")
-            }
-            "releasing" if here => format!(
-                "it is on this agent; {from} may still have a copy from before the move, or have deleted it already. If the orb was not used, {from} not told to delete the copy, and the coordinator not restarted since, it goes back to that by itself; else `orbd orb move <id> --cancel --old-copy` does, if the copy is still there"
-            ),
-            "releasing" if from == agent => {
-                format!("it is on {to}; the old copy here is left behind")
-            }
-            _ => continue,
-        };
-        out.push(format!("{}: {what}", o.amp_orb_id));
-    }
-    Ok(out)
 }
 
 pub async fn move_to(

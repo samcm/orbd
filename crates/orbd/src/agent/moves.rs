@@ -728,20 +728,19 @@ async fn release(sh: &Arc<Shared>, o: &MoveOrder, leftover: Option<&str>) -> Ans
                 .call(move |c| Ok((db::get_orb(c, orb)?, db::open_move_of(c, orb)?)))
                 .await
                 .map_err(failed)?;
-            match here {
-                Some(r) if !r.created || r.is_deleted() => return Ok(Fenced::default()),
-                None => return Ok(Fenced::default()),
-                Some(r)
-                    if r.last_state
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.last_known(), StableOrbState::Running)) =>
-                {
-                    return refuse(
-                        FailureCode::OperationConflict,
-                        "the copy is running here: stop this agent's orbs first",
-                    );
+            let Some(r) = here.filter(|r| r.created && !r.is_deleted()) else {
+                // An operator hears of files that stay.
+                if leftover.is_some() {
+                    nothing_here(sh, orb).await?;
                 }
-                Some(_) => {}
+                return Ok(Fenced::default());
+            };
+            let last = r.last_state.as_ref().map(|s| s.last_known());
+            if matches!(last, Some(StableOrbState::Running)) {
+                return refuse(
+                    FailureCode::OperationConflict,
+                    "the copy is running here: stop this agent's orbs first",
+                );
             }
             // Whoever has the orb never deletes it as what is left of it.
             let to = leftover.filter(|to| *to != sh.identity.agent_id.as_str());
@@ -1074,7 +1073,11 @@ async fn receive(
 ) -> Result<(), CommandFailure> {
     let dir = dir(sh, id);
     let files = dir.join("files");
-    orbd_vm::fsutil::create_private_dir(&dir).map_err(failed)?;
+    // Both entries, before the row that says that the orb is in there: the other copy may
+    // be deleted by that word.
+    for d in [&sh.config.agent.state_dir.join("moves"), &dir] {
+        orbd_vm::fsutil::create_private_dir_durable(d).map_err(failed)?;
+    }
     orbd_vm::fsutil::create_private_dir(&files).map_err(failed)?;
     let started = Instant::now();
     let header = fetch(sh, rt, id, orb, import, files, written, cancel).await?;

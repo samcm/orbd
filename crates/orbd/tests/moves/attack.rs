@@ -141,7 +141,7 @@ fn y13_target_removed_after_the_source_deleted_its_copy() {
     c.wait_connected(1);
     assert_eq!(holders(&c, id), [B], "A's copy is deleted");
     std::thread::sleep(Duration::from_secs(3));
-    show("remove B", &c.admin(&["agent", "remove", B]));
+    show("remove B", &c.admin(&["agent", "remove", B, "--force"]));
     std::thread::sleep(Duration::from_secs(2));
     let at = agent_of(&c);
     c.start_agent(A, "");
@@ -166,7 +166,7 @@ fn y14_target_removed_while_the_source_deletes_its_copy() {
     let id = c.orb_id("amp-1");
     assert_ok(&move_to(&c, B, &[]), "move");
     std::thread::sleep(Duration::from_millis(300));
-    show("remove B", &c.admin(&["agent", "remove", B]));
+    show("remove B", &c.admin(&["agent", "remove", B, "--force"]));
     std::thread::sleep(Duration::from_secs(4));
     let on_a = holders(&c, id).contains(&A);
     assert!(
@@ -188,7 +188,7 @@ fn y21_old_copy_that_is_not_there() {
     c.start_coordinator("");
     c.wait_connected(1);
     std::thread::sleep(Duration::from_secs(2));
-    show("remove B", &c.admin(&["agent", "remove", B]));
+    show("remove B", &c.admin(&["agent", "remove", B, "--force"]));
     c.start_agent(A, "");
     c.wait_connected(1);
     std::thread::sleep(Duration::from_secs(3));
@@ -254,7 +254,7 @@ fn z2_a_cancel_overtaken_by_locate_is_answered() {
     c.kill_agent(B);
     c.wait_connected(0);
     std::thread::sleep(Duration::from_secs(2));
-    assert_ok(&c.admin(&["agent", "remove", B]), "agent remove");
+    assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "agent remove");
     c.start_agent(A, "fake::inspect=sleep(2500)");
     c.wait_connected(1);
     std::thread::sleep(Duration::from_secs(4));
@@ -289,7 +289,7 @@ fn z4_nobody_has_it_and_the_thread_can_start_over() {
     wait_phase(&c, "committed");
     c.kill_agent(A);
     c.wait_connected(1);
-    assert_ok(&c.admin(&["agent", "remove", A]), "remove A");
+    assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "remove A");
     c.kill_agent(B);
     delete_files(&c, B);
     let _ = std::fs::remove_dir_all(state_dir(&c, B).join("moves"));
@@ -327,7 +327,7 @@ fn z8_old_copy_waits_behind_a_release() {
     let id = c.orb_id("amp-1");
     assert_ok(&move_to(&c, B, &[]), "move");
     std::thread::sleep(Duration::from_millis(300));
-    assert_ok(&c.admin(&["agent", "remove", B]), "remove B");
+    assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "remove B");
     let j = c.admin(&OLD);
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(holders(&c, id), [B], "A has deleted its copy");
