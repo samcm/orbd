@@ -1579,7 +1579,8 @@ impl Core {
     ) -> Result<()> {
         let host = self.move_host(&m.source, orb);
         let query = MoveId::generate();
-        let Some(l) = self.moves.get_mut(&m.id) else {
+        // One at a time: an operator waits for the answer of the first.
+        let Some(l) = self.moves.get_mut(&m.id).filter(|l| l.back.is_none()) else {
             return Ok(());
         };
         (l.sent, l.problem) = (Some(Instant::now()), None);
