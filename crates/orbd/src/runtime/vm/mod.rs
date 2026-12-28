@@ -460,7 +460,7 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
     tools: &disktools::DiskTools<'_>,
     write_raw: impl FnOnce(PathBuf) -> F,
 ) -> Result<(), RuntimeError> {
-    use fsutil::{fsync_dir, remove_via_trash, rename_durable, write_json_atomic};
+    use fsutil::{fsync_dir, remove_via_trash, write_json_atomic};
     let trash = state_dir.join("trash");
     let staging = state_dir
         .join("staging")
@@ -495,7 +495,6 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
         let _ = remove_via_trash(&staging, &trash);
         return Err(e);
     }
-    let dest = state_dir.join("projects").join(key.as_str());
     let _bases = match bounded(ctx, BASES.read()).await {
         Ok(g) => g,
         Err(e) => {
@@ -503,10 +502,21 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
             return Err(e);
         }
     };
+    install_project(state_dir, key, &staging).map_err(io_err)
+}
+
+/// Makes the finished directory `staging` the project snapshot `key`. The caller holds
+/// [`BASES`].
+pub fn install_project(
+    state_dir: &Path,
+    key: &ProjectSnapshotKey,
+    staging: &Path,
+) -> std::io::Result<()> {
+    let dest = state_dir.join("projects").join(key.as_str());
     if dest.exists() {
-        remove_via_trash(&dest, &trash).map_err(io_err)?;
+        fsutil::remove_via_trash(&dest, &state_dir.join("trash"))?;
     }
-    rename_durable(&staging, &dest).map_err(io_err)
+    fsutil::rename_durable(staging, &dest)
 }
 
 /// Hex sha256 of a file, as a runtime error.

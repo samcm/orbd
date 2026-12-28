@@ -2,7 +2,7 @@
 //!
 //! Client certificates are optional at the TLS layer (enrolling agents have none yet)
 //! but always chain-verified when presented. `Session` and `Renew` then require one
-//! naming an active agent with its registered key, as do `SendOrb` and `FetchOrb`;
+//! naming an active agent with its registered key, as do `SendOrb`, `FetchOrb` and `Store*`;
 //! `Enroll` is the only call without.
 
 use super::{AgentSlot, Inner, MISSED_HEARTBEATS, registry};
@@ -277,6 +277,14 @@ impl Service {
     }
 }
 
+impl Service {
+    fn shared(&self) -> Result<&Arc<super::shared_store::SharedStore>, Status> {
+        let s = self.inner.shared.as_ref();
+        s.ok_or_else(|| Status::unimplemented("there is no shared store"))
+    }
+}
+
+type StoreStream = Pin<Box<dyn Stream<Item = Result<pb::StorePart, Status>> + Send>>;
 type OrbStream = Pin<Box<dyn Stream<Item = Result<pb::OrbPart, Status>> + Send>>;
 type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::CoordinatorEvent, Status>> + Send>>;
 
@@ -383,6 +391,64 @@ impl AgentControl for Service {
             .transfers
             .fetch(&agent, &request.into_inner().move_id)?;
         Ok(Response::new(Box::pin(parts)))
+    }
+
+    async fn store_begin(
+        &self,
+        request: Request<pb::StoreBeginRequest>,
+    ) -> Result<Response<pb::StoreBeginReply>, Status> {
+        let agent = self.agent_of(&request)?;
+        let (at, arch) = (self.inner.location(&agent), self.inner.arch_of(&agent));
+        let shared = self.shared()?;
+        let r = shared.begin(agent.as_str(), &at, arch, request.into_inner());
+        Ok(Response::new(r.await?))
+    }
+
+    async fn store_put(
+        &self,
+        request: Request<Streaming<pb::StorePart>>,
+    ) -> Result<Response<pb::StoreAck>, Status> {
+        let agent = self.agent_of(&request)?;
+        let shared = self.shared()?;
+        shared.put(agent.as_str(), request.into_inner()).await?;
+        Ok(Response::new(pb::StoreAck {}))
+    }
+
+    type StoreGetStream = StoreStream;
+
+    async fn store_get(
+        &self,
+        request: Request<pb::StoreGetRequest>,
+    ) -> Result<Response<Self::StoreGetStream>, Status> {
+        let agent = self.agent_of(&request)?;
+        let shared = self.shared()?;
+        let parts = shared.get(agent.as_str(), request.into_inner()).await?;
+        Ok(Response::new(Box::pin(parts)))
+    }
+
+    async fn store_renew(
+        &self,
+        request: Request<pb::StoreRenewRequest>,
+    ) -> Result<Response<pb::StoreAck>, Status> {
+        let agent = self.agent_of(&request)?;
+        let token = request.into_inner().token;
+        self.shared()?.renew(agent.as_str(), &token).await?;
+        Ok(Response::new(pb::StoreAck {}))
+    }
+
+    async fn store_end(
+        &self,
+        request: Request<pb::StoreEndRequest>,
+    ) -> Result<Response<pb::StoreAck>, Status> {
+        let agent = self.agent_of(&request)?;
+        let shared = self.shared()?;
+        let fetched = shared.end(agent.as_str(), request.into_inner()).await?;
+        if let Some(key) = fetched
+            && let Some(slot) = self.inner.lock().agents.get_mut(&agent)
+        {
+            slot.snapshots.insert(key);
+        }
+        Ok(Response::new(pb::StoreAck {}))
     }
 
     async fn enroll(

@@ -76,6 +76,39 @@ impl std::fmt::Display for Object {
     }
 }
 
+impl std::str::FromStr for Object {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let parse = || {
+            let mut p = s.split('/');
+            let (dir, scope, name) = (p.next()?, p.next()?.to_owned(), p.next()?);
+            check_scope(&scope).ok()?;
+            let id16 = |s: &str| {
+                let mut id = [0; 16];
+                hex::decode_to_slice(s, &mut id).ok().map(|()| id)
+            };
+            let o = match dir {
+                "packs" => Self::Pack {
+                    scope,
+                    id: id16(name)?,
+                },
+                "manifests" => {
+                    let (seq, id) = name.split_once('-')?;
+                    Self::Manifest {
+                        scope,
+                        seq: seq.parse().ok()?,
+                        id: id16(id)?,
+                    }
+                }
+                _ => return None,
+            };
+            // One spelling only.
+            (o.to_string() == s).then_some(o)
+        };
+        parse().with_context(|| format!("no object is called {s:?}"))
+    }
+}
+
 /// Where objects are.
 #[async_trait]
 pub trait Objects: Send + Sync {
@@ -159,6 +192,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .context("a worker panicked")?
+}
+
+/// Whether `e` says something of what is stored (missing, altered), not of the way to it.
+pub fn is_damage(e: &anyhow::Error) -> bool {
+    !e.chain().any(|c| {
+        let store = c.downcast_ref::<object_store::Error>();
+        store.is_some_and(|e| !matches!(e, object_store::Error::NotFound { .. }))
+    })
 }
 
 pub fn now_ms() -> u64 {

@@ -31,6 +31,7 @@ struct Enrollment {
     coordinator_url: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Identity {
     pub agent_id: AgentId,
     pub coordinator_url: String,

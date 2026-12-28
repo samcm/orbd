@@ -1375,20 +1375,27 @@ impl Core {
                     Err(r) => return Ok(Err(r)),
                 };
                 let snapshot_placement = snap_key.as_ref().map(|k| SnapshotReport {
-                    placement: SnapshotPlacement::of(
-                        chosen.has_project_snapshot,
-                        chosen.capabilities.project_snapshots != SnapshotCapability::Unsupported,
-                        held,
-                        kept_room,
-                    ),
+                    placement: if !chosen.has_project_snapshot && chosen.can_fetch_snapshot {
+                        SnapshotPlacement::Shared
+                    } else {
+                        SnapshotPlacement::of(
+                            chosen.has_project_snapshot,
+                            chosen.capabilities.project_snapshots
+                                != SnapshotCapability::Unsupported,
+                            held,
+                            kept_room,
+                        )
+                    },
                     snapshot: k.as_str().get(..12).unwrap_or(k.as_str()).to_owned(),
                     host: chosen.capacity_pool.clone(),
                 });
                 let initial_disk = match &snap_key {
-                    Some(k) if chosen.has_project_snapshot => InitialDiskSource::ProjectSnapshot {
-                        snapshot: ProjectSnapshotRef { key: k.clone() },
-                        image_ref: image_ref.clone(),
-                    },
+                    Some(k) if chosen.has_project_snapshot || chosen.can_fetch_snapshot => {
+                        InitialDiskSource::ProjectSnapshot {
+                            snapshot: ProjectSnapshotRef { key: k.clone() },
+                            image_ref: image_ref.clone(),
+                        }
+                    }
                     _ => InitialDiskSource::Image {
                         image_ref: image_ref.clone(),
                     },
@@ -2683,7 +2690,8 @@ pub(super) struct Fit {
 ///    while a new orb can go anywhere. Ahead of the project snapshot: missing it costs a
 ///    new orb a slower first boot; a host filled up for it leaves its sleeping orbs
 ///    unable to wake.
-/// 4. One holding the project snapshot the orb names (`wants_snapshot`).
+/// 4. One holding the project snapshot the orb names (`wants_snapshot`), or else one that
+///    can fetch it from the shared store.
 /// 5. The most room ([`Fit::score`]); ties by location.
 ///
 /// Returns the host, and whether tier 3 passed over a host holding the snapshot for
@@ -2703,9 +2711,17 @@ pub(super) fn choose(mut fitting: Vec<Fit>, wants_snapshot: bool) -> (PlacementC
                 .any(|f| !f.leaves_wake_room && f.cand.has_project_snapshot);
         fitting.retain(|f| f.leaves_wake_room);
     }
-    // v1: snapshots are host-local; a new orb elsewhere starts from the base image.
-    if wants_snapshot && fitting.iter().any(|f| f.cand.has_project_snapshot) {
-        fitting.retain(|f| f.cand.has_project_snapshot);
+    // Elsewhere a new orb starts from the base image.
+    if wants_snapshot {
+        for with in [
+            (|c| c.has_project_snapshot) as fn(&PlacementCandidate) -> bool,
+            |c| c.can_fetch_snapshot,
+        ] {
+            if fitting.iter().any(|f| with(&f.cand)) {
+                fitting.retain(|f| with(&f.cand));
+                break;
+            }
+        }
     }
     let chosen = fitting
         .into_iter()
@@ -2972,12 +2988,14 @@ fn command_digest(plan: &CreatePlan, spec_digest: &SpecDigest) -> String {
 /// Where a new orb that names a project snapshot (`ORB_SNAPSHOT_ID`) was placed, as far
 /// as the snapshot goes. A host the coordinator believes holds it may still start the
 /// orb from its image (it deleted the snapshot, and the coordinator has not heard yet,
-/// or passes it over for another lineage): the agent counts those in
+/// passes it over for another lineage, or cannot fetch it in time): the agent counts those in
 /// `orbd_project_snapshot_fallbacks_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapshotPlacement {
     /// On a host that holds it.
     Hit,
+    /// On a host that fetches it from the shared store.
+    Shared,
     /// On a host of a backend without project snapshots (e.g. Boat).
     Unsupported,
     /// Elsewhere: the hosts holding it could not take the orb (full, unavailable,
@@ -3005,6 +3023,7 @@ impl SnapshotPlacement {
     fn label(self) -> &'static str {
         match self {
             Self::Hit => "hit",
+            Self::Shared => "shared",
             Self::Unsupported => "unsupported",
             Self::Elsewhere => "elsewhere",
             Self::WakeRoom => "wake_room",
@@ -3061,11 +3080,25 @@ mod tests {
         assert_eq!(P::of(false, true, true, false), P::Elsewhere);
         assert_eq!(P::of(false, true, true, true), P::WakeRoom);
         assert_eq!(P::of(false, true, false, false), P::Absent);
-        let all = [P::Hit, P::Unsupported, P::Elsewhere, P::WakeRoom, P::Absent];
+        let all = [
+            P::Hit,
+            P::Shared,
+            P::Unsupported,
+            P::Elsewhere,
+            P::WakeRoom,
+            P::Absent,
+        ];
         let labels: Vec<_> = all.map(P::label).into();
         assert_eq!(
             labels,
-            ["hit", "unsupported", "elsewhere", "wake_room", "absent"]
+            [
+                "hit",
+                "shared",
+                "unsupported",
+                "elsewhere",
+                "wake_room",
+                "absent"
+            ]
         );
     }
 
@@ -3293,6 +3326,7 @@ mod tests {
             }),
             memory: None,
             has_project_snapshot: false,
+            can_fetch_snapshot: false,
             overflow: false,
         };
         let used = store::PoolUse {
@@ -3476,6 +3510,7 @@ mod tests {
                 }),
                 memory: None,
                 has_project_snapshot: false,
+                can_fetch_snapshot: false,
                 overflow: false,
             };
             let used = store::PoolUse {
@@ -3499,6 +3534,49 @@ mod tests {
         assert_eq!(score(20, 0, 0), score(20, 888, 888));
         // Disk the scarcer resource: it decides even against much more free memory.
         assert!(score(40, 600, 888) > score(10, 120, 888));
+    }
+
+    /// A new orb goes to a host that holds its project snapshot, else to one that can
+    /// fetch it, before the one with the most room; but not into another orb's wake room.
+    #[test]
+    fn a_snapshot_is_fetched_only_where_no_host_holds_it() {
+        let fit = |id: &str, holds: bool, fetches: bool, leaves_wake_room: bool, score: u64| Fit {
+            cand: PlacementCandidate {
+                location: Location::Fleet {
+                    backend_id: BackendId::new("fleet"),
+                    agent_id: AgentId::new(id.to_owned()),
+                },
+                availability: Availability::Available,
+                capabilities: crate::backend::fleet::capabilities::ceiling(
+                    RuntimeKind::Firecracker,
+                ),
+                capacity_pool: id.into(),
+                capacity_ceiling: Resources::default(),
+                demand: Resources::default(),
+                disk: None,
+                memory: None,
+                has_project_snapshot: holds,
+                can_fetch_snapshot: fetches,
+                overflow: false,
+            },
+            leaves_wake_room,
+            score,
+            avoided: false,
+        };
+        let host = |fits: Vec<Fit>, wants| choose(fits, wants).0.capacity_pool;
+        let all = || {
+            vec![
+                fit("old", false, false, true, 3),
+                fit("fetches", false, true, true, 2),
+                fit("holds", true, true, true, 1),
+            ]
+        };
+        assert_eq!(host(all(), true), "holds");
+        assert_eq!(host(all().into_iter().take(2).collect(), true), "fetches");
+        assert_eq!(host(all(), false), "old");
+        let mut full = all();
+        full[2].leaves_wake_room = false;
+        assert_eq!(host(full, true), "fetches");
     }
 
     /// A new orb no host can take says why: hosts that could run it but are not
@@ -3545,6 +3623,7 @@ mod tests {
                 disk: None,
                 memory: None,
                 has_project_snapshot: false,
+                can_fetch_snapshot: false,
                 overflow: false,
             }
         };
@@ -3692,6 +3771,7 @@ mod tests {
                 reserve_bytes: 8 * GIB,
             }),
             has_project_snapshot: false,
+            can_fetch_snapshot: false,
             overflow: false,
         };
         // Three running orbs reserve 34 GiB and 17 vCPUs nominally, as on 2026-10-30.

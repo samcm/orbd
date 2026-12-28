@@ -135,6 +135,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
         project_snapshot_keys,
         overflow: sh.config.agent.overflow,
         highest_epoch,
+        shared_store: true,
     })))
 }
 
@@ -244,6 +245,7 @@ async fn connect_once(sh: &Arc<Shared>, since: &mut Option<Instant>) -> anyhow::
         anyhow::bail!("coordinator epoch {epoch} is stale");
     }
     *since = Some(Instant::now());
+    sh.shared_store.welcome(welcome.shared_store);
     tracing::info!(session_id = %welcome.session_id, epoch, "control session established");
 
     let kill = sh.shutdown.child_token();

@@ -49,6 +49,7 @@ mod logs;
 mod maintenance;
 mod moves;
 mod session;
+mod shared_store;
 
 use crate::config::agent::AgentConfig;
 use crate::model::{GIB, OperationId, OrbId, Resources, RuntimeKind};
@@ -127,6 +128,7 @@ pub(crate) struct Shared {
     pub images: Option<crate::image::ImageStore>,
     /// Orbs being sent to or fetched from other agents.
     pub transfers: moves::Transfers,
+    pub shared_store: Arc<shared_store::SharedStore>,
     /// Signalled after an orb was deleted: its base may now be unused.
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
@@ -229,13 +231,15 @@ impl Shared {
         self.held_memory_bytes().saturating_add(pending)
     }
 
-    /// Disk committed but not written yet: what the holds have committed, restores and
-    /// imports of orbs running, and room for the largest archived orb's restore.
+    /// Disk committed but not written yet: what the holds have committed, restores, imports
+    /// of orbs and fetches from the shared store running, and room for the largest archived
+    /// orb's restore.
     pub(crate) fn disk_committed(&self) -> u64 {
         let in_flight: u64 = self.runtimes.values().map(|r| r.disk_in_flight()).sum();
         self.holds_committed()
             .saturating_add(in_flight)
             .saturating_add(self.transfers.disk_in_flight())
+            .saturating_add(self.shared_store.disk_in_flight())
             .saturating_add(self.archive_restore_max.load(Ordering::Relaxed))
     }
 
@@ -644,6 +648,10 @@ pub async fn run(
             .map_err(|e| anyhow::anyhow!("docker runtime: {e}"))?;
         runtimes.insert(RuntimeKind::Docker, Arc::new(rt));
     }
+    let shared_store = Arc::new(shared_store::SharedStore::new(
+        identity.clone(),
+        config.agent.move_rate,
+    ));
     // One image source for every VM runtime (one build lock, one cache).
     let mut image_store = None;
     let vm_images = if config.runtime.qemu.is_some() || config.runtime.firecracker.is_some() {
@@ -652,7 +660,8 @@ pub async fn run(
                 crate::runtime::vm::images::StaticImages(i.static_images.clone()),
             ),
             Some(i) => {
-                let store = crate::image::ImageStore::open(i, &config.agent.state_dir)
+                let cache = Some(shared_store.clone() as Arc<dyn crate::image::ImageCache>);
+                let store = crate::image::ImageStore::open_with(i, &config.agent.state_dir, cache)
                     .map_err(|e| anyhow::anyhow!("image store: {e}"))?;
                 store.check_sandbox().await.map_err(anyhow::Error::msg)?;
                 image_store = Some(store.clone());
@@ -726,6 +735,7 @@ pub async fn run(
         tasks: TaskTracker::new(),
         images: image_store,
         transfers: Default::default(),
+        shared_store,
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
     });
@@ -737,6 +747,7 @@ pub async fn run(
 
     empty_trash(shared.config.agent.state_dir.join("trash"));
     moves::recover(&shared).await?;
+    shared_store::remove_leftovers(&shared.config.agent.state_dir);
     // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
@@ -744,6 +755,7 @@ pub async fn run(
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
     tokio::spawn(archive::run_loop(shared.clone()));
+    tokio::spawn(shared_store::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({

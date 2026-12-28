@@ -39,6 +39,9 @@ impl Bucket {
     /// `AWS_*` variables).
     pub fn open(url: &str) -> Result<Self> {
         if let Some(bucket) = url.strip_prefix("s3://") {
+            // reqwest is built without one and panics; that there is one already is fine.
+            #[allow(deprecated)] // as `orbd::pki::crypto_provider`
+            let _ = rustls::crypto::ring::default_provider().install_default();
             let http = std::env::var("AWS_ENDPOINT")
                 .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
                 .is_ok_and(|u| u.starts_with("http://"));
@@ -93,6 +96,21 @@ impl Bucket {
                 }
             }));
         }
+        Ok(all)
+    }
+
+    /// Every scope that has an object.
+    pub async fn scopes(&self) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        for dir in ["manifests", "packs"] {
+            let l = self.0.list_with_delimiter(Some(&Path::from(dir))).await?;
+            all.extend(l.common_prefixes.iter().filter_map(|p| {
+                let s = p.filename()?.to_owned();
+                crate::check_scope(&s).ok().map(|()| s)
+            }));
+        }
+        all.sort();
+        all.dedup();
         Ok(all)
     }
 

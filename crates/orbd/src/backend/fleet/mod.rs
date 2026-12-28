@@ -22,6 +22,7 @@ pub mod admin;
 pub(crate) mod capabilities;
 mod registry;
 mod server;
+mod shared_store;
 mod transfer;
 
 use super::{
@@ -36,7 +37,7 @@ use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    Resources, unix_ms_now,
+    Resources, SnapshotCapability, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -76,6 +77,7 @@ struct Inner {
     log_tx: mpsc::Sender<BackendEvent>,
     /// Contents of orbs on their way between two agents.
     transfers: transfer::Transfers,
+    shared: Option<Arc<shared_store::SharedStore>>,
     shutdown: CancellationToken,
 }
 
@@ -172,6 +174,9 @@ impl FleetBackend {
         }
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (log_tx, log_rx) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+        let shared = config.store.as_ref().map(|s| {
+            shared_store::SharedStore::start(s, &config.state_dir, db.clone(), shutdown.clone())
+        });
         let inner = Arc::new(Inner {
             id: BackendId::new(FLEET_BACKEND),
             controller_epoch,
@@ -183,6 +188,7 @@ impl FleetBackend {
             control_tx,
             log_tx,
             transfers: Default::default(),
+            shared,
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
@@ -289,6 +295,9 @@ impl Inner {
                 controller_epoch: self.controller_epoch,
                 protocol_version: orbd_proto::CONTROL_PROTOCOL_VERSION,
                 heartbeat_interval_ms: self.heartbeat_interval.as_millis() as u64,
+                shared_store: self.shared.as_ref().map(|s| pb::SharedStore {
+                    put_images: s.takes_images_of(agent.as_str()),
+                }),
             })),
         });
         slot.session = Some(Session {
@@ -697,6 +706,10 @@ impl ComputeBackend for FleetBackend {
             },
         };
         let wire_kind: i32 = pb::RuntimeKind::from(runtime) as i32;
+        let shared = match (&self.inner.shared, &request.project_snapshot) {
+            (Some(s), Some(k)) => s.snapshot_arch(k.as_str()).await,
+            _ => None,
+        };
         let st = self.inner.lock();
         let mut out = Vec::new();
         for (agent, slot) in &st.agents {
@@ -741,6 +754,10 @@ impl ComputeBackend for FleetBackend {
                     reason: slot.unavailable_reason.clone(),
                 }
             };
+            let can_fetch = shared.is_some()
+                && shared == capabilities.arch
+                && capabilities.project_snapshots != SnapshotCapability::Unsupported
+                && slot.hello.as_ref().is_some_and(|h| h.shared_store);
             out.push(PlacementCandidate {
                 location: self.inner.location(agent),
                 availability,
@@ -761,6 +778,7 @@ impl ComputeBackend for FleetBackend {
                     .project_snapshot
                     .as_ref()
                     .is_some_and(|k| slot.snapshots.contains(k.as_str())),
+                can_fetch_snapshot: can_fetch,
                 overflow: slot.hello.as_ref().is_some_and(|h| h.overflow),
             });
         }

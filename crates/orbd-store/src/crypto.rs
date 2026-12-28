@@ -106,6 +106,11 @@ pub fn wrap(master: &[u8; 32], scope: &str, key: &[u8; 32]) -> Result<Vec<u8>> {
     Sealer::new(blake3::keyed_hash(master, &id).as_bytes()).seal(0, &wrap_aad(scope), &mut data)?;
     Ok([id.as_slice(), &data].concat())
 }
+/// Tells a master key from another without giving it away.
+pub fn fingerprint(master: &[u8; 32]) -> String {
+    let h = blake3::keyed_hash(master, b"orbd-store master key fingerprint");
+    hex::encode(&h.as_bytes()[..16])
+}
 pub fn unwrap(master: &[u8; 32], scope: &str, wrapped: &[u8]) -> Result<Key> {
     if wrapped.len() != 32 + 32 + TAG {
         bail!("bad wrapped key");

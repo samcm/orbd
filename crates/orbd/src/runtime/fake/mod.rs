@@ -13,7 +13,8 @@
 //!   persisted (crash point).
 //!
 //! An orb may have a payload, `<orb id>.disk`, which only tests write: it moves with the
-//! orb to another agent, as a VM's disk does.
+//! orb to another agent, as a VM's disk does, and is what a project snapshot of the orb
+//! holds (`projects/<key>/disk.raw`), which a new orb gets as its payload.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
 //! `clone_disk`, `delete`, `bootstrap`.
@@ -25,7 +26,8 @@ use super::{
 use crate::bundle::{Header, Source};
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
-    OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
+    InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind,
+    SleepCheckpointRef,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -95,6 +97,42 @@ fn fake_dir(state_dir: &Path) -> PathBuf {
 /// The orb's payload, if a test gave it one (see the module docs).
 pub fn payload_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.disk"))
+}
+
+fn project_disk(state_dir: &Path, key: &ProjectSnapshotKey) -> PathBuf {
+    state_dir
+        .join("projects")
+        .join(key.as_str())
+        .join("disk.raw")
+}
+
+/// An orb without a payload gives an empty file, which gives no payload.
+fn copy_payload(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(from)?.len() > 0 {
+        std::fs::write(to, std::fs::read(from)?)?;
+    }
+    Ok(())
+}
+
+fn publish_payload(
+    payload: &Path,
+    disk: &Path,
+    key: &ProjectSnapshotKey,
+    orb: OrbId,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(disk.parent().expect("in a directory"))?;
+    let meta = serde_json::json!({
+        "key": key,
+        "source_orb": orb,
+        "created_unix_ms": crate::model::unix_ms_now(),
+    });
+    std::fs::write(disk.with_file_name("meta.json"), meta.to_string())?;
+    let tmp = disk.with_extension("tmp");
+    std::fs::write(&tmp, [])?;
+    if payload.exists() {
+        std::fs::write(&tmp, std::fs::read(payload)?)?;
+    }
+    std::fs::rename(&tmp, disk)
 }
 
 fn orb_file(state_dir: &Path, orb: OrbId) -> PathBuf {
@@ -270,9 +308,19 @@ impl Runtime for FakeRuntime {
                 return Err(RuntimeError::Other("already running".into()));
             }
             match source {
-                StartSource::NewDisk(_) => {
+                StartSource::NewDisk(src) => {
                     if st.disk {
                         return Err(RuntimeError::Other("disk already exists".into()));
+                    }
+                    if let InitialDiskSource::ProjectSnapshot { snapshot, .. } = src {
+                        let disk = project_disk(&self.state_dir, &snapshot.key);
+                        let to = payload_file(&self.state_dir, orb.id);
+                        copy_payload(&disk, &to).map_err(|e| {
+                            RuntimeError::NotFound(format!(
+                                "project snapshot {}: {e}",
+                                snapshot.key
+                            ))
+                        })?;
                     }
                     st.disk = true;
                     st.counters.disk_creates += 1;
@@ -416,6 +464,11 @@ impl Runtime for FakeRuntime {
                 return Err(RuntimeError::Other(
                     "disk must exist and be stopped to clone".into(),
                 ));
+            }
+            let disk = project_disk(&self.state_dir, key);
+            if !disk.exists() {
+                publish_payload(&payload_file(&self.state_dir, orb.id), &disk, key, orb.id)
+                    .map_err(|e| RuntimeError::Other(format!("fake snapshot: {e}")))?;
             }
             if !st.snapshots.contains(&key.0) {
                 st.snapshots.push(key.0.clone());

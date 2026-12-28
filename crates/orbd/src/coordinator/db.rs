@@ -26,6 +26,7 @@ const SCHEMA_VERSION: i64 = 2;
 /// orb (`aborting`).
 ///
 /// `epochs`: the epoch of each start (see `super::epoch`), added in the same way.
+/// `shared_*`: the shared store (see `backend::fleet::shared_store`), too.
 const MOVES: &str = r#"
 CREATE TABLE IF NOT EXISTS epochs (epoch INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS moves (
@@ -42,6 +43,42 @@ CREATE TABLE IF NOT EXISTS moves (
     generation INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
+-- The store these rows are of.
+CREATE TABLE IF NOT EXISTS shared_store (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    id TEXT NOT NULL
+);
+-- Versions that share chunks and a key, which is sealed with the store's master key.
+CREATE TABLE IF NOT EXISTS shared_scopes (
+    name TEXT PRIMARY KEY,
+    sealed_key BLOB NOT NULL,
+    next_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shared_versions (
+    kind TEXT NOT NULL CHECK (kind IN ('snapshot', 'image')),
+    key TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    scope TEXT NOT NULL REFERENCES shared_scopes(name),
+    seq INTEGER NOT NULL,
+    -- The version, and that of its base (orbd_store::manifest::VersionRef).
+    version_json TEXT NOT NULL,
+    id TEXT NOT NULL,
+    base_id TEXT,
+    meta TEXT NOT NULL,
+    -- Who stored it.
+    agent_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    used_ms INTEGER NOT NULL,
+    PRIMARY KEY (kind, key, arch)
+);
+CREATE TABLE IF NOT EXISTS shared_leases (
+    token TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    put INTEGER NOT NULL,
+    task_json TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL
+);
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable
 BEFORE UPDATE OF id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest

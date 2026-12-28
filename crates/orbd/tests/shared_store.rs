@@ -1,0 +1,466 @@
+//! The shared store, through real processes: an agent starts orbs from project snapshots
+//! that another one published, and whatever is wrong with the store, orbs start and pause
+//! as they do without it. Needs `--features failpoints`.
+#![cfg(feature = "failpoints")]
+
+mod common;
+use common::*;
+use orbd::model::ProjectSnapshotKey;
+use orbd::runtime::fake::payload_file;
+use orbd_proto::control::v1 as pb;
+use orbd_proto::control::v1::agent_control_client::AgentControlClient;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const A: &str = "agent-a";
+const B: &str = "agent-b";
+/// In the payloads: disks hold what nobody but the orb may see.
+const SECRET: &[u8] = b"content-that-must-never-be-readable";
+const MIB: u64 = 1 << 20;
+const K1: (&str, &str) = ("ORB_SNAPSHOT_ID", "project-1");
+const K2: (&str, &str) = ("ORB_SNAPSHOT_ID", "project-2");
+const LONG: Duration = Duration::from_secs(40);
+
+fn state_dir(c: &Cluster, agent: &str) -> PathBuf {
+    c.root().join("agents").join(agent).join("state")
+}
+fn payload(c: &Cluster, agent: &str, orb: &str) -> PathBuf {
+    payload_file(&state_dir(c, agent), c.orb_id(orb))
+}
+fn snapshot(c: &Cluster, agent: &str, key: &str) -> PathBuf {
+    let key = ProjectSnapshotKey::from_external(key);
+    let projects = state_dir(c, agent).join("projects");
+    projects.join(key.as_str()).join("disk.raw")
+}
+fn store_dir(c: &Cluster) -> PathBuf {
+    c.root().join("store")
+}
+
+/// Two agents and a coordinator with a store, none of them started.
+fn cluster() -> Cluster {
+    let c = Cluster::new(&[A, B], 8);
+    std::fs::create_dir(store_dir(&c)).unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let url = store_dir(&c).display().to_string();
+    std::fs::write(&path, format!("{yaml}store:\n  url: {url}\n")).unwrap();
+    c
+}
+
+/// Sparse, with `mib` of data that does not compress.
+fn write_payload(path: &Path, mib: u64, seed: u64) {
+    let size = 128 * MIB;
+    let f = std::fs::File::create(path).unwrap();
+    f.set_len(size).unwrap();
+    f.write_all_at(SECRET, 0).unwrap();
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64 ^ seed;
+    for i in 0..mib {
+        let block: Vec<u8> = (0..MIB / 8)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()
+            })
+            .collect();
+        f.write_all_at(&block, (i * 3 + 1) * MIB).unwrap();
+    }
+    f.write_all_at(SECRET, size - SECRET.len() as u64).unwrap();
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    std::fs::read(a).unwrap() == std::fs::read(b).unwrap()
+}
+
+/// The value of a metric's line that has all of `labels`.
+fn metric(c: &Cluster, name: &str, labels: &[&str]) -> u64 {
+    let m = c.metrics().unwrap_or_default();
+    m.lines()
+        .filter(|l| l.starts_with(name) && labels.iter().all(|x| l.contains(x)))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+        .sum::<f64>() as u64
+}
+fn stored(c: &Cluster) -> u64 {
+    let labels = ["task=\"put\"", "result=\"stored\""];
+    metric(c, "orbd_shared_store_tasks_total", &labels)
+}
+fn placed(c: &Cluster, result: &str) -> u64 {
+    let label = format!("result=\"{result}\"");
+    metric(c, "orbd_project_snapshot_placements_total", &[&label])
+}
+fn wait_stored(c: &Cluster, n: u64) {
+    wait_until(LONG, "the snapshot stored", || stored(c) >= n);
+}
+
+/// agent-a alone; its orb `amp-1` has a payload and paused, publishing `project-1`.
+fn publish(mut c: Cluster, coordinator: &str, a: &str, mib: u64) -> Cluster {
+    c.start_coordinator(coordinator);
+    wait_until(LONG, "the store open", || {
+        metric(&c, "orbd_shared_store_up", &[]) == 1
+    });
+    c.start_agent(A, a);
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn amp-1");
+    write_payload(&payload(&c, A, "amp-1"), mib, 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[K1]), "pause amp-1");
+    c
+}
+
+/// agent-a is gone, agent-b takes its place.
+fn only_b(c: &mut Cluster, b: &str) {
+    c.kill_agent(A);
+    c.start_agent(B, b);
+    wait_until(LONG, "only agent-b connected", || {
+        let list = c.admin(&["agent", "list"]).stdout;
+        let line = |id: &str| {
+            let l = list.lines().find(|l| l.contains(id));
+            l.unwrap_or_default().to_owned()
+        };
+        !line(A).contains(" connected") && line(B).contains("connected")
+    });
+    c.wait_connected(1);
+}
+
+/// `orb` starts from `project-1` on agent-b with exactly the bytes agent-a published.
+fn starts_from_it(c: &Cluster, orb: &str) {
+    assert_ok(&c.dispatch("spawn", orb, &[K1]), orb);
+    assert!(c.fake_orb(B, orb).running);
+    assert!(same(&payload(c, B, orb), &snapshot(c, A, "project-1")));
+}
+fn starts_from_image(c: &Cluster, agent: &str, orb: &str, snap: (&str, &str)) {
+    assert_ok(&c.dispatch("spawn", orb, &[snap]), orb);
+    assert!(c.fake_orb(agent, orb).running);
+    assert!(!payload(c, agent, orb).exists());
+}
+
+#[test]
+fn an_orb_starts_from_a_snapshot_another_agent_published() {
+    let mut c = publish(cluster(), "", "", 20);
+    wait_stored(&c, 1);
+    only_b(&mut c, "");
+    assert!(!snapshot(&c, B, "project-1").exists());
+    starts_from_it(&c, "amp-2");
+    assert_eq!((placed(&c, "shared"), placed(&c, "hit")), (1, 0));
+    // agent-b has it now.
+    assert!(snapshot(&c, B, "project-1").exists());
+    starts_from_it(&c, "amp-3");
+    assert_eq!((placed(&c, "shared"), placed(&c, "hit")), (1, 1));
+
+    // And back: agent-b's orb goes on, and agent-a gets only what changed.
+    let before = metric(&c, "orbd_shared_store_bytes_total", &["in"]);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(payload(&c, B, "amp-2"))
+        .unwrap();
+    f.write_all_at(&[7; 300_000], 40 * MIB).unwrap();
+    assert_ok(&c.dispatch("pause", "amp-2", &[K2]), "pause amp-2");
+    wait_stored(&c, 2);
+    let added = metric(&c, "orbd_shared_store_bytes_total", &["in"]) - before;
+    assert!(added < MIB, "{added} bytes for what changed");
+    c.kill_agent(B);
+    c.start_agent(A, "");
+    wait_until(LONG, "only agent-a connected", || {
+        c.connected_agents() == Some(1)
+    });
+    assert_ok(&c.dispatch("spawn", "amp-4", &[K2]), "amp-4");
+    let (at_a, at_b) = (payload(&c, A, "amp-4"), snapshot(&c, B, "project-2"));
+    assert!(same(&at_a, &at_b));
+    let logs = c.logs();
+    assert!(!logs.contains(std::str::from_utf8(SECRET).unwrap()));
+
+    // The store holds nothing anyone can read, and not its key.
+    let key = std::fs::read_to_string(c.root().join("coordinator/store.key")).unwrap();
+    let mut dirs = vec![store_dir(&c)];
+    let mut files = 0;
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+                continue;
+            }
+            files += 1;
+            let b = std::fs::read(e.path()).unwrap();
+            for s in [SECRET, key.trim().as_bytes()] {
+                assert!(!b.windows(s.len()).any(|w| w == s), "{:?}", e.path());
+            }
+        }
+    }
+    assert!(files >= 5, "{files}");
+}
+
+/// No store, one that is gone, and one whose content is damaged: orbs start from their
+/// image, pauses publish as ever, and what was damaged is stored again.
+#[test]
+fn a_broken_store_holds_nothing_up() {
+    let mut c = publish(cluster(), "", "", 8);
+    wait_stored(&c, 1);
+    // Every pack has a byte flipped in its first chunk.
+    let packs = std::fs::read_dir(store_dir(&c).join("packs")).unwrap();
+    for scope in packs.flatten() {
+        for p in std::fs::read_dir(scope.path()).unwrap().flatten() {
+            let mut b = std::fs::read(p.path()).unwrap();
+            b[40] ^= 1;
+            std::fs::write(p.path(), b).unwrap();
+        }
+    }
+    only_b(&mut c, "");
+    starts_from_image(&c, B, "amp-2", K1);
+    assert!(!snapshot(&c, B, "project-1").exists());
+    wait_until(LONG, "the damage noticed", || {
+        metric(&c, "orbd_shared_store_damaged_total", &[]) == 1
+    });
+    // No longer promised to anyone.
+    starts_from_image(&c, B, "amp-3", K1);
+    assert_eq!((placed(&c, "shared"), placed(&c, "elsewhere")), (1, 1));
+    // agent-a still has it, and offers it when it is back.
+    c.start_agent(A, "");
+    wait_stored(&c, 2);
+    c.kill_agent(A);
+    wait_until(LONG, "agent-a gone", || c.connected_agents() == Some(1));
+    starts_from_it(&c, "amp-4");
+
+    // The whole store gone.
+    std::fs::rename(store_dir(&c), c.root().join("unmounted")).unwrap();
+    let t = Instant::now();
+    assert_ok(&c.dispatch("pause", "amp-4", &[K2]), "pause amp-4");
+    std::fs::remove_dir_all(state_dir(&c, B).join("projects")).unwrap();
+    starts_from_image(&c, B, "amp-5", K1);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(!store_dir(&c).exists(), "not made again");
+    // The coordinator starts without it, says so, and takes it back with what it had.
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(LONG, "the store's loss logged", || {
+        c.logs().contains("is its disk mounted?")
+    });
+    starts_from_image(&c, B, "amp-6", K1);
+    std::fs::rename(c.root().join("unmounted"), store_dir(&c)).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(LONG, "the store open", || {
+        metric(&c, "orbd_shared_store_up", &[]) == 1
+    });
+    starts_from_it(&c, "amp-7");
+}
+
+/// A store too slow for a spawn: the orb starts from its image in good time, and the
+/// next one from the snapshot, which came in meanwhile.
+#[test]
+fn a_slow_store_holds_nothing_up() {
+    let mut c = publish(cluster(), "", "", 40);
+    wait_stored(&c, 1);
+    c.kill_coordinator();
+    c.start_coordinator("store::get_ms=return(20000)");
+    wait_until(LONG, "the store open", || {
+        metric(&c, "orbd_shared_store_up", &[]) == 1
+    });
+    only_b(&mut c, "");
+    let t = Instant::now();
+    starts_from_image(&c, B, "amp-2", K1);
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    wait_until(Duration::from_secs(120), "the snapshot on agent-b", || {
+        snapshot(&c, B, "project-1").exists()
+    });
+    starts_from_it(&c, "amp-3");
+}
+
+/// Processes killed at every step of storing: the next start stores it whole.
+#[test]
+fn storing_survives_crashes() {
+    std::thread::scope(|s| {
+        for (at, fp) in [
+            (A, "put::after_pack=return"),
+            (A, "put::after_manifest=return"),
+            (A, "agent::store::stored=return"),
+            ("", "store::before_commit=return"),
+            ("", "store::after_commit=return"),
+        ] {
+            s.spawn(move || {
+                let (coordinator, a) = if at == A { ("", fp) } else { (fp, "") };
+                let mut c = publish(cluster(), coordinator, a, 20);
+                if at == A {
+                    c.wait_agent_crash(A, LONG);
+                    c.start_agent(A, "");
+                } else {
+                    c.wait_coordinator_crash(LONG);
+                    c.start_coordinator("");
+                }
+                c.wait_connected(1);
+                wait_until(LONG, fp, || stored(&c) == 1);
+                only_b(&mut c, "");
+                starts_from_it(&c, "amp-2");
+            });
+        }
+    });
+}
+
+/// agent-b killed while it fetches: the spawn goes on once it is back, and nothing half
+/// done is left.
+#[test]
+fn fetching_survives_crashes() {
+    std::thread::scope(|s| {
+        for fp in [
+            "get::during_download=20*off->return",
+            "agent::store::fetched=return",
+            "agent::store::installed=return",
+        ] {
+            s.spawn(move || {
+                let mut c = publish(cluster(), "", "", 20);
+                wait_stored(&c, 1);
+                only_b(&mut c, fp);
+                let job = c.dispatch_bg("spawn", "amp-2", &[K1]);
+                c.wait_agent_crash(B, LONG);
+                c.start_agent(B, "");
+                assert_ok(&job.join().unwrap(), fp);
+                assert!(same(
+                    &payload(&c, B, "amp-2"),
+                    &snapshot(&c, A, "project-1")
+                ));
+                let staging = std::fs::read_dir(state_dir(&c, B).join("staging")).unwrap();
+                assert_eq!(staging.count(), 0, "{fp}");
+            });
+        }
+    });
+}
+
+/// The coordinator killed in the middle of a long upload: it goes on afterwards, as the
+/// same task.
+#[test]
+fn storing_goes_on_after_the_coordinator_restarts() {
+    let mut c = cluster();
+    c.agent_env.push(("ORBD_MOVE_MIB_S".into(), "8".into()));
+    let mut c = publish(c, "", "", 42);
+    let packs = |c: &Cluster| {
+        let scopes = std::fs::read_dir(store_dir(c).join("packs"));
+        let scopes = scopes.into_iter().flatten().flatten();
+        let n = scopes.map(|s| std::fs::read_dir(s.path()).unwrap().count());
+        n.sum::<usize>()
+    };
+    wait_until(LONG, "a first pack", || packs(&c) > 0);
+    assert_eq!(stored(&c), 0);
+    c.kill_coordinator();
+    std::thread::sleep(Duration::from_secs(1));
+    c.start_coordinator("");
+    wait_stored(&c, 1);
+    assert!(!c.logs().contains("not stored in the shared store"));
+    only_b(&mut c, "");
+    starts_from_it(&c, "amp-2");
+}
+
+/// A client with `agent`'s own certificate, as a compromised agent has it.
+async fn client(c: &Cluster, agent: &str) -> AgentControlClient<tonic::transport::Channel> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+    let pki = |f: &str| std::fs::read(find(&state_dir(c, agent), f)).unwrap();
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(pki("ca.pem")))
+        .identity(Identity::from_pem(pki("agent.pem"), pki("agent.key")))
+        .domain_name("localhost");
+    let url = format!("https://localhost:{}", c.control_port());
+    let channel = Endpoint::from_shared(url).unwrap().tls_config(tls).unwrap();
+    AgentControlClient::new(channel.connect().await.unwrap())
+}
+fn find(dir: &Path, name: &str) -> PathBuf {
+    let all = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path());
+    let mut dirs = Vec::new();
+    for p in all {
+        if p.file_name().unwrap() == name {
+            return p;
+        }
+        if p.is_dir() && !p.ends_with("fake") {
+            dirs.push(p);
+        }
+    }
+    let found = dirs
+        .iter()
+        .map(|d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find(d, name))).ok());
+    found.flatten().next().expect("the file")
+}
+
+/// An agent gets nothing it was not given an orb for, may store nothing it did not
+/// publish, and can use no task but its own, for no object but that task's.
+#[test]
+fn agents_are_kept_to_their_own_tasks() {
+    use pb::store_begin_reply::Reply;
+    use pb::store_begin_request::What;
+    let mut c = publish(cluster(), "", "", 4);
+    wait_stored(&c, 1);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (mut a, mut b) = (client(&c, A).await, client(&c, B).await);
+        let k1 = ProjectSnapshotKey::from_external("project-1").0;
+        let ask = |what, put| pb::StoreBeginRequest {
+            what: Some(what),
+            put,
+            meta: "{}".into(),
+        };
+        let snap = |k: &str| What::Snapshot(k.to_owned());
+        let refused = |r: pb::StoreBeginReply| match r.reply.unwrap() {
+            Reply::Refused(r) => r.reason(),
+            Reply::Granted(_) => panic!("granted"),
+        };
+        use pb::store_refusal::Reason::*;
+        for (r, why) in [
+            (ask(snap(&k1), false), NotAllowed),
+            (ask(snap(&k1), true), NotAllowed),
+            (ask(snap("other"), true), NotAllowed),
+            (ask(What::Image("i".into()), true), NotAllowed),
+            (ask(What::Image("i".into()), false), Absent),
+        ] {
+            let got = refused(b.store_begin(r.clone()).await.unwrap().into_inner());
+            assert_eq!(got, why, "{r:?}");
+        }
+        let got = a.store_begin(ask(snap(&k1), true)).await.unwrap();
+        assert_eq!(refused(got.into_inner()), Stored);
+        // Not even the agent that published it, without an orb that starts from it.
+        let got = a.store_begin(ask(snap(&k1), false)).await.unwrap();
+        assert_eq!(refused(got.into_inner()), NotAllowed);
+
+        // agent-a gets such an orb.
+        assert_ok(&c.dispatch("spawn", "amp-2", &[K1]), "amp-2");
+        let t = a.store_begin(ask(snap(&k1), false)).await.unwrap();
+        let Some(Reply::Granted(t)) = t.into_inner().reply else {
+            panic!("refused")
+        };
+        let v: orbd_store::manifest::VersionRef = serde_json::from_str(&t.version).unwrap();
+        let get = |token: &str, object: String| pb::StoreGetRequest {
+            token: token.into(),
+            object,
+            offset: 0,
+            length: v.bytes,
+        };
+        let own = v.object().unwrap().to_string();
+        assert!(a.store_get(get(&t.token, own.clone())).await.is_ok());
+        assert!(b.store_get(get(&t.token, own.clone())).await.is_err());
+        assert!(a.store_get(get("0", own.clone())).await.is_err());
+        let id = "00".repeat(16);
+        for o in [
+            format!("packs/{}/{id}", v.scope),
+            "orbd-store.json".into(),
+            format!("../coordinator/{own}"),
+        ] {
+            assert!(a.store_get(get(&t.token, o)).await.is_err());
+        }
+        // Nor does a task to fetch store anything.
+        let part = pb::StorePart {
+            token: t.token.clone(),
+            object: format!("packs/{}/{id}", v.scope),
+            data: vec![1],
+        };
+        assert!(a.store_put(tokio_stream::iter([part])).await.is_err());
+        let end = pb::StoreEndRequest {
+            token: t.token.clone(),
+            version: t.version.clone(),
+            damaged: false,
+        };
+        assert!(b.store_end(end.clone()).await.is_err());
+        assert!(a.store_end(end.clone()).await.is_ok());
+        assert!(a.store_end(end).await.is_err(), "over");
+        assert!(a.store_get(get(&t.token, own)).await.is_err(), "over");
+    });
+}

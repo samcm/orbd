@@ -514,7 +514,7 @@ async fn gc_deletes_nothing_when_a_version_cannot_be_read() {
     assert_eq!(e.files("packs/a"), before);
     std::fs::write(&f[1], good).unwrap();
     // Young objects wait.
-    let live = || Ok(Some((e.state.keys("a"), vec![e.state.current("a")])));
+    let live = async { Ok(Some((e.state.keys("a"), vec![e.state.current("a")]))) };
     let r = orbd_store::gc::gc(&e.bucket, "a", Duration::from_secs(3600), live)
         .await
         .unwrap();
@@ -637,4 +637,33 @@ async fn the_store_sees_only_ciphertext() {
             "no bare zstd frame"
         );
     }
+}
+
+#[test]
+fn object_names_have_one_spelling() {
+    let id = "00112233445566778899aabbccddeeff";
+    for s in [
+        format!("packs/s-1/{id}"),
+        format!("manifests/s/0000000012-{id}"),
+    ] {
+        assert_eq!(s.parse::<Object>().unwrap().to_string(), s);
+    }
+    for s in [
+        format!("packs/../{id}"),
+        format!("packs/s/{}", id.to_uppercase()),
+        format!("packs/s/{id}/x"),
+        format!("packs/s/{id}x"),
+        format!("manifests/s/12-{id}"),
+        format!("manifests/s/+000000012-{id}"),
+        format!("other/s/{id}"),
+        String::new(),
+    ] {
+        assert!(s.parse::<Object>().is_err(), "{s}");
+    }
+}
+
+/// The HTTP client panics where the process has not chosen its cryptography yet.
+#[test]
+fn a_bucket_opens_in_a_process_without_tls() {
+    orbd_store::bucket::Bucket::open("s3://orbs").unwrap();
 }

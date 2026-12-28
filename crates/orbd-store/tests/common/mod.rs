@@ -232,7 +232,7 @@ impl State {
     pub async fn gc(&self, b: &Bucket, keep: usize) -> anyhow::Result<GcReport> {
         let mut sum = GcReport::default();
         for scope in self.load().scopes.into_keys() {
-            let live = || {
+            let live = async {
                 Ok(self.edit(|b| {
                     let used: Vec<String> = b
                         .scopes

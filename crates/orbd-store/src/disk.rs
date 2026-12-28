@@ -124,6 +124,14 @@ pub fn chunk_len(size: u64, index: u32) -> usize {
     size.saturating_sub(at).min(CHUNK as u64) as usize
 }
 
+/// Bytes free for use on the disk that `path` is on.
+pub fn free_bytes(path: &Path) -> Result<u64> {
+    let s = nix::sys::statvfs::statvfs(path)?;
+    // Field widths differ per OS (block counts are u32 on macOS).
+    #[allow(clippy::unnecessary_cast)]
+    Ok(s.blocks_available() as u64 * s.fragment_size() as u64)
+}
+
 pub fn is_zero(b: &[u8]) -> bool {
     let (words, rest) = b.as_chunks::<64>();
     words.iter().all(|w| w.iter().fold(0, |a, x| a | x) == 0) && rest.iter().all(|x| *x == 0)

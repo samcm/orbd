@@ -1312,6 +1312,74 @@ fn spawn_boots_from_project_snapshot() {
     eprintln!("amp-4 (snapshot gone from the host): marker created {other}");
 }
 
+/// A project snapshot that is gone from the host comes back from the shared store, and a
+/// VM boots from it with the first orb's files, and once more after its own pause.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn spawn_boots_from_a_snapshot_in_the_shared_store() {
+    let mut c = cluster(3);
+    let _vms = Vms(c.root().to_owned());
+    let store = c.root().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{yaml}store: {{ url: {} }}\n", store.display()),
+    )
+    .unwrap();
+    c.start_all();
+    let snap = [("ORB_SNAPSHOT_ID", "snap-1")];
+    let new_orb = |c: &Cluster, before: &[PathBuf]| -> PathBuf {
+        let new = orb_dirs(c).into_iter().find(|d| !before.contains(d));
+        new.expect("a new orb")
+    };
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn 1");
+    let (_, id) = wait_marker(&orb_dir(&c));
+    let t = Instant::now();
+    assert_ok(&c.dispatch("pause", "amp-1", &snap), "pause with snapshot");
+    eprintln!("paused in {:?}", t.elapsed());
+    wait_until(Duration::from_secs(120), "the snapshot stored", || {
+        let m = c.metrics().unwrap_or_default();
+        m.lines()
+            .any(|l| l.starts_with("orbd_shared_store_tasks_total") && l.contains("\"stored\""))
+    });
+    eprintln!("stored {:?} after the pause began", t.elapsed());
+
+    // Lost on the host; its agent does not know yet.
+    c.kill_agent("agent-a");
+    let projects = state(&c).join("projects");
+    let kept = c.root().join("kept");
+    std::fs::rename(&projects, &kept).unwrap();
+    start_again(&mut c, "");
+    let before = orb_dirs(&c);
+    let t = Instant::now();
+    assert_ok(&c.dispatch("spawn", "amp-2", &snap), "spawn from the store");
+    eprintln!("spawned in {:?}", t.elapsed());
+    let second = new_orb(&c, &before);
+    assert_eq!(wait_marker(&second), (false, id.clone()));
+    let disk = |dir: &Path| {
+        let key = std::fs::read_dir(dir).unwrap().flatten().next().unwrap();
+        std::fs::File::open(key.path().join("disk.raw")).unwrap()
+    };
+    let (mut a, mut b) = (disk(&kept), disk(&projects));
+    let (mut x, mut y) = (vec![0; 4 << 20], vec![0; 4 << 20]);
+    loop {
+        use std::io::Read;
+        let n = a.read(&mut x).unwrap();
+        b.read_exact(&mut y[..n]).unwrap();
+        assert!(x[..n] == y[..n], "the same disk");
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(b.metadata().unwrap().len(), a.metadata().unwrap().len());
+
+    let snap2 = [("ORB_SNAPSHOT_ID", "snap-2")];
+    assert_ok(&c.dispatch("pause", "amp-2", &snap2), "pause 2");
+    assert_ok(&c.dispatch("spawn", "amp-3", &snap2), "spawn 3");
+}
+
 /// Bytes a file holds on the host (allocated blocks).
 #[cfg(target_os = "linux")]
 fn allocated(path: &Path) -> u64 {

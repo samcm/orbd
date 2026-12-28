@@ -93,6 +93,8 @@ pub struct PlacementCandidate {
     pub memory: Option<crate::model::MemoryReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
+    /// It can fetch the requested project snapshot from the shared store.
+    pub can_fetch_snapshot: bool,
     /// The location takes new orbs only when no other location fits them.
     pub overflow: bool,
 }

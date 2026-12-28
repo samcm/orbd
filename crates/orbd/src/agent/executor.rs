@@ -986,6 +986,26 @@ impl Run {
         }
     }
 
+    /// A new orb whose project snapshot another host published: fetches it from the shared
+    /// store if there is time. Without it the orb starts from its image.
+    async fn fetch_snapshot(&self) {
+        let InitialDiskSource::ProjectSnapshot {
+            snapshot,
+            image_ref,
+        } = &self.orb().spec.initial_disk
+        else {
+            return;
+        };
+        super::shared_store::fetch_for_spawn(
+            &self.sh,
+            &snapshot.key,
+            image_ref,
+            &self.ctx,
+            |line| self.log(line),
+        )
+        .await;
+    }
+
     /// Whether this pause may hold the orb's sleep in RAM: holds are on, the agent is
     /// not stopping, and the host would still fit another orb of this size without
     /// writing one (so admissions rarely wait on a write).
@@ -1081,6 +1101,7 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
+                self.fetch_snapshot().await;
                 self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
                 self.admit()?;
                 self.check()?;
@@ -1342,6 +1363,7 @@ impl Run {
                         .call(move |c| db::record_project_snapshot(c, &k, unix_ms_now()))
                         .await?;
                     self.sh.snapshot_published(snapshot.key.as_str());
+                    self.sh.shared_store.offer_soon();
                     crate::crash_point!("agent::pause::after_snapshot");
                     fin.snapshot = SnapshotDisposition::Published { snapshot };
                 }

@@ -350,13 +350,7 @@ impl Manifest {
     /// newer, another orb's, damaged) does not have its hash.
     pub async fn load(store: &Store, keys: &ScopeKeys, v: &VersionRef) -> Result<Self> {
         let what = || format!("manifest {} of {}", v.seq, v.scope);
-        ensure!(
-            v.bytes <= crate::MAX_OBJECT as u64,
-            "{} is too large",
-            what()
-        );
-        let obj = store.get(&v.object()?, v.bytes).await?;
-        let (mut m, n) = Self::open_root(keys, v, &obj).with_context(what)?;
+        let (mut m, n) = Self::load_root(store, keys, v).await?;
         let packs: HashMap<_, _> = (0..).zip(&m.packs).map(|(i, p)| (p.id, i)).collect();
         let wants = m.pages.iter().map(|p| Want {
             loc: p.loc,
@@ -393,6 +387,22 @@ impl Manifest {
         };
         check().with_context(what)?;
         Ok(m)
+    }
+
+    /// The same without the entries: enough to know its packs.
+    pub async fn root(store: &Store, keys: &ScopeKeys, v: &VersionRef) -> Result<Self> {
+        Ok(Self::load_root(store, keys, v).await?.0)
+    }
+
+    async fn load_root(store: &Store, keys: &ScopeKeys, v: &VersionRef) -> Result<(Self, usize)> {
+        let what = || format!("manifest {} of {}", v.seq, v.scope);
+        ensure!(
+            v.bytes <= crate::MAX_OBJECT as u64,
+            "{} is too large",
+            what()
+        );
+        let obj = store.get(&v.object()?, v.bytes).await?;
+        Self::open_root(keys, v, &obj).with_context(what)
     }
 
     fn open_root(keys: &ScopeKeys, v: &VersionRef, obj: &[u8]) -> Result<(Self, usize)> {

@@ -393,7 +393,108 @@ service AgentControl {
   // them, never the session's.
   rpc SendOrb(stream OrbPart) returns (SendOrbResponse);
   rpc FetchOrb(FetchOrbRequest) returns (stream OrbPart);
+
+  // The shared store (`store` in the coordinator's configuration; crate orbd-store): a
+  // cache of project snapshots and prepared images, which agents reach only through these
+  // calls. StoreBegin says whether the calling agent may store or fetch one thing, by what
+  // the coordinator itself knows; the other calls take the token of what it granted. An
+  // agent calls none of them unless Welcome said that there is a store.
+  rpc StoreBegin(StoreBeginRequest) returns (StoreBeginReply);
+  // Writes one new object of the task.
+  rpc StorePut(stream StorePart) returns (StoreAck);
+  // Reads a range of one of the task's objects.
+  rpc StoreGet(StoreGetRequest) returns (stream StorePart);
+  // Every use renews a task; this does it while an agent is busy with its disk.
+  rpc StoreRenew(StoreRenewRequest) returns (StoreAck);
+  // Ends a task, and records what was stored.
+  rpc StoreEnd(StoreEndRequest) returns (StoreAck);
 }
+
+message StoreBeginRequest {
+  oneof what {
+    string snapshot = 1;  // a project snapshot's key
+    string image = 2;     // a prepared image's key
+  }
+  // Store it; otherwise fetch it.
+  bool put = 3;
+  // With `put`: the agent's own description, given back to who fetches it.
+  string meta = 4;
+}
+
+message StoreBeginReply {
+  oneof reply {
+    StoreTask granted = 1;
+    StoreRefusal refused = 2;
+  }
+}
+
+message StoreRefusal {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // To store: it is there. To fetch: it is not.
+    REASON_STORED = 1;
+    REASON_ABSENT = 2;
+    // Something else is being stored beside it; ask again.
+    REASON_BUSY = 3;
+    // The store is full, or not working.
+    REASON_UNAVAILABLE = 4;
+    REASON_NOT_ALLOWED = 5;
+  }
+  Reason reason = 1;
+}
+
+message StoreTask {
+  string token = 1;
+  string scope = 2;
+  bytes key = 3;               // the scope's root key
+  // To fetch: the version. To store: the last one of the scope, if there is one. As JSON
+  // (orbd_store::manifest::VersionRef).
+  string version = 4;
+  // The version of another scope that `version`, or the new one, refers to, and its key.
+  string base = 5;
+  bytes base_key = 6;
+  string meta = 7;
+  // To store: number of the new version, and the packs of `version` and `base` that are
+  // still whole.
+  uint64 seq = 8;
+  repeated StorePack packs = 9;
+  // How long the task lasts without being used.
+  uint32 lease_secs = 10;
+  // To fetch: key of the image that `base` is; an agent that has it copies from it.
+  string base_image = 11;
+}
+
+message StorePack {
+  bytes id = 1;
+  uint64 bytes = 2;
+}
+
+message StorePart {
+  string token = 1;            // of an upload, with the object, in the first part
+  string object = 2;
+  bytes data = 3;
+}
+
+message StoreGetRequest {
+  string token = 1;
+  string object = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+message StoreRenewRequest {
+  string token = 1;
+}
+
+message StoreEndRequest {
+  string token = 1;
+  // What was stored (JSON, as in StoreTask): from now on it can be fetched.
+  string version = 2;
+  // What was fetched is not what was stored: the coordinator checks it.
+  bool damaged = 3;
+}
+
+message StoreAck {}
 
 // A piece of the byte stream `orbd::bundle` describes.
 message OrbPart {
@@ -471,6 +572,8 @@ message Hello {
   // The highest controller epoch the agent has accepted (0: none, or an older agent). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
+  // It can fetch project snapshots from the shared store.
+  bool shared_store = 10;
 }
 
 message Heartbeat {
@@ -727,6 +830,13 @@ message Welcome {
   uint64 controller_epoch = 2;
   uint32 protocol_version = 3;
   uint64 heartbeat_interval_ms = 4;
+  // Set if there is a shared store.
+  SharedStore shared_store = 5;
+}
+
+message SharedStore {
+  // The agent's prepared images are for the others too (`store.images_from`).
+  bool put_images = 1;
 }
 
 message CommandDelivery {

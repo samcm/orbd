@@ -101,6 +101,8 @@ pub struct CoordinatorConfig {
     pub boat: Option<BoatConfig>,
     /// Commands that start and stop the agents' hosts.
     pub wake: Option<WakeConfig>,
+    /// A cache of project snapshots and prepared images that all agents share.
+    pub store: Option<StoreConfig>,
     /// v1: each offering is one runtime and size. v2: generated from `orb_types`.
     #[serde(default)]
     pub offerings: Vec<OfferingConfig>,
@@ -247,6 +249,39 @@ pub struct WakeConfig {
     /// Either command is killed after this long.
     #[serde(default = "default_hook_timeout")]
     pub hook_timeout_secs: u64,
+}
+
+/// `store:`: agents store new project snapshots there and fetch those that another agent
+/// has, always through the coordinator.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// A folder that exists, or `s3://bucket` (the coordinator's environment has
+    /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for other servers than Amazon's,
+    /// `AWS_ENDPOINT`).
+    pub url: String,
+    /// The key everything stored is encrypted under; made when the store is first used.
+    /// Default `store.key` in `state_dir`. Never put it in the store.
+    pub key_file: Option<PathBuf>,
+    /// Nothing more is stored once it holds this much.
+    #[serde(default = "default_store_max_gib")]
+    pub max_gib: u64,
+    /// Agents whose prepared images the others use instead of preparing their own. All
+    /// new orbs then run what these agents prepared, so list only agents you would trust
+    /// with every orb. Default none.
+    #[serde(default)]
+    pub images_from: Vec<String>,
+}
+
+impl StoreConfig {
+    pub fn key_file(&self, state_dir: &Path) -> PathBuf {
+        let default = || state_dir.join("store.key");
+        self.key_file.clone().unwrap_or_else(default)
+    }
+}
+
+fn default_store_max_gib() -> u64 {
+    500
 }
 
 fn default_hook_timeout() -> u64 {
@@ -713,6 +748,22 @@ impl CoordinatorConfig {
                 _ => {}
             }
         }
+        if let Some(s) = &self.store {
+            let bucket = s.url.strip_prefix("s3://");
+            if !s.url.starts_with('/') && !bucket.is_some_and(|b| !b.is_empty() && !b.contains('/'))
+            {
+                return inv(format!(
+                    "store.url {:?}: must be a folder (/...) or s3://bucket",
+                    s.url
+                ));
+            }
+            if s.max_gib == 0 {
+                return inv("store.max_gib must be > 0".into());
+            }
+            if s.key_file(&self.state_dir).starts_with(&s.url) {
+                return inv("store: its key (store.key_file, or else store.key in state_dir) must not be in the store itself".into());
+            }
+        }
         let mut providers = HashSet::new();
         for p in &self.providers {
             if offerings.contains(p.id.as_str()) || !providers.insert(p.id.as_str()) {
@@ -806,6 +857,38 @@ mod tests {
             "",
         ] {
             assert!(!private_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_store_is_a_folder_or_bucket_without_its_key() {
+        let load = |store: &str| {
+            let yaml = format!(
+                "config_version: v2\npublic_url: https://c.example:7443\nstate_dir: /s/c\n\
+                 store: {{ {store} }}\nprovider: {{ token_file: /t/p }}\n\
+                 orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 2048, disk_gib: 10 }}\n"
+            );
+            let mut c = serde_saphyr::from_str::<CoordinatorConfig>(&yaml).map_err(drop)?;
+            c.normalize().unwrap();
+            c.validate().map_err(drop)?;
+            Ok::<_, ()>(c.store.unwrap())
+        };
+        let s = load("url: /mnt/store").unwrap();
+        assert_eq!((s.max_gib, s.images_from.len()), (500, 0));
+        assert_eq!(s.key_file(Path::new("/s/c")), Path::new("/s/c/store.key"));
+        load("url: 's3://bucket', key_file: /k, max_gib: 5, images_from: [a]").unwrap();
+        for bad in [
+            "url: relative",
+            "url: 's3://'",
+            "url: 's3://bucket/folder'",
+            "url: 'https://example.com'",
+            "url: /mnt/store, max_gib: 0",
+            "url: /mnt/store, key_file: /mnt/store/key",
+            "url: /s",
+            "url: /mnt/store, access_key: x",
+            "max_gib: 5",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
         }
     }
 

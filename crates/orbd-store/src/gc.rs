@@ -26,19 +26,19 @@ pub struct GcReport {
     pub busy: bool,
 }
 
-/// One scope. `live` returns None while a put is running in it, else the scope's keys and
-/// every version that stays; it must decide both at once. The caller must not know the scope
+/// One scope. `live` (first polled after the listing) gives None while a put is running in
+/// it, else the scope's keys and every version that stays; it must decide both at once. The caller must not know the scope
 /// by hearsay: what no version of an unknown scope uses is everything.
 pub async fn gc(
     bucket: &Bucket,
     scope: &str,
     grace: Duration,
-    live: impl FnOnce() -> Result<Option<(ScopeKeys, Vec<VersionRef>)>>,
+    live: impl Future<Output = Result<Option<(ScopeKeys, Vec<VersionRef>)>>>,
 ) -> Result<GcReport> {
     let mut rep = GcReport::default();
     let objects = bucket.list(scope).await?;
     crash_point!("gc::after_list");
-    let Some((keys, live)) = live()? else {
+    let Some((keys, live)) = live.await? else {
         rep.busy = true;
         rep.kept_bytes = objects.iter().map(|o| o.size).sum();
         return Ok(rep);
@@ -47,7 +47,7 @@ pub async fn gc(
     let mut used: HashSet<String> = HashSet::new();
     for v in &live {
         // One that cannot be read stops this scope: its packs are not known.
-        let m = Manifest::load(&store, &keys, v).await?;
+        let m = Manifest::root(&store, &keys, v).await?;
         used.insert(v.object()?.to_string());
         used.extend(m.packs.iter().map(|p| {
             let (scope, id) = (scope.to_owned(), p.id);
