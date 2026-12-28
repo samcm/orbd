@@ -210,8 +210,8 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     assert_eq!(s.counters.cold_stops, 0, "it slept with its memory");
 }
 
-/// A delete that failed on the agent leaves the orb tombstoned (Amp's spawns are
-/// refused) but not deleted; `orbd orb delete --force` still reaches it.
+/// A delete that failed on the agent leaves the orb tombstoned but not deleted; `orbd orb
+/// delete --force` still reaches it.
 #[test]
 fn forced_delete_finishes_an_orb_whose_delete_failed() {
     let mut c = Cluster::new(&["agent-a"], 2);
@@ -237,6 +237,90 @@ fn forced_delete_finishes_an_orb_whose_delete_failed() {
     assert_ok(&forced, "forced delete of a tombstoned orb");
     let s = c.only_orb("agent-a");
     assert!(!s.running && !s.disk, "deleted");
+}
+
+/// The spawn of a swapped orb that arrives while the old one is still being deleted waits
+/// for the delete, also through a crash of the agent in the middle of it, and then starts a
+/// new orb of the new type. The two never exist together.
+#[test]
+fn a_swaps_spawn_waits_for_the_delete() {
+    for crash in [false, true] {
+        let mut c = Cluster::new(&["agent-a"], 2);
+        c.serve_orb_types("");
+        c.start_coordinator("");
+        c.start_agent("agent-a", "fake::delete::delay=return(3000)");
+        c.wait_connected(1);
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        let old = c.orb_id("amp-1");
+        let delete = c.dispatch_bg("delete", "amp-1", &[]);
+        c.wait_open_command("amp-1");
+        let swap = c.dispatch_bg("spawn", "amp-1", &[("ORB_TYPE", "fake-4vcpu-4gb")]);
+        wait_until(Duration::from_secs(10), "the spawn queued", || {
+            c.admin(&["orb", "show", "amp-1", "--json"])
+                .stdout
+                .contains("\"queued\"")
+        });
+        assert!(c.only_orb("agent-a").disk, "still being deleted");
+        assert_eq!(c.orb_id("amp-1"), old);
+        if crash {
+            c.kill_agent("agent-a");
+            c.start_agent("agent-a", "");
+        }
+        assert_ok(&delete.join().unwrap(), "delete");
+        assert_ok(&swap.join().unwrap(), "swap");
+        assert_ne!(c.orb_id("amp-1"), old);
+        let orbs = c.fake_orbs("agent-a");
+        assert_eq!(orbs.len(), 2);
+        assert_eq!(orbs.iter().filter(|o| o.disk).count(), 1, "one disk left");
+        let new = c.fake_orb("agent-a", "amp-1");
+        assert!(new.running);
+        assert_eq!((new.counters.disk_creates, new.counters.boots), (1, 1));
+    }
+}
+
+/// A spawn that follows a failed delete (Amp gave up on it, or its host restarted) deletes
+/// the old orb first, once, and only then starts a new one: the thread is not stuck, and
+/// while the old orb cannot be deleted nothing else starts.
+#[test]
+fn a_spawn_after_a_failed_delete_deletes_the_old_orb_first() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.serve_orb_types("");
+    c.start_coordinator("");
+    c.start_agent("agent-a", "fake::delete=3*return");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let old = c.orb_id("amp-1");
+    let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    // The command history: deletes sent so far.
+    let deletes = |c: &Cluster| {
+        let show = c.admin(&["orb", "show", "amp-1", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+        let commands = v["commands"].as_array().unwrap();
+        commands.iter().filter(|x| x["action"] == "delete").count()
+    };
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    assert_eq!(deletes(&c), 1);
+
+    for sent in [2, 3] {
+        let refused = c.dispatch("spawn", "amp-1", &big);
+        assert_eq!(refused.code, 1, "{}", refused.stderr);
+        assert!(refused.stderr.contains("OrbDeleted"), "{}", refused.stderr);
+        assert_eq!(deletes(&c), sent, "one delete per spawn");
+        assert_eq!(c.orb_id("amp-1"), old);
+        assert!(c.only_orb("agent-a").disk, "nothing new beside the old orb");
+    }
+
+    assert_ok(&c.dispatch("spawn", "amp-1", &big), "swap");
+    assert_ne!(c.orb_id("amp-1"), old);
+    let orbs = c.fake_orbs("agent-a");
+    assert_eq!(
+        orbs.iter().filter(|o| o.disk).count(),
+        1,
+        "the old disk is gone"
+    );
+    let new = c.fake_orb("agent-a", "amp-1");
+    assert!(new.running && new.counters.disk_creates == 1);
+    assert_eq!(c.orb_rows()[0].3, "fake-4vcpu-4gb");
 }
 
 /// An orb whose first spawn failed for no reason of its host's (here the start itself

@@ -607,16 +607,8 @@ impl Core {
                     tracing::info!(orb = %old.id, amp_orb_id = %head.amp_orb_id, "spawn after delete: creating a new incarnation");
                     self.db.call(move |c| store::retire_orb(c, old.id)).await?;
                 } else if tomb {
-                    return self
-                        .finish_refused(
-                            head,
-                            orb.as_ref(),
-                            refuse(
-                                FailureCode::OrbDeleted,
-                                "orb is being deleted and its deletion has not completed",
-                            ),
-                        )
-                        .await;
+                    let old = orb.expect("a tombstoned orb exists");
+                    return self.finish_delete_first(head, old).await;
                 }
             }
         }
@@ -742,6 +734,44 @@ impl Core {
         }
         self.announce_accepted(head.invocation_id, op, generation, false, 0);
         tracing::info!(operation = %op, orb = %orb_id, generation, action = head.action.name(), "command created");
+        self.submit_command(op).await;
+        Ok(Step::Started)
+    }
+
+    /// A spawn (`head`) of an orb whose delete failed: Amp has given that orb up, so what is
+    /// left of it is deleted first, and the spawn, still queued, then creates a new
+    /// incarnation. Never before the delete succeeded: the two would exist together. One
+    /// delete per spawn; when that fails too, the spawn is refused.
+    async fn finish_delete_first(&mut self, head: &Req, old: OrbRecord) -> Result<Step> {
+        let id = old.id;
+        let sent = self
+            .db
+            .call(move |c| store::last_delete_ms(c, id))
+            .await?
+            .is_some_and(|t| t >= head.start_ms);
+        if sent {
+            let r = refuse(
+                FailureCode::OrbDeleted,
+                "orb is being deleted and its deletion has not completed",
+            );
+            return self.finish_refused(head, Some(&old), r).await;
+        }
+        // An invocation of its own: the spawn's stays queued, and keeps its secrets.
+        let delete = Req {
+            invocation_id: InvocationId::generate(),
+            action: ReqAction::Delete,
+            fingerprint: None,
+            ..head.clone()
+        };
+        let plan = match self.plan(&delete, None, Some(&old), &mut None, &[]).await? {
+            Ok(p) => p,
+            Err(r) => return self.finish_refused(head, Some(&old), r).await,
+        };
+        let op = plan.operation_id;
+        tracing::info!(operation = %op, orb = %id, amp_orb_id = %head.amp_orb_id, location = ?old.location, "spawn after a failed delete: deleting the old orb first");
+        self.db
+            .call(move |c| store::create_command(c, &plan))
+            .await?;
         self.submit_command(op).await;
         Ok(Step::Started)
     }
@@ -2122,7 +2152,7 @@ impl Core {
         endpoints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         endpoints.dedup();
         // A forced delete also takes an orb whose earlier delete did not finish (it has a
-        // tombstone, so Amp's spawns are refused, but it is not deleted): the case it is for.
+        // tombstone but is not deleted; Amp's next spawn would retry it): the case it is for.
         let force = matches!(job, OperatorJob::Delete { min_asleep: None });
         let id = amp_orb_id.clone();
         let (orbs, idle) = self

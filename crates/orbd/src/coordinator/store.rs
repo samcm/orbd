@@ -593,6 +593,16 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
     .is_some())
 }
 
+/// When the orb's last delete command was created.
+pub fn last_delete_ms(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
+    Ok(c.query_row(
+        "SELECT MAX(created_ms) FROM commands
+         WHERE orb_id = ?1 AND json_extract(action_json, '$.kind') = 'delete'",
+        params![orb.to_string()],
+        |r| u_opt(r, 0),
+    )?)
+}
+
 pub fn get_request(c: &Connection, inv: InvocationId) -> Result<Option<Req>> {
     Ok(c.query_row(
         &format!("SELECT {REQ_COLS} FROM requests WHERE invocation_id = ?1"),
