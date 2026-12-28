@@ -519,11 +519,13 @@ fn a_job_hears_that_the_coordinator_restarted_during_a_copy() {
     give_payload(&c, 10);
     let job = move_bg(&c, B);
     wait_phase(&c, "copying");
-    c.kill_agent(B);
+    // The coordinator first: it would give the move up once it saw the agent go.
     c.kill_coordinator();
+    c.kill_agent(B);
     let _ = job.join();
     c.start_coordinator("");
-    c.start_agent(B, "agent::move::removed=1*sleep(2500)");
+    // It may not have got any of the orb yet: its answer is late either way.
+    c.start_agent(B, "agent::move::discarded=1*sleep(2500)");
     c.wait_connected(2);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn");
