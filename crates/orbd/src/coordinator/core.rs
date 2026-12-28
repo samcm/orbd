@@ -141,6 +141,28 @@ pub struct Policy {
     pub running_orb_disk_headroom: u64,
     /// Orbs asleep longer than this are deleted. None disables.
     pub idle_orb_ttl: Option<Duration>,
+    /// How many wakes each always-on host keeps room for against new orbs; 0: new orbs
+    /// only prefer hosts with room for the largest ([`wake_room`]).
+    pub wake_room_orbs: u32,
+}
+
+impl Policy {
+    pub fn of(config: &crate::config::coordinator::CoordinatorConfig) -> Self {
+        Self {
+            running_orb_disk_headroom: config
+                .running_orb_disk_headroom_gib
+                .saturating_mul(crate::model::GIB),
+            idle_orb_ttl: (config.idle_orb_ttl_days > 0)
+                .then(|| Duration::from_secs(config.idle_orb_ttl_days.saturating_mul(86_400))),
+            wake_room_orbs: config.wake_room_orbs,
+        }
+    }
+
+    /// Whether new orbs may not take the room a host keeps for wakes. An overflow host
+    /// takes what the others keep out, so there it stays a preference.
+    pub fn keeps_wake_room(&self, overflow: bool) -> bool {
+        self.wake_room_orbs > 0 && !overflow
+    }
 }
 
 pub(super) enum Step {
@@ -1494,12 +1516,27 @@ impl Core {
         let demand = self.demand(&offering.spec);
         let mut fitting: Vec<Fit> = Vec::new();
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
+        let (mut kept_out, mut kept_out_holder) = (false, false);
         for cand in available {
             let used = self.pool_used(&cand, None).await?;
             let short = shortfalls(&cand, &used, demand);
             if short.is_empty() {
                 let room = self.wake_room(&backend, &cand).await?;
-                let leaves_wake_room = shortfalls(&cand, &used, plus(demand, room)).is_empty();
+                let without = shortfalls(&cand, &used, plus(demand, room));
+                let leaves_wake_room = without.is_empty();
+                if !leaves_wake_room && self.policy.keeps_wake_room(cand.overflow) {
+                    kept_out = true;
+                    kept_out_holder |= snap_key.is_some() && cand.has_project_snapshot;
+                    let why = format!(
+                        "has room, but keeps {} memory, {} vCPUs and {} disk headroom to wake \
+                         orbs asleep there",
+                        gib(room.memory_bytes),
+                        room.vcpus,
+                        gib(room.disk_bytes)
+                    );
+                    refusals.push((cand.capacity_pool.clone(), vec![(without[0].0, why)]));
+                    continue;
+                }
                 let score = if leaves_wake_room {
                     let kept = store::PoolUse {
                         held: plus(used.held, room),
@@ -1529,48 +1566,44 @@ impl Core {
                 limiting(&refusals),
                 format!(
                     "no host has capacity for this orb ({} vCPUs, {} memory, {} disk \
-                             headroom); {}",
+                             headroom); {}{}",
                     demand.vcpus,
                     gib(demand.memory_bytes),
                     gib(demand.disk_bytes),
-                    hosts.join("; ")
+                    hosts.join("; "),
+                    if kept_out {
+                        ". Pause or delete running orbs there, or lower `wake_room_orbs`"
+                    } else {
+                        ""
+                    }
                 ),
             )));
         }
+        // An orb to place away from a host that refused it goes to an overflow host only
+        // where a new one would: when an always-on one keeps it out for wakes.
+        if kept_out && fitting.iter().any(|f| !f.avoided) {
+            fitting.retain(|f| !f.avoided);
+        }
         let (chosen, passed_over) = choose(fitting, snap_key.is_some());
-        *kept_room = passed_over;
+        *kept_room = passed_over || (kept_out_holder && !chosen.has_project_snapshot);
         Ok(Ok((chosen, demand, offering.spec.clone())))
     }
 
-    /// The room `cand` keeps for waking the orbs recently asleep or stopped on it (they
-    /// wake nowhere else unless an operator moves them): what the largest of their wakes needs, resource by
-    /// resource ([`wake_demand`], with what the host reports each wake frees), computed
-    /// by the database. Not for orbs being deleted, faulted, retired, asleep longer than
-    /// [`WAKE_ROOM_RECENT`], or archived (their agent already keeps the largest archived
-    /// disk's restore out of the free space it reports).
     async fn wake_room(
         &self,
         backend: &Arc<dyn ComputeBackend>,
         cand: &PlacementCandidate,
     ) -> Result<Resources> {
-        let (b, p) = (
-            cand.location.backend_id().to_string(),
-            cand.capacity_pool.clone(),
-        );
-        let releases: Vec<(OrbId, crate::backend::WakeRelease)> =
-            backend.wake_releases(&cand.location).into_iter().collect();
-        let archived: Vec<OrbId> = backend
-            .orb_disk(&cand.location)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, u)| u.archived)
-            .map(|(id, _)| id)
-            .collect();
-        let headroom = self.policy.running_orb_disk_headroom;
-        let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
-        self.db
-            .call(move |c| store::wake_room(c, &b, &p, headroom, since, &releases, &archived))
-            .await
+        wake_room(
+            &self.db,
+            backend.as_ref(),
+            &self.policy,
+            &cand.location,
+            &cand.capacity_pool,
+            cand.capacity_ceiling,
+            cand.overflow,
+        )
+        .await
     }
 
     /// Re-seals a queued request's guest env under the new operation id.
@@ -2578,6 +2611,57 @@ pub(super) fn wake_demand(
     need
 }
 
+/// The room a host keeps for waking the orbs recently asleep or stopped on it (they wake
+/// nowhere else unless an operator moves them): what the largest of their wakes need,
+/// resource by resource ([`wake_demand`], with what the host reports each wake frees),
+/// computed by the database. Not for orbs being deleted, faulted, retired, asleep longer
+/// than [`WAKE_ROOM_RECENT`], or archived (their agent already keeps the largest archived
+/// disk's restore out of the free space it reports).
+///
+/// Of the largest one; where the host keeps the room from new orbs
+/// ([`Policy::keeps_wake_room`]), of that many, but of no more than can run there at
+/// once, so that it never asks for more than the host has.
+pub(crate) async fn wake_room(
+    db: &Db,
+    backend: &dyn ComputeBackend,
+    policy: &Policy,
+    location: &Location,
+    pool: &str,
+    capacity: Resources,
+    overflow: bool,
+) -> Result<Resources> {
+    let (b, p) = (location.backend_id().to_string(), pool.to_owned());
+    let releases: Vec<(OrbId, crate::backend::WakeRelease)> =
+        backend.wake_releases(location).into_iter().collect();
+    let archived: Vec<OrbId> = backend
+        .orb_disk(location)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, u)| u.archived)
+        .map(|(id, _)| id)
+        .collect();
+    let headroom = policy.running_orb_disk_headroom;
+    let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
+    let (orbs, most) = if policy.keeps_wake_room(overflow) {
+        (policy.wake_room_orbs, capacity)
+    } else {
+        (1, UNLIMITED)
+    };
+    let wakes = db
+        .call(move |c| {
+            store::largest_wakes(c, &b, &p, headroom, since, &releases, &archived, orbs, most)
+        })
+        .await?;
+    Ok(wakes.within(most))
+}
+
+/// More of each resource than any host has.
+const UNLIMITED: Resources = Resources {
+    vcpus: u32::MAX,
+    memory_bytes: i64::MAX as u64,
+    disk_bytes: i64::MAX as u64,
+};
+
 /// How long a host must have been gone (disconnected) before an orb that never started
 /// there is placed anew elsewhere: well beyond an agent's restart or upgrade.
 const HOST_GONE: Duration = Duration::from_secs(30 * 60);
@@ -3072,6 +3156,7 @@ mod tests {
     fn policy() -> Policy {
         Policy {
             running_orb_disk_headroom: 10 * GIB,
+            wake_room_orbs: 0,
             idle_orb_ttl: None,
         }
     }

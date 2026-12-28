@@ -341,14 +341,43 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
         .collect())
 }
 
-/// The room one pool keeps for waking the orbs asleep or stopped in it: the largest of
-/// their wakes' needs, resource by resource, as `core::wake_demand` sizes each (growth
-/// headroom up to `headroom`, plus the memory checkpoint of a memory-preserving orb,
-/// less what `releases` reports its wake frees, for the checkpoint generation it sleeps
-/// on). Aggregated here, not loaded orb by orb. Counts only orbs that may wake: known
-/// asleep or stopped (not faulted) since `since_ms` or later, not retired, no delete
-/// begun, and not `excluded` (archived).
-pub fn wake_room(
+/// What the largest wakes that may come in one pool need, largest first, resource by
+/// resource ([`largest_wakes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LargestWakes {
+    pub vcpus: Vec<u64>,
+    pub memory_bytes: Vec<u64>,
+    pub disk_bytes: Vec<u64>,
+}
+
+impl LargestWakes {
+    /// The room for all of them, leaving out those that no longer fit in `most` with the
+    /// larger ones: they could not run there at the same time anyway.
+    pub fn within(&self, most: Resources) -> Resources {
+        let sum = |needs: &[u64], most: u64| {
+            needs.iter().fold(0u64, |sum, n| {
+                Some(sum.saturating_add(*n))
+                    .filter(|more| *more <= most)
+                    .unwrap_or(sum)
+            })
+        };
+        Resources {
+            vcpus: sum(&self.vcpus, most.vcpus.into()) as u32,
+            memory_bytes: sum(&self.memory_bytes, most.memory_bytes),
+            disk_bytes: sum(&self.disk_bytes, most.disk_bytes),
+        }
+    }
+}
+
+/// The needs of the `orbs` largest wakes among the orbs asleep or stopped in one pool,
+/// resource by resource, as `core::wake_demand` sizes each (growth headroom up to
+/// `headroom`, plus the memory checkpoint of a memory-preserving orb, less what
+/// `releases` reports its wake frees, for the checkpoint generation it sleeps on); not
+/// those larger than `most`. Aggregated here, not loaded orb by orb. Counts only orbs
+/// that may wake: known asleep or stopped (not faulted) since `since_ms` or later, not
+/// retired, no delete begun, and not `excluded` (archived).
+#[allow(clippy::too_many_arguments)]
+pub fn largest_wakes(
     c: &Connection,
     backend: &str,
     pool: &str,
@@ -356,7 +385,9 @@ pub fn wake_room(
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
     excluded: &[OrbId],
-) -> Result<Resources> {
+    orbs: u32,
+    most: Resources,
+) -> Result<LargestWakes> {
     let releases = serde_json::to_string(
         &releases
             .iter()
@@ -370,7 +401,7 @@ pub fn wake_room(
              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
                     json_extract(value, '$[2]')
              FROM json_each(?5)),
-         w AS (
+         w AS MATERIALIZED (
              SELECT json_extract(o.spec_json, '$.template.resources.vcpus') AS vcpus,
                     json_extract(o.spec_json, '$.template.resources.memory_bytes') AS mem,
                     MIN(json_extract(o.spec_json, '$.template.resources.disk_bytes'), ?3)
@@ -394,22 +425,39 @@ pub fn wake_room(
                AND json_extract(o.observation_json, '$.observed_at_unix_ms') >= ?4
                AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
                AND o.id NOT IN (SELECT value FROM json_each(?6)))
-         SELECT COALESCE(MAX(vcpus), 0), COALESCE(MAX(mem), 0),
-                COALESCE(MAX(growth + ckpt - MIN(freed, ckpt)), 0)
-         FROM w",
+         SELECT (SELECT json_group_array(v) FROM
+                    (SELECT vcpus AS v FROM w WHERE v <= ?8 ORDER BY v DESC LIMIT ?7)),
+                (SELECT json_group_array(v) FROM
+                    (SELECT mem AS v FROM w WHERE v <= ?9 ORDER BY v DESC LIMIT ?7)),
+                (SELECT json_group_array(v) FROM
+                    (SELECT growth + ckpt - MIN(freed, ckpt) AS v FROM w
+                     WHERE v <= ?10 ORDER BY v DESC LIMIT ?7))",
         params![
             backend,
             pool,
             headroom as i64,
             since_ms as i64,
             releases,
-            excluded
+            excluded,
+            orbs,
+            most.vcpus,
+            most.memory_bytes as i64,
+            most.disk_bytes as i64
         ],
         |r| {
-            Ok(Resources {
-                vcpus: u(r, 0)?.min(u32::MAX as u64) as u32,
-                memory_bytes: u(r, 1)?,
-                disk_bytes: u(r, 2)?,
+            let needs = |i| {
+                serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        i,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            };
+            Ok(LargestWakes {
+                vcpus: needs(0)?,
+                memory_bytes: needs(1)?,
+                disk_bytes: needs(2)?,
             })
         },
     )?)
@@ -1838,17 +1886,18 @@ pub(crate) mod tests {
         rec
     }
 
-    /// A pool keeps room for the largest wake among the orbs that may wake there, per
+    /// A pool keeps room for the largest wakes among the orbs that may wake there, per
     /// resource and net of what their host reports their wakes free (for the generation
     /// they sleep on), computed by the database exactly as `wake_demand` sizes each
     /// wake; not for orbs running, being deleted, faulted, retired, asleep before
     /// `since`, archived, or in another pool.
     #[test]
-    fn wake_room_is_the_largest_wake_that_may_come_per_resource() {
+    fn wake_room_is_the_largest_wakes_that_may_come_per_resource() {
         let c = crate::coordinator::db::test_connection();
         let policy = crate::coordinator::core::Policy {
             running_orb_disk_headroom: 10 * GIB,
             idle_orb_ttl: None,
+            wake_room_orbs: 0,
         };
         let res = |vcpus, mem_gib: u64, disk_gib: u64| Resources {
             vcpus,
@@ -1902,8 +1951,23 @@ pub(crate) mod tests {
             checkpoint_generation: g,
             bytes: gib * GIB,
         };
+        let most = res(1000, 1000, 1000);
+        let largest = |c: &Connection, pool: &str, releases: &[_], excluded: &[_], n, most| {
+            largest_wakes(
+                c,
+                "fleet",
+                pool,
+                10 * GIB,
+                since,
+                releases,
+                excluded,
+                n,
+                most,
+            )
+            .unwrap()
+        };
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
-            wake_room(&c, "fleet", "a", 10 * GIB, since, releases, &[archived.id]).unwrap()
+            largest(&c, "a", releases, &[archived.id], 1, most).within(most)
         };
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
@@ -1932,9 +1996,18 @@ pub(crate) mod tests {
         assert_eq!(room(&[]), res(8, 32, 42));
         assert_eq!(room(&[(big.id, freed(8, 32))]), res(8, 32, 42));
         assert_eq!(
-            wake_room(&c, "fleet", "empty", 10 * GIB, since, &[], &[]).unwrap(),
-            Resources::default()
+            largest(&c, "empty", &[], &[], 3, most),
+            LargestWakes::default()
         );
+        // The largest few, resource by resource: big, then small, then the disk-only one.
+        let few = |n, most| largest(&c, "a", &releases, &[archived.id], n, most).within(most);
+        assert_eq!(few(2, most), res(10, 36, 24));
+        assert_eq!(few(3, most), res(11, 37, 29));
+        assert_eq!(few(9, most), res(11, 37, 29));
+        // No more than run at once: small does not fit with big, the disk-only one does.
+        assert_eq!(few(3, res(9, 35, 500)), res(9, 33, 29));
+        // Too large for the host, big counts for nothing and leaves the others theirs.
+        assert_eq!(few(2, res(7, 31, 500)), res(3, 5, 24));
     }
 
     /// The hosts that refused an Amp orb before it started are where its incarnations

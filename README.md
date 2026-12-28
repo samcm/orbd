@@ -312,6 +312,25 @@ placed without that room. This comes before the project snapshot (a new orb that
 its snapshot boots slower; one that fills an agent leaves that agent's sleeping orbs
 unable to wake).
 
+**Room kept for wakes.** That is only a preference: once no always-on agent has such room,
+new orbs fill it, e.g. a batch of them that never goes idle, and the orbs asleep there
+cannot wake. `wake_room_orbs: 2` in the coordinator's configuration makes it a rule: each
+always-on agent keeps room to wake the two largest of those orbs, for each resource apart
+(of as many as can run there at once, if two cannot), and takes no new orb that would need
+it. Such an orb goes to an overflow agent, or where its orb type spills (`arch`,
+`prefer`), as when the agents are full, and is refused if none of those takes it, saying
+what each agent keeps. With 1, one wake at a time is safe, and a second may find no room;
+with 0 (the default), it stays a preference, as it always does on overflow agents.
+
+- Only new orbs are kept out, and ones that never started when they are placed anew.
+  Wakes and moves are not.
+- Room is kept only for orbs that sleep there, for 24 hours each, and running orbs keep
+  theirs: an agent where nothing sleeps takes new orbs until it is full. An orb type
+  bigger than what an agent has left beyond that room does not start there, however idle
+  the agent is: `orbd status` shows what each keeps (`KEPT FOR WAKES`) and what it still
+  takes (`LEFT FOR NEW ORBS`), and `orbd agent list` says it too.
+- An orbd older than this setting does not start with it: remove it before going back.
+
 An orb whose first spawn was refused before anything was created (its agent said
 nothing of it exists there) is not tied to that agent. Its next spawn places it anew like
 a new orb (`orbd_unstarted_orbs_replaced_total`), and the old agent is told to delete what

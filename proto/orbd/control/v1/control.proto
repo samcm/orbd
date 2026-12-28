@@ -835,6 +835,9 @@ message AgentInfo {
   bool heard = 19;
   // It says that it has seen a start of the coordinator that the database does not know.
   bool missing_start = 20;
+  // The room it keeps from new orbs, to wake orbs asleep on it (`wake_room_orbs`). Not set
+  // if it keeps none from them.
+  Resources wake_room = 21;
 }
 
 message ListAgentsResponse {
