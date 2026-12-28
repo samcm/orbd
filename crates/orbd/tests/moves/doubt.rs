@@ -39,6 +39,84 @@ fn records_alone_confirm_nothing() {
     assert_eq!(holders(&c, id), [A], "the last copy");
 }
 
+/// Nor does it if what it finds is not the disk.
+#[test]
+fn an_orb_without_its_disk_confirms_nothing() {
+    let (mut c, id) = moved_while_a_is_away();
+    c.kill_agent(B);
+    c.start_agent(B, "fake::has_disk=return");
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(holders(&c, id), [A, B]);
+}
+
+/// Nothing of the target is thrown away before the source has shown that it has the orb.
+#[test]
+fn a_cancel_asks_the_source_first() {
+    let mut c = asleep_on_a("", "fake::publish_import=3*return(broken)");
+    give_payload(&c, 1);
+    let id = c.orb_id("amp-1");
+    let _job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_agent(A);
+    c.wait_connected(1);
+    let cancel = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
+    for args in [&cancel[..4], &cancel[..]] {
+        let j = c.admin(args);
+        assert_eq!(j.code, 4, "{}", j.stdout);
+        assert!(
+            j.stderr.contains("agent-a is not connected"),
+            "{}",
+            j.stderr
+        );
+    }
+    delete_files(&c, A);
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    for args in [&cancel[..4], &cancel[..]] {
+        let j = c.admin(args);
+        assert_eq!(j.code, 4, "{}", j.stdout);
+        assert!(j.stderr.contains("not cancelled"), "{}", j.stderr);
+    }
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "the target finishes");
+    assert_eq!(running(&c, id), [B]);
+}
+
+/// A target removed after a plain restart of the coordinator: whoever asks hears what to do.
+/// So does whoever removes the source, whose copy is the only other one.
+#[test]
+fn what_removing_an_agent_does_is_said() {
+    each(&[A, B], |gone| {
+        let mut c = asleep_on_a("", "fake::publish_import=return(broken)");
+        give_payload(&c, 1);
+        let job = move_bg(&c, B);
+        wait_phase(&c, "committed");
+        c.kill_coordinator();
+        let _ = job.join();
+        c.start_coordinator("");
+        c.kill_agent(gone);
+        c.wait_connected(1);
+        let j = c.admin(&["agent", "remove", gone]);
+        assert_ok(&j, "agent remove");
+        if *gone == A {
+            assert!(j.stderr.contains("is given up"), "{}", j.stderr);
+            return;
+        }
+        assert!(j.stderr.contains("--cancel --old-copy"), "{}", j.stderr);
+        let j = c.dispatch("spawn", "amp-1", &[]);
+        assert_ne!(j.code, 0);
+        for part in ["agent-b was removed", "--cancel --old-copy"] {
+            assert!(j.stderr.contains(part), "{}", j.stderr);
+        }
+        let j = c.admin(&["orb", "move", "amp-1", "--cancel", "--old-copy"]);
+        assert_ok(&j, "back");
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+    });
+}
+
 /// Nor what it says as it refuses a command, while it cannot read the files.
 #[test]
 fn a_refusal_confirms_nothing() {
@@ -122,10 +200,16 @@ fn an_agent_that_lost_everything_makes_no_empty_orb() {
     c.wait_connected(2);
     let what = refused(&c);
     assert!(what.contains("has nothing of the orb"), "{what}");
+    let way_out = "orbd orb delete --force";
+    assert!(what.contains(way_out), "{what}");
     let j = locate(&c, A, true);
     assert_eq!(j.code, 4, "{}", j.stderr);
-    let j = c.admin(&["orb", "delete", "amp-1", "--force"]);
-    assert_ok(&j, "forced delete");
+    assert!(j.stderr.contains(way_out), "{}", j.stderr);
+    let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    let blockers = shown["wake_blockers"].to_string();
+    assert!(blockers.contains("has nothing of the orb"), "{shown}");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "Amp's delete");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb");
     assert_ne!(c.orb_id("amp-1"), old);
 }

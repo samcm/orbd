@@ -352,6 +352,12 @@ pub trait Runtime: Send + Sync {
         None
     }
 
+    /// Whether the orb's disk itself is there, whole, and not only what is kept beside it:
+    /// another agent's copy may be deleted on that word.
+    fn has_disk(&self, _orb: OrbId) -> bool {
+        true
+    }
+
     /// The files that make up a stopped orb, with its checkpoint `checkpoint` if given
     /// (an error if it cannot be restored), and the runtime's description of it, for
     /// [`crate::bundle`]. The orb must stay as it is while they are read; the caller (its

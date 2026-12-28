@@ -313,6 +313,11 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 .orbs([id])
                 .hint(match &m.phase {
                     Some(_) => format!("`orbd orb show {id}`"),
+                    // Its agent has nothing of it, and so may the others.
+                    None if why.contains("delete --force") => format!(
+                        "`orbd orb locate {id} --on <agent>` if another agent has it; if none \
+                         has, `orbd orb delete --force {id}` lets its thread start over"
+                    ),
                     None => format!(
                         "`orbd orb locate {id} --on <agent>`: it asks every agent, and prints \
                          what each says"

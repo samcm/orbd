@@ -1820,6 +1820,10 @@ impl Runtime for FirecrackerRuntime {
         self.publish_moved(orb, dir)
     }
 
+    fn has_disk(&self, orb: OrbId) -> bool {
+        moves::has_disk(&self.orb_paths(orb).dir)
+    }
+
     async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
         let _lock = self.locks.lock(orb).await;
         self.discard_moved(orb, placed).await

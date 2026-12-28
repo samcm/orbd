@@ -534,6 +534,12 @@ impl OrbsService {
                     }
                 }
             }
+            let doubt = |v: &pb::OrbMove| v.phase.is_empty() && !v.problem.is_empty();
+            let views = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = views.get(&orb.id).filter(|v| doubt(v)) {
+                wake_blockers.push(blocker(FailureCode::BackendUnavailable, v.problem.clone()));
+            }
+            drop(views);
             let mut failures = failing(&outcomes(orb, *created, commands, &snap.requests));
             let failures_since_success = failures.len() as u32;
             failures.truncate(MAX_FAILURES);

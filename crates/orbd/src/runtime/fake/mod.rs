@@ -530,6 +530,11 @@ impl Runtime for FakeRuntime {
         publish().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
     }
 
+    fn has_disk(&self, _orb: OrbId) -> bool {
+        fail::fail_point!("fake::has_disk", |_| false);
+        true
+    }
+
     async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
         fail::fail_point!("fake::discard_import", |a| Err(RuntimeError::Other(
             injected(a)

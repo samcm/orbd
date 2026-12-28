@@ -122,6 +122,13 @@ fn publish(staged: &Path, dest: &Path) -> Result<(), RuntimeError> {
     }
 }
 
+/// Whether the orb's directory `dir` holds its disk or its archive: one is always complete.
+pub(super) fn has_disk(dir: &Path) -> bool {
+    ["disk.raw", ARCHIVE]
+        .iter()
+        .any(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
 /// Removes an orb's directory for good. Ok only if no copy is left, in the trash neither.
 fn remove_copy(dir: &Path, trash: &Path, orb: OrbId) -> std::io::Result<()> {
     remove_via_trash(dir, trash)?;
@@ -358,6 +365,25 @@ mod tests {
     use crate::model::*;
 
     const DISK_BYTES: u64 = 1 << 30;
+
+    /// What is kept beside a disk is no orb.
+    #[test]
+    fn an_orb_without_its_disk_is_not_there() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!has_disk(&d.path().join("gone")));
+        for f in ["vm.json", "disk.raw.zst.tmp"] {
+            std::fs::write(d.path().join(f), b"x").unwrap();
+        }
+        assert!(!has_disk(d.path()));
+        for f in ["disk.raw", ARCHIVE] {
+            let f = d.path().join(f);
+            std::fs::write(&f, b"").unwrap();
+            assert!(!has_disk(d.path()), "empty");
+            std::fs::write(&f, b"x").unwrap();
+            assert!(has_disk(d.path()));
+            std::fs::remove_file(f).unwrap();
+        }
+    }
 
     fn orb() -> OrbDefinition {
         let spec = OrbSpec {

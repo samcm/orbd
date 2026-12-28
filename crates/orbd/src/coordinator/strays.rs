@@ -31,6 +31,10 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an operator's order may take in all.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The way out for an orb that no agent has any more.
+const NOBODY: &str =
+    "; if no agent has it, `orbd orb delete --force <orb>` lets its thread start over";
+
 type Answers = HashMap<Location, Held>;
 
 /// Whether an agent can be asked something now.
@@ -138,7 +142,7 @@ impl Held {
     }
 
     /// What it says, for operators.
-    fn says(&self) -> String {
+    pub(super) fn says(&self) -> String {
         let peer = &self.peer;
         let what = match self.holding {
             Holding::Orb if self.runs() => "has the orb, running".into(),
@@ -171,12 +175,16 @@ fn doubt(at: &Location, h: &Held, rows: &[MoveRow], exists: bool) -> Option<Stri
     {
         return None;
     }
-    Some(format!(
+    let mut why = format!(
         "{} {}, and no move here explains it. `orbd orb locate <orb> --on <agent>` settles \
          where the orb is",
         name(at),
         h.says()
-    ))
+    );
+    if h.holding == Holding::Nothing {
+        why += NOBODY;
+    }
+    Some(why)
 }
 
 /// Whether what `at` is asked to be the orb is, and what every agent says of it; Err: why not.
@@ -227,7 +235,15 @@ fn locate(
         chosen.holding,
         Holding::Orb | Holding::Fenced | Holding::Staged
     ) {
-        return Err(format!("{to} does not have the orb. {all}"));
+        let has = |h: &Held| {
+            !matches!(
+                h.holding,
+                Holding::Nothing | Holding::Released | Holding::Deleted
+            )
+        };
+        let nobody = silent.is_empty() && !held.values().any(has);
+        let way_out = if nobody { NOBODY } else { "" };
+        return Err(format!("{to} does not have the orb{way_out}. {all}"));
     }
     if sane_generation(issued, chosen.generation).is_none() {
         return Err(format!(
@@ -436,6 +452,7 @@ impl Core {
         if !none && !rows.iter().any(|m| m.source == *at || m.target == *at) {
             let s = self.strays.entry(orb).or_default();
             s.held.entry(at.clone()).or_insert(h);
+            s.ask = true; // the orb's agent may know why
         }
         Ok(())
     }

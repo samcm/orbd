@@ -494,7 +494,8 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   it was. In the short moment after the copy, the job waits and the orb wakes on its new
   agent. Two waits are longer: a sleep held in RAM that is just being written to disk wakes
   when that is done, and after a restart of the coordinator during a copy the orb waits until
-  its other agent has thrown away what it got (or is removed).
+  its other agent has thrown away what it got. If that agent is gone for good, `--cancel
+  --old-copy` (below) ends the wait.
 - The data goes through the coordinator, compressed, over connections of its own, at idle
   CPU and I/O priority and at most `ORBD_MOVE_MIB_S` per agent (default 80, two thirds of a
   1 Gb/s link; 0: no limit): about a minute per 5 GB of data that does not compress. A copy
@@ -505,7 +506,8 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   `orbd status` lists those that are stuck.
 - `orbd orb move <amp orb id> --cancel` gives a move up. One that is committed goes back only
   after the new agent has confirmed that it threw its copy away, and no longer once the orb
-  is there. While that agent is away, or keeps failing, `--old-copy` as well goes back without
+  is there. The old agent must be there and still have its copy, or nothing is changed. While the
+  new agent is away, or keeps failing, `--old-copy` as well goes back without
   asking it; should the orb have run there, that work is lost.
 - An orb whose memory checkpoint may hold file writes that its disk lacks does not move
   without it, `--lose-processes` or not: let it wake and sleep again first.
@@ -540,7 +542,7 @@ longer fit. orbd then does not guess: the orb gets no commands, nothing is delet
   recent. It wants `--force` unless the two agents or the coordinator know of the move by which
   the orb left there: that may be the only copy.
 - An orb whose agent has nothing of it any more is not started on an empty disk. If no other
-  agent has it, `orbd orb delete --force` lets its thread start over.
+  agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
   after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`

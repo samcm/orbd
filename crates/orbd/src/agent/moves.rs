@@ -297,30 +297,45 @@ async fn query(sh: &Shared, id: MoveId, orb: OrbId) -> Result<Held, CommandFailu
         held.checked = true;
         return Ok(held);
     }
-    let there = files_of(sh, orb, definition.as_ref()).await?;
-    if there != matches!(held.holding, Holding::Orb | Holding::Fenced) {
+    let found = files_of(sh, orb, definition.as_ref()).await?;
+    let fits = match held.holding {
+        Holding::Orb | Holding::Fenced => found == Found::Disk,
+        _ => found == Found::Nothing,
+    };
+    if !fits {
         held.holding = Holding::Unclear;
     }
     held.checked = true;
     Ok(held)
 }
 
-/// Whether a runtime here has anything of the orb; any may, without a definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    /// Files, but not the disk.
+    Remains,
+    Disk,
+}
+
+/// What a runtime here has of the orb; any may, without a definition.
 async fn files_of(
     sh: &Shared,
     orb: OrbId,
     definition: Option<&OrbDefinition>,
-) -> Result<bool, CommandFailure> {
+) -> Result<Found, CommandFailure> {
     let runtimes: Vec<Arc<dyn Runtime>> = match definition {
         Some(d) => executor::runtime_for(sh, d).into_iter().collect(),
         None => sh.runtimes.values().cloned().collect(),
     };
     for rt in runtimes.iter().filter(|r| r.moves().is_some()) {
         if rt.inspect(orb).await.map_err(runtime_failure)? != RuntimeObservation::Absent {
-            return Ok(true);
+            return Ok(match rt.has_disk(orb) {
+                true => Found::Disk,
+                false => Found::Remains,
+            });
         }
     }
-    Ok(false)
+    Ok(Found::Nothing)
 }
 
 /// Before this agent says that it has nothing of an orb that is not in its records: they may
@@ -331,7 +346,7 @@ async fn nothing_here(sh: &Shared, orb: OrbId) -> Result<(), CommandFailure> {
         .call(move |c| Ok(db::get_orb(c, orb)?.is_some_and(|r| r.created)))
         .await
         .map_err(failed)?;
-    match !known && files_of(sh, orb, None).await? {
+    match !known && files_of(sh, orb, None).await? != Found::Nothing {
         true => refuse(
             FailureCode::OperationConflict,
             "there are files of the orb here that no record explains: kept",

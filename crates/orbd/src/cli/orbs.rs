@@ -1021,14 +1021,27 @@ pub async fn moves_of_agent(socket: &Path, agent: &str) -> Result<Vec<String>, C
     for o in &orbs {
         let Some(m) = &o.r#move else { continue };
         let (from, to, here) = (&m.from, &m.to, o.agent_id == agent);
+        // Then this database may be older than what the orb did there.
+        let restarted = match to == agent {
+            true => {
+                " (if the coordinator restarted since it began, only by `orbd orb move <id> --cancel --old-copy`)"
+            }
+            false => "",
+        };
         let what = match m.phase.as_str() {
             "fencing" | "copying" if from == agent || to == agent => {
-                format!("its move from {from} to {to} is given up")
+                format!("its move from {from} to {to} is given up{restarted}")
             }
-            "committed" if to == agent => format!("it goes back to {from}, which still has it"),
+            "committed" if to == agent => {
+                format!("it goes back to {from}, which still has it{restarted}")
+            }
+            "committed" if from == agent => format!(
+                "it is moving to {to}, which has not taken it over yet; the copy here, the only \
+                 other one, is given up"
+            ),
             "aborting" if from == agent => "it was to stay on this agent, and is lost".into(),
             "releasing" if here => format!(
-                "it is on this agent; {from} still has a copy from before the move, which it goes back to if the orb was not used since (else `orbd orb move <id> --cancel --old-copy`)"
+                "it is on this agent; {from} still has a copy from before the move, which it goes back to if the orb was not used, and the coordinator not restarted, since (else `orbd orb move <id> --cancel --old-copy`)"
             ),
             "releasing" if from == agent => {
                 format!("it is on {to}; the old copy here is left behind")
