@@ -527,6 +527,25 @@ fn acquire_lock(path: &std::path::Path) -> anyhow::Result<nix::fcntl::Flock<std:
         .map_err(|(_, e)| anyhow::anyhow!("another agent holds {}: {e}", path.display()))
 }
 
+/// Removes what a crash or power cut in the middle of a write left behind: unfinished files
+/// of `write_atomic` in uids/ and net/, and the empty directories by which moves check that
+/// orbs/ takes a rename. Nothing refers to any of them.
+fn remove_leftovers(state_dir: &std::path::Path) {
+    let named = |dir: &str, is: fn(&str) -> bool| {
+        let all = std::fs::read_dir(state_dir.join(dir)).into_iter().flatten();
+        all.flatten()
+            .filter(move |e| e.file_name().to_str().is_some_and(is))
+            .map(|e| e.path())
+    };
+    let unfinished = |n: &str| n.starts_with('.') && n.ends_with(".tmp");
+    for p in named("uids", unfinished).chain(named("net", unfinished)) {
+        let _ = std::fs::remove_file(p);
+    }
+    for p in named("orbs", |n| n.starts_with(".check-")) {
+        let _ = std::fs::remove_dir(p); // only if empty
+    }
+}
+
 /// Runs the agent until `stop` is cancelled (SIGTERM), then drains: running
 /// memory-preserving orbs are checkpointed and restored at the next start, so they
 /// survive the agent's process tree being killed (e.g. a container stop). Orbs also
@@ -545,6 +564,7 @@ pub async fn run(
     }
     std::fs::create_dir_all(&config.agent.run_dir)?;
     let _lock = acquire_lock(&config.agent.run_dir.join("agent.lock"))?;
+    remove_leftovers(&config.agent.state_dir);
     let first_init = !config.db_path().exists();
     let key = SecretKey::load_or_create(&config.agent.secret_key_file, first_init)?;
     let db = db::Db::open(&config.db_path())?;
@@ -824,6 +844,28 @@ fn start_flow_log(sh: &Arc<Shared>, socket: crate::runtime::vm::flowlog::Socket)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_leftovers_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        remove_leftovers(dir.path()); // of an agent that never ran
+        for d in ["uids", "net", "orbs/.check-1", "orbs/.check-2/x", "orbs/a"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        let gone = ["uids/.next.tmp", "uids/.7.tmp", "net/.3.tmp"];
+        let kept = ["uids/next", "uids/7", "net/3", "net/3.tmp", "orbs/.a.tmp"];
+        for f in gone.iter().chain(&kept) {
+            std::fs::write(at(f), "x").unwrap();
+        }
+        remove_leftovers(dir.path());
+        for f in gone.iter().chain(&["orbs/.check-1"]) {
+            assert!(!at(f).exists(), "{f}");
+        }
+        for f in kept.iter().chain(&["orbs/.check-2/x", "orbs/a"]) {
+            assert!(at(f).exists(), "{f}");
+        }
+    }
 
     #[test]
     fn measure_splits_orbs_and_their_checkpoints() {

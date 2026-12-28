@@ -287,7 +287,9 @@ impl FirecrackerRuntime {
                     "it is another checkpoint's".into(),
                 ));
             }
-            std::fs::File::create(published.join(IMPORTED)).map_err(io_err)?;
+            std::fs::File::create(published.join(IMPORTED))
+                .and_then(|f| f.sync_all())
+                .map_err(io_err)?;
             fsync_dir(&published).map_err(io_err)?;
             fsync_dir(&to.join("checkpoints")).map_err(io_err)?;
         }
