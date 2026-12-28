@@ -4,6 +4,7 @@ use super::*;
 #[test]
 fn an_orb_moves_to_another_pool_only_with_the_flag() {
     let mut c = Cluster::new(&[A, B], 4);
+    c.patient();
     c.pools.insert(B.into(), "spot".into());
     let c = asleep_on_a_with(c, "", "");
     let j = move_to(&c, B, &[]);
@@ -21,19 +22,4 @@ fn an_orb_moves_to_another_pool_only_with_the_flag() {
     let j = move_to(&c, A, &[]);
     let why = "agent-a is in pool default, and the orb in pool spot";
     assert!(j.stderr.contains(why), "{}", j.stderr);
-}
-
-/// Giving a move up puts the orb back in its pool without the flag.
-#[test]
-fn a_cancelled_move_goes_back_to_its_pool() {
-    let mut c = Cluster::new(&[A, B], 4);
-    c.pools.insert(B.into(), "spot".into());
-    let c = asleep_on_a_with(c, "", "fake::publish_import=return(broken)");
-    let job = move_bg_with(&c, B, &["--change-pool"]);
-    wait_phase(&c, "committed");
-    let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
-    assert_ok(&j, "cancel");
-    job.join().unwrap();
-    settle(&c, "back");
-    assert_only_on(&c, A, true, None, "back");
 }

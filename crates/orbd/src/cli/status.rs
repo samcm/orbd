@@ -100,8 +100,8 @@ impl AgentJson {
     }
 }
 
-pub(super) struct Listed {
-    pub agents: Vec<AgentJson>,
+struct Listed {
+    agents: Vec<AgentJson>,
     /// When the coordinator's database was found to be from a backup, if agents are still to
     /// connect since.
     restored: Option<u64>,
@@ -118,11 +118,13 @@ impl Listed {
     }
 
     /// The pool of `a` for people, if pools are used.
-    pub fn pool_of(&self, a: &AgentJson) -> String {
-        match (self.named_pools(), &a.pool) {
-            (false, _) => String::new(),
-            (true, Some(p)) => format!(" (pool {p})"),
-            (true, None) => " (pool not known until it connects)".into(),
+    fn pool_of(&self, a: &AgentJson) -> String {
+        if a.state == "removed" || !self.named_pools() {
+            return String::new();
+        }
+        match &a.pool {
+            Some(p) => format!(" (pool {p})"),
+            None => " (pool not known until it connects)".into(),
         }
     }
 
@@ -150,7 +152,7 @@ impl Listed {
     }
 }
 
-pub(super) async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
+async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
     let r = admin_client(socket)
         .await?
         .list_agents(pb::ListAgentsRequest {})
@@ -1122,6 +1124,21 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_removed_agent_has_no_pool() {
+        let of = |state| agent("a", state, 0, 0, false);
+        let l = Listed {
+            agents: vec![of("removed"), of("disconnected")],
+            restored: None,
+            orb_type_pools: vec![pb::OrbTypePool {
+                orb_type: "t".into(),
+                pool: "spot".into(),
+            }],
+        };
+        assert_eq!(l.pool_of(&l.agents[0]), "");
+        assert!(l.pool_of(&l.agents[1]).contains("not known"));
     }
 
     #[test]

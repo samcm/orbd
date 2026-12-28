@@ -545,10 +545,6 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         }));
     }
 
-    let listed = super::status::list_agents(socket).await?;
-    let pool = listed.agents.iter().find(|a| a.agent_id == info.agent_id);
-    let pool = pool.map_or(String::new(), |a| listed.pool_of(a));
-
     let mut out = String::new();
     let mut kv = |k: &str, v: String| out.push_str(&format!("  {k:<11} {v}\n"));
     let ago = |t: u64| age(now.saturating_sub(t));
@@ -580,7 +576,7 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
     kv(
         "agent",
         format!(
-            "{}{}{pool}",
+            "{}{}",
             o.host(),
             if o.overflow_agent { " (overflow)" } else { "" }
         ),

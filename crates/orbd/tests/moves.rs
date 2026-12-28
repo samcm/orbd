@@ -100,14 +100,8 @@ fn move_to(c: &Cluster, to: &str, extra: &[&str]) -> Job {
 
 /// The same in the background: the CLI needs the coordinator only as it starts.
 fn move_bg(c: &Cluster, to: &str) -> std::thread::JoinHandle<Job> {
-    move_bg_with(c, to, &[])
-}
-
-fn move_bg_with(c: &Cluster, to: &str, extra: &[&str]) -> std::thread::JoinHandle<Job> {
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
-        .args(["orb", "move", "amp-1", "--to", to])
-        .args(extra)
-        .arg("--config")
+        .args(["orb", "move", "amp-1", "--to", to, "--config"])
         .arg(c.root().join("coordinator.yaml"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

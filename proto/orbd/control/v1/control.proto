@@ -838,7 +838,7 @@ message AgentInfo {
   // It says that it has seen a start of the coordinator that the database does not know.
   bool missing_start = 20;
   // The pool it is in, as it last said; empty if it has not since the coordinator started.
-  string pool = 21;
+  string pool = 24;
 }
 
 message ListAgentsResponse {

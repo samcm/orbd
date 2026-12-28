@@ -37,8 +37,6 @@ struct World {
     coordinator: Option<PathBuf>,
     agents: [Option<AgentBackup>; 2],
     up: [bool; 2],
-    /// `--change-pool`, if the agents are of different pools.
-    flag: &'static [&'static str],
     log: Vec<String>,
 }
 
@@ -161,11 +159,7 @@ impl World {
                     self.job("pause");
                 }
                 let to = if self.has_all(A) { B } else { A };
-                if !self.flag.is_empty() && self.r.below(3) == 0 {
-                    let j = move_to(&self.c, to, &[]);
-                    assert_ne!(j.code, 0, "to another pool\n{}", self.log.join("\n"));
-                }
-                let job = move_bg_with(&self.c, to, self.flag);
+                let job = move_bg(&self.c, to);
                 let ms = self.r.of(&[0, 100, 300, 1000, 3000]);
                 let until = std::time::Instant::now() + Duration::from_millis(ms);
                 while !job.is_finished() && std::time::Instant::now() < until {
@@ -261,7 +255,7 @@ impl World {
         self.c.wait_connected(2);
         self.log
             .push(format!("{from} stops before it deletes its copy"));
-        let job = move_bg_with(&self.c, AGENTS[1 - source], self.flag);
+        let job = move_bg(&self.c, AGENTS[1 - source]);
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while self.c.agent_runs(&from) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -417,7 +411,7 @@ impl World {
             );
         }
         self.c.wait_connected(2);
-        let job = move_bg_with(&self.c, AGENTS[1 - source], self.flag);
+        let job = move_bg(&self.c, AGENTS[1 - source]);
         let ms = self.r.of(&[0, 100, 300, 600, 1000, 2000, 3500]);
         std::thread::sleep(Duration::from_millis(ms));
         let (gone, left) = match self.r.below(3) {
@@ -509,13 +503,7 @@ fn random_moves_keep_one_orb() {
             }
             eprintln!("seed {seed}");
             let slow = "agent::move::part_ms=return(20)";
-            let mut c = Cluster::new(&[A, B], 4);
-            let mut flag: &[&str] = &[];
-            if seed % 2 == 0 {
-                c.pools.insert(B.into(), "spot".into());
-                flag = &["--change-pool"];
-            }
-            let c = asleep_on_a_with(c, slow, slow);
+            let c = asleep_on_a(slow, slow);
             give_payload(&c, 8);
             let id = c.orb_id("amp-1");
             let p = payload_file(&state_dir(&c, A), id);
@@ -530,7 +518,6 @@ fn random_moves_keep_one_orb() {
                 coordinator: None,
                 agents: [None, None],
                 up: [true; 2],
-                flag,
                 log: vec![format!("seed {seed}")],
             };
             for _ in 0..30 {

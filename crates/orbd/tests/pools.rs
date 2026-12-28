@@ -11,6 +11,7 @@ const SPOT: [(&str, &str); 1] = [("ORB_TYPE", "fake-4vcpu-4gb")];
 /// Agents by id and `ORBD_POOL`, each with room for `vcpus`, all connected.
 fn cluster(agents: &[(&str, &str, u64)]) -> Cluster {
     let mut c = Cluster::new(&[], 1);
+    c.patient();
     c.serve_orb_types("    pool: spot\n");
     c.start_coordinator("");
     for (id, pool, vcpus) in agents {
@@ -215,6 +216,7 @@ fn a_snapshot_in_another_pool_is_not_used() {
 fn pools_are_shown_only_where_one_is_named() {
     for explicit in [false, true] {
         let mut c = Cluster::new(&[], 1);
+        c.patient();
         c.serve_orb_types(if explicit { "    pool: default\n" } else { "" });
         c.start_coordinator("");
         start(
@@ -233,11 +235,7 @@ fn pools_are_shown_only_where_one_is_named() {
             "no host has capacity for this orb (2 vCPUs",
         );
         let mut said = String::new();
-        for args in [
-            &["agent", "list"][..],
-            &["status"],
-            &["orb", "show", "amp-1"],
-        ] {
+        for args in [&["agent", "list"][..], &["status"]] {
             said += &c.admin(args).stdout;
         }
         assert!(
@@ -259,7 +257,6 @@ fn pools_are_shown_only_where_one_is_named() {
             ),
             (&["agent", "list"], "spot-1\tconnected (pool spot)\t0 orbs"),
             (&["status"], "connected (pool spot)"),
-            (&["orb", "show", "amp-1"], "base (pool default)"),
         ] {
             let out = c.admin(args).stdout;
             assert!(out.contains(says), "{args:?}: {out}");

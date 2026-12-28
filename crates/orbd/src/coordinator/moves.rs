@@ -148,6 +148,8 @@ pub(super) struct Live {
     memory: bool,
     /// It may be left behind if it cannot.
     lose_processes: bool,
+    /// Also to an agent of another pool.
+    change_pool: bool,
     /// Still asking the target: there is no row yet.
     checking: bool,
     /// Checking, fencing or copying: it takes one of [`MAX_MOVES`].
@@ -191,6 +193,7 @@ impl Live {
             target,
             memory: false,
             lose_processes: false,
+            change_pool: false,
             checking: false,
             busy: false,
             recovered: false,
@@ -266,27 +269,19 @@ impl Core {
         change_pool: bool,
         reply: MoveReply,
     ) -> Result<()> {
-        let v = match self.vet_move(&amp_orb_id, &to, lose_processes).await? {
+        let vetted = self.vet_move(&amp_orb_id, &to, lose_processes, change_pool);
+        let v = match vetted.await? {
             Ok(v) => v,
             Err(status) => {
                 let _ = reply.send(Err(status));
                 return Ok(());
             }
         };
-        let pool = |at| self.move_host(at, &v.orb).pool.unwrap_or_default();
-        let (from, other) = (pool(&v.orb.location), pool(&v.target));
-        if from != other && !change_pool {
-            let _ = reply.send(Err(GrpcStatus::failed_precondition(format!(
-                "{to} is in pool {other}, and the orb in pool {from} on {}. Pass --change-pool \
-                 to move it to the other pool",
-                name(&v.orb.location)
-            ))));
-            return Ok(());
-        }
         let id = MoveId::generate();
         let live = Live {
             memory: v.memory,
             lose_processes,
+            change_pool,
             checking: true,
             busy: true,
             ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
@@ -308,6 +303,7 @@ impl Core {
         amp_orb_id: &AmpOrbId,
         to: &AgentId,
         lose_processes: bool,
+        change_pool: bool,
     ) -> Result<std::result::Result<Vetted, GrpcStatus>> {
         let no = |m: String| Ok(Err(GrpcStatus::failed_precondition(m)));
         let endpoints = self.endpoints();
@@ -418,6 +414,15 @@ impl Core {
                     "{agent} is not connected"
                 ))));
             }
+        }
+        if !change_pool && (host.pool.is_none() || source.pool != host.pool) {
+            let pool = |h: &MoveHost| h.pool.as_ref().map_or("unknown".into(), |p| p.to_string());
+            return no(format!(
+                "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to \
+                 move it to the other pool",
+                pool(&host),
+                pool(&source)
+            ));
         }
         // Both agents say what they can move; one that is older, or whose runtime cannot,
         // says nothing.
@@ -831,10 +836,10 @@ impl Core {
             self.answer(r.id, Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
         }
-        let (amp, lose) = (l.amp_orb_id.clone(), l.lose_processes);
+        let (amp, lose, change_pool) = (l.amp_orb_id.clone(), l.lose_processes, l.change_pool);
         // Not counted against itself.
         let reply = self.moves.remove(&r.id).and_then(|l| l.reply);
-        let v = match self.vet_move(&amp, &to, lose).await? {
+        let v = match self.vet_move(&amp, &to, lose, change_pool).await? {
             Ok(v) => v,
             Err(status) => {
                 if let Some(reply) = reply {
@@ -847,6 +852,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             lose_processes: lose,
+            change_pool,
             busy: true,
             total: v.bytes,
             estimate: v.estimate,

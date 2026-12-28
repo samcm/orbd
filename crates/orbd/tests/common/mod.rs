@@ -197,6 +197,19 @@ offerings:
         self.provider = Some("homelab".into());
     }
 
+    /// Agents may be silent for 15 s, not 3, before their session ends: on a busy machine a
+    /// test then sees them connected throughout. Before the coordinator starts.
+    pub fn patient(&self) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let (from, to) = (
+            "heartbeat_interval_ms: 1000\n",
+            "heartbeat_interval_ms: 5000\n",
+        );
+        assert!(yaml.contains(from), "{yaml}");
+        write(&path, yaml.replace(from, to));
+    }
+
     /// Gives agent `id` its own config file (before it starts).
     pub fn set_agent_yaml(&mut self, id: &str, yaml: &str) {
         let path = self.root().join(format!("agent-{id}.yaml"));

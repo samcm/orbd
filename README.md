@@ -695,7 +695,8 @@ waits at most `timeout_secs` in total.
 
 `wake:` is one target for all agents. It runs only when no agent can take a spawn, so
 with several agents a sleeping host is not woken because another is full, and the
-sleep runs only once every agent is idle. It suits a single host that scales to zero.
+sleep runs only once every agent is idle. It suits a single host that scales to zero, and cannot
+be combined with [pools](#pools).
 
 The coordinator keeps the Amp CLI current with `amp update` (every
 `amp_cli_update_interval_secs`, 6 h by default) and puts each new version on probation.
@@ -757,7 +758,7 @@ orb_types:
   - { id: spot-4vcpu-8gb, vcpus: 4, memory_mib: 8192, disk_gib: 40, pool: spot }
 ```
 
-The agents for them are started with `ORBD_POOL=spot` (or `--pool spot`). A pool is only a name
+The agents for them are started with `ORBD_POOL=spot` in their environment. A pool is only a name
 (1-63 lowercase letters, digits, `-` and `.`): there can be any number, listed nowhere. An agent
 or orb type that names none is in the pool `default`, and so is an agent with an older orbd.
 
@@ -768,9 +769,11 @@ or orb type that names none is in the pool `default`, and so is an agent with an
 - An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
   given later. One that never started, and is placed anew (above), goes to its type's pool.
 - `orbd orb move` to an agent of another pool needs `--change-pool`.
-- `orbd agent list`, `orbd status` and `orbd orb show` say each agent's pool once one is named.
+- `orbd agent list` and `orbd status` say each agent's pool once one is named.
   `orbd status` warns of an orb type whose pool has no agent (`pool_empty`), e.g. a misspelt one.
 - Project snapshots stay on their agent: an orb does not leave its pool for one.
+- The coordinator refuses a file that has both `wake:` and an orb type in a named pool, since the
+  one wake command is for all agents. With `wake:`, give no agent an `ORBD_POOL` either.
 
 An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`. Take
 that out before going back to one; all agents then take all orbs. Nothing else needs undoing.

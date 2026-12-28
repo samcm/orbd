@@ -731,6 +731,13 @@ impl CoordinatorConfig {
             return inv("boat.capacity must be non-zero".into());
         }
         if let Some(w) = &self.wake {
+            if let Some(o) = self.offerings.iter().find(|o| named(&o.pool).is_some()) {
+                return inv(format!(
+                    "wake cannot be used with pools ({} has one): its command is for all agents, \
+                     whatever pool a new orb needs",
+                    o.id
+                ));
+            }
             if w.command.is_empty() {
                 return inv("wake.command is empty".into());
             }
@@ -1071,6 +1078,24 @@ mod tests {
         let e = load_str(&format!("{V2}prefer: [boat]\n{}", small(", pool: spot"))).unwrap_err();
         assert!(e.contains("Boat runs") && e.contains("no pool"), "{e}");
         assert!(load_str(&format!("{V2}prefer: [boat]\n{}", small(""))).is_ok());
+    }
+
+    /// One wake command cannot tell which pool's hosts are needed.
+    #[test]
+    fn wake_and_named_pools_exclude_each_other() {
+        let load = |pool: &str| {
+            load_str(&format!(
+                "{V2}wake: {{ command: [up] }}\norb_types:\n  \
+                 - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20{pool} }}\n"
+            ))
+        };
+        assert!(load("").is_ok());
+        assert!(load(", pool: default").is_ok());
+        let e = load(", pool: spot").unwrap_err();
+        assert!(
+            e.contains("wake cannot be used with pools (a has one)"),
+            "{e}"
+        );
     }
 
     /// v1 offerings have the same, and spill only within the pool.

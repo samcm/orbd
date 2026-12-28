@@ -1540,12 +1540,10 @@ impl Core {
             )));
         };
         seen.holder |= cands.iter().any(|c| c.has_project_snapshot);
-        // An agent that has not said its pool since the coordinator started takes nothing yet,
-        // and is named below: it may be of this one.
         let all = cands.len();
         let cands: Vec<_> = cands
             .into_iter()
-            .filter(|c| c.pool.is_none() || c.pool == offering.pool)
+            .filter(|c| c.pool == offering.pool)
             .collect();
         // Nothing is said of pools where nobody named one.
         let pool = offering.pool.as_ref();
