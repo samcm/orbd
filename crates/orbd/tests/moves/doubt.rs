@@ -203,6 +203,50 @@ fn an_old_coordinator_never_takes_the_old_copy_by_itself() {
     });
 }
 
+/// The coordinator is set back to the commit of a move that the orb has come back from since;
+/// and to the commit of one whose target was wiped.
+#[test]
+fn a_target_that_does_not_know_the_move_is_not_the_last_word() {
+    each(&["came back", "wiped"], |then| {
+        let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+        give_payload(&c, 1);
+        let id = c.orb_id("amp-1");
+        let job = move_bg(&c, B);
+        wait_phase(&c, "committed");
+        let old = backup(&c, "coordinator");
+        if *then == "wiped" {
+            c.kill_agent(A);
+        }
+        assert_ok(&job.join().unwrap(), "to B");
+        if *then == "came back" {
+            settle(&c, "to B");
+            move_orb(&c, A);
+            settle(&c, "back to A");
+            write_work(&c, A, id);
+        }
+        c.kill_coordinator();
+        c.kill_agent(B);
+        restore(&c, "coordinator", &old);
+        if *then == "wiped" {
+            delete_files(&c, B);
+            sql(
+                &c,
+                B,
+                "DELETE FROM orbs; DELETE FROM moves; DELETE FROM imported_orbs",
+            );
+            c.start_agent(A, "");
+        }
+        c.start_coordinator("");
+        c.start_agent(B, "");
+        c.wait_connected(2);
+        refused(&c);
+        assert_ok(&locate(&c, A, false), then);
+        settle(&c, then);
+        assert_only_on(&c, A, true, None, then);
+        assert!(*then == "wiped" || has_work(&c, A, id));
+    });
+}
+
 /// The coordinator and the target's records are set back, not the target's disk.
 #[test]
 fn files_without_records_are_kept_and_said() {

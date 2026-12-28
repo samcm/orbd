@@ -274,11 +274,11 @@ impl Default for Thresholds {
     }
 }
 
-/// Everything wrong with the fleet, worst first.
 /// A move this old is worth a look, and one that cannot go on earlier.
 const MOVE_TAKES_LONG: Duration = Duration::from_secs(600);
 const MOVE_WAITS: Duration = Duration::from_secs(60);
 
+/// Everything wrong with the fleet, worst first.
 pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64) -> Vec<Problem> {
     let mut out = Vec::new();
     let idle_ms = t.idle.as_millis() as u64;
@@ -328,9 +328,14 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(host)
                 .orbs([id])
-                .hint(format!(
-                    "`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"
-                )),
+                .hint(match (m.phase.as_deref(), &m.from) {
+                    // It has moved: only the copy it left is still there.
+                    (Some("releasing"), Some(from)) => format!(
+                        "`orbd orb show {id}`; `orbd orb delete-copy {id} --on {from}` deletes \
+                         the copy left there"
+                    ),
+                    _ => format!("`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"),
+                }),
             );
         }
         // While it is not certain where the orb is, no copy is called one to delete.
@@ -1020,6 +1025,9 @@ mod tests {
             assert!(p[0].message.contains(part), "{}", p[0].message);
         }
         assert!(p[0].hint.as_ref().unwrap().contains("--cancel"));
+        let p = with(base(Some("releasing"), 3600));
+        let hint = p[0].hint.as_ref().unwrap();
+        assert!(hint.contains("delete-copy amp-1 --on agent-a"), "{hint}");
         // Refused commands are worth saying at once.
         let p = with(MoveJson {
             problem: Some("agent-b is not connected".into()),
