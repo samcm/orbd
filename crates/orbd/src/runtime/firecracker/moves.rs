@@ -8,20 +8,26 @@
 //! own. What the guest sees does (addresses, MAC, machine), since a restored guest has it
 //! configured. A snapshot also names its disk and vsock by path, so memory moves only
 //! between hosts with the same state and run directories, besides the same Firecracker
-//! and CPU (`restorable`): all of that is [`FirecrackerRuntime::restore_identity`].
+//! and CPU (`restorable`), kernel and microcode: all of that is
+//! [`FirecrackerRuntime::restore_identity`].
+//!
+//! The target takes nothing the source says about the orb's shape on trust ([`check`]),
+//! nor what a snapshot opens on the host ([`FirecrackerRuntime::expected_vm`]). It does
+//! trust it with what the guest is: its disk, memory and CPU state.
 //!
 //! ```text
 //! <dir>/files/   as received
 //! <dir>/orb/     the orb's directory, complete: renamed to <state>/orbs/<orb> to publish
 //! ```
 
+use super::api::{Api, VmConfig};
 use super::{
     Checkpoints, DiskSource, FirecrackerRuntime, MANIFEST, NetAttachment, Observed, VmRecipe,
 };
 use crate::bundle::{Header, Source};
 use crate::model::{MIB, OrbDefinition, OrbId, RuntimeKind, SleepCheckpointRef};
 use crate::runtime::vm::fsutil::{
-    create_private_dir, fsync_dir, read_json, rename_durable, write_json_atomic,
+    create_private_dir, fsync_dir, read_json, remove_via_trash, rename_durable, write_json_atomic,
 };
 use crate::runtime::vm::{egress, io_err, jail, net};
 use crate::runtime::{ArchiveInfo, Export, RuntimeError};
@@ -31,6 +37,8 @@ use std::path::Path;
 const DISK: &str = "disk.raw";
 const ARCHIVE: &str = "disk.raw.zst";
 const ARCHIVE_META: &str = "archive.json";
+/// In a checkpoint's directory: it was saved by another agent.
+pub(super) const IMPORTED: &str = "imported";
 const CHECKPOINT: [&str; 3] = ["memory", "vmstate", MANIFEST];
 /// JSON files and the VM state are small; larger ones are not what they say.
 const MAX_SMALL: u64 = 64 * MIB;
@@ -72,13 +80,18 @@ pub(super) fn check(
         DiskSource::Image { key, .. } => key,
         DiskSource::ProjectSnapshot { key } => &key.0,
     };
+    // A disk may be bigger than the spec's (its base was), not as big as the source likes.
+    if recipe.disk_bytes > crate::model::max_disk(want) {
+        return Err("the orb's disk is far bigger than its spec's".into());
+    }
     if !is_name(base) || recipe.lineage.as_deref().is_some_and(|l| !is_name(l)) {
         return Err("the orb's recipe names a bad base".into());
     }
     let size = |name: &str| header.files.iter().find(|f| f.name == name).map(|f| f.size);
     match (size(DISK), size(ARCHIVE), size(ARCHIVE_META)) {
         (Some(d), None, None) if d == recipe.disk_bytes => {}
-        (None, Some(_), Some(m)) if m <= MAX_SMALL => {}
+        // zstd adds next to nothing to what it cannot shrink.
+        (None, Some(a), Some(m)) if m <= MAX_SMALL && a <= recipe.disk_bytes + 64 * MIB => {}
         _ => return Err("the export has no disk, or a disk of another size".into()),
     }
     let memory = CHECKPOINT.map(size);
@@ -99,13 +112,58 @@ pub(super) fn check(
     Ok(recipe)
 }
 
+fn publish(staged: &Path, dest: &Path) -> Result<(), RuntimeError> {
+    match (staged.is_dir(), dest.is_dir()) {
+        (true, false) => rename_durable(staged, dest).map_err(io_err),
+        // Renamed by an earlier call; its fsync may not have happened.
+        (false, true) => fsync_dir(dest.parent().unwrap_or(dest)).map_err(io_err),
+        (true, true) => Err(RuntimeError::Other("the orb exists here already".into())),
+        (false, false) => Err(RuntimeError::NotFound("nothing staged".into())),
+    }
+}
+
+/// Removes an orb's directory for good. Ok only if no copy is left, in the trash neither.
+fn remove_copy(dir: &Path, trash: &Path, orb: OrbId) -> std::io::Result<()> {
+    remove_via_trash(dir, trash)?;
+    crate::runtime::vm::purge_trashed(trash, orb)
+}
+
+/// What of `vm` is not as orbd configures the VM of `recipe`, if anything.
+fn unexpected(vm: &VmConfig, recipe: &VmRecipe, disk: &Path, vsock: &Path) -> Option<&'static str> {
+    if vm.machine.vcpu_count != recipe.vcpus
+        || vm.machine.mem_size_mib.saturating_mul(MIB) != recipe.memory_bytes
+    {
+        return Some("another size");
+    }
+    match vm.drives.as_slice() {
+        [d] if d.path_on_host.as_deref() == Some(disk) && d.socket.is_none() => {}
+        _ => return Some("other disks"),
+    }
+    match vm.nets.as_slice() {
+        [n] if n.host_dev_name == net::TAP
+            && n.guest_mac
+                .as_ref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&recipe.net.mac)) => {}
+        _ => return Some("other network interfaces"),
+    }
+    if vm.vsock.as_ref().is_none_or(|v| v.uds_path != vsock) {
+        return Some("another vsock");
+    }
+    (!vm.pmem.is_empty()).then_some("persistent memory")
+}
+
 impl FirecrackerRuntime {
     /// Everything another host must share with this one to restore its checkpoints.
     pub(super) fn restore_identity(&self) -> String {
         use sha2::{Digest, Sha256};
-        let all =
-            serde_json::to_vec(&(&self.firecracker, &self.cpu, &self.state_dir, &self.run_dir))
-                .expect("serializes");
+        let all = serde_json::to_vec(&(
+            &self.firecracker,
+            &self.cpu,
+            orbd_vm::process::restore_host(),
+            &self.state_dir,
+            &self.run_dir,
+        ))
+        .expect("serializes");
         hex::encode(Sha256::digest(all))
     }
 
@@ -205,7 +263,8 @@ impl FirecrackerRuntime {
             false => None,
         };
         if let Some(p) = &policy {
-            egress::import_applied(p, &to).map_err(RuntimeError::Other)?;
+            let spec = orb.spec.template.requirements.egress.as_ref();
+            egress::import_applied(p, spec, &to).map_err(RuntimeError::Other)?;
         }
         if let Some(cp) = checkpoint {
             let cps = Checkpoints::new(orb.id, to.join("checkpoints"), self.trash());
@@ -220,6 +279,7 @@ impl FirecrackerRuntime {
                     "it is another checkpoint's".into(),
                 ));
             }
+            std::fs::File::create(published.join(IMPORTED)).map_err(io_err)?;
             fsync_dir(&published).map_err(io_err)?;
             fsync_dir(&to.join("checkpoints")).map_err(io_err)?;
         }
@@ -242,29 +302,45 @@ impl FirecrackerRuntime {
 
     /// [`crate::runtime::Runtime::publish_import`], the caller holding the orb's lock.
     pub(super) fn publish_moved(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
-        let (staged, dest) = (dir.join("orb"), self.orb_paths(orb).dir);
-        match (staged.is_dir(), dest.is_dir()) {
-            (true, false) => rename_durable(&staged, &dest).map_err(io_err),
-            // Renamed by an earlier call; its fsync may not have happened.
-            (false, true) => fsync_dir(&self.state_dir.join("orbs")).map_err(io_err),
-            (true, true) => Err(RuntimeError::Other("the orb exists here already".into())),
-            (false, false) => Err(RuntimeError::NotFound("nothing staged".into())),
-        }
+        publish(&dir.join("orb"), &self.orb_paths(orb).dir)
     }
 
     /// [`crate::runtime::Runtime::discard_import`], the caller holding the orb's lock.
     pub(super) async fn discard_moved(&self, orb: OrbId) -> Result<(), RuntimeError> {
-        if self.orb_paths(orb).dir.exists() {
-            // Its claims are the orb's.
-            return Ok(());
-        }
-        let state = self.state_dir.clone();
+        let (state, dir, trash) = (
+            self.state_dir.clone(),
+            self.orb_paths(orb).dir,
+            self.trash(),
+        );
         tokio::task::spawn_blocking(move || {
+            remove_copy(&dir, &trash, orb)?;
             net::release(orb, &state);
             jail::release(&state, orb);
+            Ok(())
         })
         .await
-        .map_err(|e| RuntimeError::Other(e.to_string()))
+        .map_err(|e| RuntimeError::Other(e.to_string()))?
+        .map_err(io_err)
+    }
+
+    /// Whether the VM loaded from a checkpoint another agent saved is the one orbd would
+    /// have made, before it runs: a snapshot names the files and devices it opens.
+    pub(super) async fn expected_vm(
+        &self,
+        orb: OrbId,
+        recipe: &VmRecipe,
+        api: &Api,
+    ) -> Result<(), RuntimeError> {
+        let vm = api
+            .vm_config(super::API_TIMEOUT)
+            .await
+            .map_err(super::api_err)?;
+        let (disk, vsock) = (self.orb_paths(orb).disk, self.run_paths(orb).vsock);
+        unexpected(&vm, recipe, &disk, &vsock).map_or(Ok(()), |what| {
+            Err(RuntimeError::CheckpointIncompatible(format!(
+                "the memory another agent saved is of a VM with {what}"
+            )))
+        })
     }
 }
 
@@ -366,8 +442,25 @@ mod tests {
         assert!(!ok(&[("disk.raw", 5)], None), "another size");
         assert!(!ok(&[disk, ("disk.raw.zst", 5), ("archive.json", 9)], None));
         assert!(!ok(&[disk, ("vm.json", 5)], None));
+        let bomb = [("disk.raw.zst", 2 * DISK_BYTES), ("archive.json", 9)];
+        assert!(!ok(&bomb, None), "an archive bigger than its disk");
         assert!(!ok(&[disk, ("consumed", 0)], None));
         assert!(!ok(&[disk, ("egress.json", u64::MAX / 4)], None));
+
+        // A base bigger than the type's disk is all right, up to a limit.
+        for (times, fine) in [(4, true), (5, false)] {
+            let size = times * DISK_BYTES;
+            let h = header(
+                &orb,
+                |r| r["disk_bytes"] = size.into(),
+                &[("disk.raw", size)],
+            );
+            assert_eq!(
+                check(&orb, None, &h).is_ok(),
+                fine,
+                "{times} times the spec"
+            );
+        }
 
         let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
             check(&orb, None, &header(&orb, edit, &[disk])).is_err()
@@ -413,5 +506,102 @@ mod tests {
             edit(&mut bad);
             refused(&bad);
         }
+    }
+
+    /// Publishing is one rename, and can be repeated after a crash anywhere.
+    #[test]
+    fn a_staged_orb_is_published_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (staged, dest) = (d.path().join("moves/orb"), d.path().join("orbs/7"));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let nothing = publish(&staged, &dest).unwrap_err();
+        assert!(matches!(nothing, RuntimeError::NotFound(_)), "{nothing}");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("disk.raw"), "disk").unwrap();
+        publish(&staged, &dest).unwrap();
+        assert!(!staged.exists());
+        publish(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
+        // Never over an orb that is there.
+        std::fs::create_dir_all(&staged).unwrap();
+        assert!(publish(&staged, &dest).is_err());
+        assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
+    }
+
+    /// A copy is gone only when nothing of it is left, an earlier try's trash included.
+    #[test]
+    fn a_copy_is_removed_from_the_trash_too() {
+        let d = tempfile::tempdir().unwrap();
+        let (orb, other) = (orb().id, OrbId(uuid::Uuid::from_u128(8)));
+        let trash = d.path().join("trash");
+        let dir = d.path().join("orbs").join(orb.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        // Renamed there by a deletion that then failed.
+        let earlier = trash.join(format!("{orb}-0123"));
+        let others = trash.join(format!("{other}-0123"));
+        for t in [&earlier, &others] {
+            std::fs::create_dir_all(t).unwrap();
+        }
+        remove_copy(&dir, &trash, orb).unwrap();
+        assert!(!dir.exists() && !earlier.exists() && others.exists());
+        remove_copy(&dir, &trash, orb).unwrap();
+    }
+
+    /// A snapshot from elsewhere runs only as the VM orbd would have made.
+    #[test]
+    fn loaded_vms_must_be_the_expected_ones() {
+        let orb = orb();
+        let recipe = check(
+            &orb,
+            None,
+            &header(&orb, |_| {}, &[("disk.raw", DISK_BYTES)]),
+        )
+        .unwrap();
+        let (disk, vsock) = (
+            Path::new("/s/orbs/7/disk.raw"),
+            Path::new("/r/7/vsock.sock"),
+        );
+        let differs = |edit: &dyn Fn(&mut serde_json::Value)| {
+            // As Firecracker answers, with more than orbd reads.
+            let mut vm = serde_json::json!({
+                "balloon": {"amount_mib": 0},
+                "boot-source": {"kernel_image_path": "", "boot_args": null},
+                "machine-config": {"vcpu_count": 2, "mem_size_mib": 512, "smt": false},
+                "drives": [{"drive_id": "rootfs", "path_on_host": disk, "is_root_device": true}],
+                "network-interfaces": [{"iface_id": "eth0", "host_dev_name": net::TAP,
+                    "guest_mac": recipe.net.mac.to_uppercase()}],
+                "vsock": {"guest_cid": 3, "uds_path": vsock},
+                "mmds-config": null,
+                "pmem": [],
+            });
+            edit(&mut vm);
+            let vm: VmConfig = serde_json::from_value(vm).unwrap();
+            unexpected(&vm, &recipe, disk, vsock).is_some()
+        };
+        assert!(!differs(&|_| {}));
+        assert!(differs(&|v| v["machine-config"]["vcpu_count"] = 3.into()));
+        assert!(differs(&|v| v["machine-config"]["mem_size_mib"] = 9.into()));
+        assert!(differs(
+            &|v| v["drives"][0]["path_on_host"] = "/etc/shadow".into()
+        ));
+        assert!(differs(&|v| v["drives"][0]["socket"] = "/run/x.sock".into()));
+        assert!(differs(&|v| {
+            let another = v["drives"][0].clone();
+            v["drives"].as_array_mut().unwrap().push(another);
+        }));
+        assert!(differs(&|v| v["drives"] = serde_json::json!([])));
+        assert!(differs(
+            &|v| v["network-interfaces"][0]["host_dev_name"] = "eth0".into()
+        ));
+        assert!(differs(
+            &|v| v["network-interfaces"][0]["guest_mac"] = serde_json::Value::Null
+        ));
+        assert!(differs(
+            &|v| v["vsock"]["uds_path"] = "/run/docker.sock".into()
+        ));
+        assert!(differs(&|v| v["vsock"] = serde_json::Value::Null));
+        assert!(differs(
+            &|v| v["pmem"] = serde_json::json!([{"path_on_host": "/etc"}])
+        ));
     }
 }

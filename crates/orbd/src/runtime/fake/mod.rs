@@ -530,6 +530,25 @@ impl Runtime for FakeRuntime {
         publish().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
     }
 
+    async fn discard_import(&self, orb: OrbId) -> Result<(), RuntimeError> {
+        fail::fail_point!("fake::discard_import", |a| Err(RuntimeError::Other(
+            injected(a)
+        )));
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        for f in [
+            payload_file(&self.state_dir, orb),
+            orb_file(&self.state_dir, orb),
+        ] {
+            match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(RuntimeError::Other(format!("fake import: {e}")));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
         check_ctx(ctx)?;
         delay("fake::delete::delay", ctx).await?;

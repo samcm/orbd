@@ -1,7 +1,9 @@
 //! Moving an orb from one agent to another: the steps the coordinator orders and the
 //! agents' answers. `coordinator::moves` describes how they make a move.
 
-use super::{CommandFailure, MoveId, OrbDefinition, OrbId, SleepCheckpointRef};
+use super::{
+    CommandFailure, MoveId, OrbDefinition, OrbId, OrbState, Resources, SleepCheckpointRef,
+};
 
 /// What an agent says about its part in moves, per runtime.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,21 +19,30 @@ pub struct MoveSupport {
 #[derive(Clone, Debug)]
 pub struct MoveOrder {
     pub id: MoveId,
-    pub orb: OrbDefinition,
+    pub orb: OrbId,
+    /// Only with the steps that need it ([`MoveStepKind::needs_definition`]): the others
+    /// may go to an agent that is no party to the move.
+    pub definition: Option<OrbDefinition>,
     pub step: MoveStep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveStep {
-    /// Target: would it take the orb, about `bytes` big? Changes nothing.
-    Check { bytes: u64 },
+    /// Target: would it take the orb, about `bytes` big, with `spare` bytes of room
+    /// besides to wake it, and its `memory`? Changes nothing.
+    Check {
+        bytes: u64,
+        spare: u64,
+        memory: bool,
+    },
     /// Source: durably stop taking commands for the orb, whose last command was
     /// `generation` and which is stopped, asleep on `checkpoint` if given. `memory`: that
-    /// checkpoint is to be sent.
+    /// checkpoint is to be sent. `to`: the target's name.
     Fence {
         generation: u64,
         checkpoint: Option<SleepCheckpointRef>,
         memory: bool,
+        to: String,
     },
     /// Source: send the orb. Answered only if that fails.
     Export,
@@ -39,12 +50,15 @@ pub enum MoveStep {
     Import(Import),
     /// Target: make what was imported the orb.
     Activate,
-    /// Source: the orb lives elsewhere, delete this copy.
-    Release,
+    /// Source: the orb lives elsewhere, delete this copy. `leftover`: also one that was
+    /// never fenced, since an operator says so; the agent the orb is on.
+    Release { leftover: Option<String> },
     /// Target: the move was given up, delete what was imported.
     Discard,
     /// Source: the move was given up, take commands for the orb again.
     Unfence,
+    /// Either: what does it hold of the orb? Changes nothing.
+    Query,
 }
 
 /// What the target needs to know of an orb besides its contents.
@@ -57,6 +71,25 @@ pub struct Import {
     pub next_checkpoint: u64,
     /// The most bytes to write.
     pub bytes: u64,
+    /// Room needed besides, to unpack and wake the orb.
+    #[serde(default)]
+    pub spare: u64,
+    /// The source's name.
+    #[serde(default)]
+    pub from: String,
+}
+
+/// The most disk an orb of `r` may arrive with: a base image or project snapshot may be
+/// bigger than the orb type's disk, which such an orb then keeps, but not without limit.
+pub fn max_disk(r: Resources) -> u64 {
+    r.disk_bytes.saturating_mul(4)
+}
+
+/// The most bytes an export of an orb of `r` may hold: disk, memory and small files.
+pub fn max_export(r: Resources) -> u64 {
+    max_disk(r)
+        .saturating_add(r.memory_bytes)
+        .saturating_add(super::GIB)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +102,13 @@ pub enum MoveStepKind {
     Release,
     Discard,
     Unfence,
+    Query,
+}
+
+impl MoveStepKind {
+    pub fn needs_definition(self) -> bool {
+        matches!(self, Self::Check | Self::Fence | Self::Import)
+    }
 }
 
 impl MoveStep {
@@ -79,21 +119,60 @@ impl MoveStep {
             Self::Export => MoveStepKind::Export,
             Self::Import(_) => MoveStepKind::Import,
             Self::Activate => MoveStepKind::Activate,
-            Self::Release => MoveStepKind::Release,
+            Self::Release { .. } => MoveStepKind::Release,
             Self::Discard => MoveStepKind::Discard,
             Self::Unfence => MoveStepKind::Unfence,
+            Self::Query => MoveStepKind::Query,
         }
     }
 }
 
 /// An agent's answer to a [`MoveOrder`]: the step is done, or why not. Agents also send
-/// one for each move they still hold something of when they connect.
+/// one, as to a query, for each orb they had a part in moving when they connect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveReport {
     pub id: MoveId,
     pub orb: OrbId,
     pub step: MoveStepKind,
     pub result: Result<Fenced, CommandFailure>,
+    /// With every answer to a query, and with refusals.
+    pub held: Option<Held>,
+}
+
+/// What an agent holds of an orb, going by its last part in a move of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub holding: Holding,
+    /// The move that says so, if one does, and the other agent in it.
+    pub move_id: Option<MoveId>,
+    pub peer: String,
+    /// The last command the agent took for the orb, and the state it recorded.
+    pub generation: u64,
+    pub state: Option<OrbState>,
+    /// Whether the orb came there by the move `about`, which it was asked about.
+    pub took: bool,
+    pub about: Option<MoveId>,
+    /// It looked at its files too, for this answer.
+    pub checked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holding {
+    Nothing,
+    /// The orb, to start when told to.
+    Orb,
+    /// Deleted on command, after it had the orb.
+    Deleted,
+    /// A copy it does not start, as the source of the move.
+    Fenced,
+    /// Part of a copy, as the target.
+    Partial,
+    /// A complete copy that is not an orb yet.
+    Staged,
+    /// Nothing: the orb went to `peer`.
+    Released,
+    /// Its records and its files do not agree.
+    Unclear,
 }
 
 /// What a fenced source says of the orb (zero in the answers to other steps).
@@ -102,4 +181,7 @@ pub struct Fenced {
     pub next_checkpoint: u64,
     /// The most bytes its export holds.
     pub bytes: u64,
+    /// What an archived disk in it takes once unpacked.
+    #[serde(default)]
+    pub unpacked: u64,
 }

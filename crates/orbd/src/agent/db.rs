@@ -13,7 +13,7 @@ use crate::model::{
     Command, CommandFailure, CommandOutcome, FailureCode, OrbDefinition, OrbState, StableOrbState,
     StartKind,
 };
-use crate::model::{Fenced, Import, MoveId, OperationId, OrbId, SleepCheckpointRef};
+use crate::model::{Fenced, Held, Holding, Import, MoveId, OperationId, OrbId, SleepCheckpointRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -348,6 +348,18 @@ pub fn decide_delivery(
             "the orb is being moved to another agent",
         ));
     }
+    // Never "deleted", which would have the coordinator start a new, empty orb: one that
+    // sends commands here was restored from a backup older than the move.
+    if let Some(m) = last_move_of(&tx, new.command.orb_id)?
+        && m.state == MoveState::Released
+    {
+        let to = m.peer().to_owned();
+        tx.commit()?;
+        return Ok(reject(
+            FailureCode::BackendUnavailable,
+            format!("the orb was moved to {to}; this agent no longer has it"),
+        ));
+    }
     let highest: Option<i64> = tx
         .query_row(
             "SELECT highest_generation FROM orbs WHERE orb_id = ?1",
@@ -374,6 +386,8 @@ pub fn decide_delivery(
             restore_json = NULL",
         params![orb, new.command.generation as i64],
     )?;
+    // The receipt has the orb's definition from here on, whatever the clocks say.
+    tx.execute("DELETE FROM imported_orbs WHERE orb_id = ?1", [&orb])?;
     tx.execute(
         "INSERT INTO receipts(operation_id, orb_id, generation, command_digest, command_json,
             orb_json, sealed_env, work_deadline_unix_ms, cleanup_deadline_unix_ms,
@@ -688,10 +702,10 @@ pub fn get_orb_definition(
 ) -> rusqlite::Result<Option<OrbDefinition>> {
     conn.query_row(
         "SELECT orb_json FROM (
-            SELECT orb_json, accepted_at_unix_ms AS at, seq FROM receipts WHERE orb_id = ?1
+            SELECT orb_json, 1 AS imported, 0 AS seq FROM imported_orbs WHERE orb_id = ?1
             UNION ALL
-            SELECT orb_json, at_unix_ms, 0 FROM imported_orbs WHERE orb_id = ?1)
-         ORDER BY at DESC, seq DESC LIMIT 1",
+            SELECT orb_json, 0, seq FROM receipts WHERE orb_id = ?1)
+         ORDER BY imported DESC, seq DESC LIMIT 1",
         [orb.to_string()],
         |r| from_json(&r.get::<_, String>(0)?),
     )
@@ -704,12 +718,9 @@ pub fn list_orb_definitions(conn: &Connection) -> rusqlite::Result<Vec<OrbDefini
     let mut st = conn.prepare(
         "SELECT orb_json FROM receipts r
          WHERE seq IN (SELECT MAX(seq) FROM receipts GROUP BY orb_id)
-            AND NOT EXISTS (SELECT 1 FROM imported_orbs i
-                WHERE i.orb_id = r.orb_id AND i.at_unix_ms > r.accepted_at_unix_ms)
+            AND NOT EXISTS (SELECT 1 FROM imported_orbs i WHERE i.orb_id = r.orb_id)
          UNION ALL
-         SELECT orb_json FROM imported_orbs i
-         WHERE NOT EXISTS (SELECT 1 FROM receipts r
-                WHERE r.orb_id = i.orb_id AND r.accepted_at_unix_ms >= i.at_unix_ms)",
+         SELECT orb_json FROM imported_orbs",
     )?;
     st.query_map([], |r| from_json(&r.get::<_, String>(0)?))?
         .collect()
@@ -791,6 +802,9 @@ impl MoveState {
 #[serde(rename_all = "snake_case")]
 pub enum MovePart {
     Source {
+        /// The target's name.
+        #[serde(default)]
+        to: String,
         /// The checkpoint to send, if any.
         checkpoint: Option<SleepCheckpointRef>,
         fenced: Fenced,
@@ -803,12 +817,25 @@ pub enum MovePart {
 #[derive(Clone, Debug)]
 pub struct MoveRow {
     pub id: MoveId,
+    pub orb_id: OrbId,
     pub state: MoveState,
-    pub orb: OrbDefinition,
+    /// None for a move that ended before this agent had any part in it.
+    pub orb: Option<OrbDefinition>,
     pub part: MovePart,
 }
 
-const MOVE_COLS: &str = "move_id, state, orb_json, part_json";
+impl MoveRow {
+    /// The other agent's name.
+    pub fn peer(&self) -> &str {
+        match &self.part {
+            MovePart::Source { to, .. } => to,
+            MovePart::Target(i) => &i.from,
+            MovePart::None => "",
+        }
+    }
+}
+
+const MOVE_COLS: &str = "move_id, state, orb_json, part_json, orb_id";
 
 fn move_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MoveRow> {
     let bad = |i, what: String| {
@@ -816,7 +843,9 @@ fn move_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MoveRow> {
     };
     let id: String = r.get(0)?;
     let state: String = r.get(1)?;
+    let orb: String = r.get(4)?;
     Ok(MoveRow {
+        orb_id: OrbId::parse(&orb).map_err(|e| bad(4, e.to_string()))?,
         id: MoveId::parse(&id).map_err(|e| bad(0, e.to_string()))?,
         state: MOVE_STATES
             .iter()
@@ -858,10 +887,69 @@ pub fn open_move_of(conn: &Connection, orb: OrbId) -> rusqlite::Result<Option<Mo
     Ok(id.and_then(|i| MoveId::parse(&i).ok()))
 }
 
+/// The move that says where `orb` is: the last one here that is open, brought it or took
+/// it away. Those given up changed nothing.
+pub fn last_move_of(conn: &Connection, orb: OrbId) -> rusqlite::Result<Option<MoveRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {MOVE_COLS} FROM moves
+             WHERE orb_id = ?1 AND state NOT IN ('unfenced', 'discarded')
+             ORDER BY rowid DESC LIMIT 1"
+        ),
+        [orb.to_string()],
+        move_from_row,
+    )
+    .optional()
+}
+
+/// Every orb this agent had a part in moving.
+pub fn moved_orbs(conn: &Connection) -> rusqlite::Result<Vec<OrbId>> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT orb_id FROM moves WHERE state NOT IN ('unfenced', 'discarded')",
+    )?;
+    let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids.iter().filter_map(|i| OrbId::parse(i).ok()).collect())
+}
+
+/// What the records here say this agent holds of `orb` (the files are not looked at), and
+/// whether the orb came here by the move `about`.
+pub fn held(conn: &Connection, orb: OrbId, about: Option<MoveId>) -> rusqlite::Result<Held> {
+    let last = last_move_of(conn, orb)?;
+    let row = get_orb(conn, orb)?;
+    let holding = match last.as_ref().map(|m| m.state) {
+        Some(MoveState::Fenced) => Holding::Fenced,
+        Some(MoveState::Receiving | MoveState::Failed) => Holding::Partial,
+        Some(MoveState::Staged) => Holding::Staged,
+        Some(MoveState::Released) => Holding::Released,
+        _ => match &row {
+            Some(r) if r.is_deleted() => Holding::Deleted,
+            Some(r) if r.created => Holding::Orb,
+            _ => Holding::Nothing,
+        },
+    };
+    Ok(Held {
+        holding,
+        move_id: last.as_ref().map(|m| m.id),
+        peer: last
+            .as_ref()
+            .map(|m| m.peer().to_owned())
+            .unwrap_or_default(),
+        generation: row.as_ref().map_or(0, |r| r.highest_generation),
+        state: row.and_then(|r| r.last_state),
+        took: match about {
+            Some(id) => get_move(conn, id)?.is_some_and(|m| m.state == MoveState::Active),
+            None => false,
+        },
+        about,
+        checked: false,
+    })
+}
+
 fn insert_move(
     conn: &Connection,
     id: MoveId,
-    orb: &OrbDefinition,
+    orb_id: OrbId,
+    orb: Option<&OrbDefinition>,
     state: MoveState,
     part: &MovePart,
     now: u64,
@@ -871,9 +959,9 @@ fn insert_move(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             id.to_string(),
-            orb.id.to_string(),
+            orb_id.to_string(),
             state.as_str(),
-            json(orb),
+            json(&orb),
             json(part),
             now as i64
         ],
@@ -932,7 +1020,7 @@ pub fn fence_orb(
             "the orb is not in the state the coordinator recorded; try again".into(),
         ));
     }
-    insert_move(&tx, id, orb, MoveState::Fenced, part, now)?;
+    insert_move(&tx, id, orb.id, Some(orb), MoveState::Fenced, part, now)?;
     // The coordinator applied them all (it has no command open); acknowledgements of
     // them would go to the orb's new agent once it has moved.
     tx.execute(
@@ -941,6 +1029,38 @@ pub fn fence_orb(
     )?;
     tx.commit()?;
     Ok(Ok(()))
+}
+
+/// Fences a copy of `orb` that no move left behind here, for its deletion: an operator says
+/// that the orb is on `to`. Also forgets a restart's intent to start it.
+pub fn fence_leftover(
+    conn: &mut Connection,
+    id: MoveId,
+    orb: OrbId,
+    to: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let part = MovePart::Source {
+        to: to.to_owned(),
+        checkpoint: None,
+        fenced: Fenced::default(),
+    };
+    let definition = get_orb_definition(&tx, orb)?;
+    insert_move(
+        &tx,
+        id,
+        orb,
+        definition.as_ref(),
+        MoveState::Fenced,
+        &part,
+        now,
+    )?;
+    tx.execute(
+        "UPDATE orbs SET restore_json = NULL WHERE orb_id = ?1",
+        [orb.to_string()],
+    )?;
+    tx.commit()
 }
 
 /// Starts this agent's part as target. Err: the orb is here, or another move of it is.
@@ -959,7 +1079,7 @@ pub fn begin_import(
         return Ok(Err("the orb is on this agent already".into()));
     }
     let part = MovePart::Target(import.clone());
-    insert_move(&tx, id, orb, MoveState::Receiving, &part, now)?;
+    insert_move(&tx, id, orb.id, Some(orb), MoveState::Receiving, &part, now)?;
     tx.commit()?;
     Ok(Ok(()))
 }
@@ -983,11 +1103,11 @@ pub fn advance_move(
 pub fn close_unknown_move(
     conn: &Connection,
     id: MoveId,
-    orb: &OrbDefinition,
+    orb: OrbId,
     to: MoveState,
     now: u64,
 ) -> rusqlite::Result<()> {
-    insert_move(conn, id, orb, to, &MovePart::None, now)
+    insert_move(conn, id, orb, None, to, &MovePart::None, now)
 }
 
 /// The source's copy is deleted: the orb is recorded so, and the move is over here.
@@ -1002,7 +1122,8 @@ pub fn release_orb(conn: &mut Connection, id: MoveId, orb: OrbId) -> rusqlite::R
 /// and only commands after the ones its source saw are taken.
 pub fn activate_import(
     conn: &mut Connection,
-    row: &MoveRow,
+    id: MoveId,
+    orb: &OrbDefinition,
     import: &Import,
     now: u64,
 ) -> rusqlite::Result<()> {
@@ -1024,7 +1145,7 @@ pub fn activate_import(
             next_checkpoint_generation =
                 MAX(next_checkpoint_generation, excluded.next_checkpoint_generation)",
         params![
-            row.orb.id.to_string(),
+            orb.id.to_string(),
             import.generation as i64,
             json(&state),
             import.next_checkpoint as i64
@@ -1034,9 +1155,9 @@ pub fn activate_import(
         "INSERT INTO imported_orbs(orb_id, orb_json, at_unix_ms) VALUES (?1, ?2, ?3)
          ON CONFLICT(orb_id) DO UPDATE SET orb_json = excluded.orb_json,
             at_unix_ms = excluded.at_unix_ms",
-        params![row.orb.id.to_string(), json(&row.orb), now as i64],
+        params![orb.id.to_string(), json(orb), now as i64],
     )?;
-    advance_move(&tx, row.id, MoveState::Staged, MoveState::Active)?;
+    advance_move(&tx, id, MoveState::Staged, MoveState::Active)?;
     tx.commit()
 }
 
@@ -1047,4 +1168,123 @@ pub fn next_checkpoint(conn: &Connection, orb: OrbId) -> rusqlite::Result<u64> {
         [orb.to_string()],
         |r| r.get::<_, i64>(0).map(|g| g as u64),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Action;
+
+    fn def(orb: OrbId, offering: &str) -> OrbDefinition {
+        use crate::model::*;
+        let spec = OrbSpec {
+            template: SpecTemplate {
+                target: ExecutionTarget::Fleet {
+                    runtime: RuntimeKind::Fake,
+                },
+                resources: Resources::default(),
+                requirements: CapabilityRequirements {
+                    release_compute_when_paused: true,
+                    nested_kvm: NestedKvmRequirement::NotRequired,
+                    project_snapshots: SnapshotRequirement::NotRequired,
+                    arch: Arch::Amd64,
+                    egress: None,
+                },
+                pause_policy: PausePolicy::DiskOnly,
+            },
+            initial_disk: InitialDiskSource::Image {
+                image_ref: "i".into(),
+            },
+        };
+        OrbDefinition {
+            id: orb,
+            identity: OrbIdentity {
+                amp_endpoint: AmpEndpointId::new("amp"),
+                amp_orb_id: AmpOrbId::new("amp-1"),
+            },
+            offering_id: OfferingId::new(offering),
+            spec_digest: spec.digest(),
+            spec,
+            egress: None,
+        }
+    }
+
+    fn delivery(orb: &OrbDefinition, generation: u64) -> NewReceipt {
+        NewReceipt {
+            command: Command {
+                operation_id: OperationId::generate(),
+                orb_id: orb.id,
+                generation,
+                spec_digest: orb.spec_digest.clone(),
+                command_digest: crate::model::CommandDigest("d".into()),
+                action: Action::Spawn,
+            },
+            orb: orb.clone(),
+            sealed_env: Vec::new(),
+            work_deadline_unix_ms: 1,
+            cleanup_deadline_unix_ms: 1,
+            now_unix_ms: 5_000,
+        }
+    }
+
+    /// An orb that moved here is known by what the last command for it said, whatever the
+    /// clocks do; and one that moved away is never answered for as deleted.
+    #[test]
+    fn a_moved_orb_through_its_agents_database() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        let (orb, id) = (OrbId::generate(), MoveId::generate());
+        let import = Import {
+            generation: 5,
+            checkpoint: None,
+            next_checkpoint: 1,
+            bytes: 1,
+            spare: 0,
+            from: "agent-a".into(),
+        };
+        let moved = def(orb, "as-moved");
+        begin_import(&mut c, id, &moved, &import, 10_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held(&c, orb, Some(id)).unwrap().holding, Holding::Partial);
+        assert!(advance_move(&c, id, MoveState::Receiving, MoveState::Staged).unwrap());
+        assert_eq!(held(&c, orb, Some(id)).unwrap().holding, Holding::Staged);
+        activate_import(&mut c, id, &moved, &import, 10_000).unwrap();
+        let h = held(&c, orb, Some(id)).unwrap();
+        assert_eq!(
+            (h.holding, h.generation, h.peer.as_str(), h.took),
+            (Holding::Orb, 5, "agent-a", true)
+        );
+        let known = |c: &Connection| {
+            let all = list_orb_definitions(c).unwrap();
+            assert_eq!(all.len(), 1);
+            let one = get_orb_definition(c, orb).unwrap().unwrap();
+            assert_eq!(one, all[0]);
+            one.offering_id.to_string()
+        };
+        assert_eq!(known(&c), "as-moved");
+        // By a clock set back 5 s.
+        let spawn = delivery(&def(orb, "as-spawned"), 6);
+        let taken = decide_delivery(&mut c, 1, spawn).unwrap();
+        assert!(matches!(taken, Decision::Accepted));
+        assert_eq!(known(&c), "as-spawned");
+
+        let away = MoveId::generate();
+        c.execute("UPDATE receipts SET status = 'terminal'", [])
+            .unwrap();
+        fence_leftover(&mut c, away, orb, "agent-b", 11_000).unwrap();
+        assert_eq!(held(&c, orb, None).unwrap().holding, Holding::Fenced);
+        release_orb(&mut c, away, orb).unwrap();
+        let h = held(&c, orb, Some(MoveId::generate())).unwrap();
+        assert_eq!(
+            (h.holding, h.peer.as_str(), h.took),
+            (Holding::Released, "agent-b", false)
+        );
+        let refused = decide_delivery(&mut c, 1, delivery(&moved, 9)).unwrap();
+        let Decision::Rejected(f) = refused else {
+            panic!("accepted");
+        };
+        assert_eq!(f.code, FailureCode::BackendUnavailable);
+        assert!(f.message.contains("agent-b"), "{}", f.message);
+    }
 }

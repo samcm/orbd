@@ -251,6 +251,30 @@ impl Shared {
 /// Every minute until shutdown: cuts console logs that grew too long
 /// (`runtime::vm::cap_console_logs`) and names the orbs refused connections over their
 /// limit, once until they stop.
+/// Deletes, in the background, what deletions of an earlier agent left in the trash: orbs'
+/// disks among it, which must not stay once the orb is deleted or lives elsewhere.
+fn empty_trash(trash: std::path::PathBuf) {
+    let old: Vec<_> = std::fs::read_dir(&trash)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    tracing::info!(entries = old.len(), "emptying the trash");
+    tokio::task::spawn_blocking(move || {
+        for path in old {
+            if let Err(e) = orbd_vm::fsutil::remove(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), error = %e, "emptying the trash");
+            }
+        }
+    });
+}
+
 async fn watch_orb_limits(sh: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut told = std::collections::BTreeSet::new();
@@ -675,6 +699,7 @@ pub async fn run(
         start_flow_log(&shared, socket);
     }
 
+    empty_trash(shared.config.agent.state_dir.join("trash"));
     moves::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
     executor::recover(&shared).await?;

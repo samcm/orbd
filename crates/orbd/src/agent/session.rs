@@ -288,7 +288,7 @@ async fn session_loop(
     for r in sh.db.call(|c| db::list_unacked(c)).await? {
         sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
     }
-    super::moves::open_reports(sh).await?;
+    super::moves::reports(sh).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(50)));
     loop {
         tokio::select! {

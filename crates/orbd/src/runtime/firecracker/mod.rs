@@ -1395,6 +1395,12 @@ impl FirecrackerRuntime {
             self.kill(orb.id, &proc).await?;
             return Err(e);
         }
+        if dir.join(moves::IMPORTED).exists()
+            && let Err(e) = self.expected_vm(orb.id, &recipe, &api).await
+        {
+            self.kill(orb.id, &proc).await?;
+            return Err(e);
+        }
         // The checkpoint has the limit its VM was saved with: the agent's may differ now.
         if self.limits_disk {
             let limit = self.config.limits.disk_bytes_per_sec();
@@ -1759,6 +1765,7 @@ impl Runtime for FirecrackerRuntime {
             log(ctx, "removing disk and checkpoints");
         }
         remove_via_trash(&dir, &self.trash()).map_err(io_err)?;
+        super::vm::purge_trashed(&self.trash(), orb).map_err(io_err)?;
         let _ = self.clear_held(orb);
         self.clear_run(orb);
         match &self.jail {
