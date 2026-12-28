@@ -284,6 +284,11 @@ enum OrbCommand {
         /// is interrupted.
         #[arg(long, conflicts_with = "min_asleep_mins")]
         force: bool,
+        /// With --force, for an orb that its agent moved on to one that is gone, by its own
+        /// word: also while agents that may have it are away, or not known here. If one of
+        /// them has it, that copy is given up, and may still run.
+        #[arg(long, requires = "force")]
+        give_up: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -651,12 +656,14 @@ fn main() -> anyhow::Result<()> {
             orb,
             min_asleep_mins,
             force,
+            give_up,
             op,
         }) => {
             let min_asleep = (!force)
                 .then(|| std::time::Duration::from_secs(min_asleep_mins.saturating_mul(60)));
             run_cli(&rt, op.json, async {
-                orbd::cli::orbs::delete(&socket(&op.coordinator)?, &orb, min_asleep, op.json).await
+                let socket = socket(&op.coordinator)?;
+                orbd::cli::orbs::delete(&socket, &orb, min_asleep, give_up, op.json).await
             })
         }
         Command::Coordinator(args) => {

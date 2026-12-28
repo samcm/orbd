@@ -79,6 +79,9 @@ struct Inner {
     shutdown: CancellationToken,
 }
 
+/// How long the core may take to say what agents have.
+const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
     match at {
@@ -110,6 +113,8 @@ struct AgentSlot {
     unavailable_reason: String,
     /// It refuses this coordinator: the higher epoch it has seen.
     refused: Option<u64>,
+    /// It has seen a start of the coordinator that the database does not know.
+    missing_start: bool,
     /// Project snapshot keys the agent holds: from its Hello, plus later publications.
     snapshots: HashSet<String>,
 }
@@ -135,8 +140,14 @@ impl AgentSlot {
             heartbeat: None,
             unavailable_reason: String::new(),
             refused: None,
+            missing_start: false,
             snapshots: HashSet::new(),
         }
+    }
+
+    /// It has said what it holds since the coordinator started.
+    fn heard(&self) -> bool {
+        self.hello.is_some() && self.refused.is_none()
     }
 }
 
@@ -322,11 +333,13 @@ impl Inner {
             st.restored = Some(now);
             tracing::warn!(%agent, seen, "an agent knows of a later start of the coordinator than this database, which is from a backup; orbs may have moved since: connect every agent before using them");
         }
-        if seen <= self.controller_epoch {
-            return Ok(());
-        }
+        let refuses = seen > self.controller_epoch;
         if let Some(slot) = st.agents.get_mut(agent) {
-            slot.refused = Some(seen);
+            slot.missing_start = missing;
+            slot.refused = refuses.then_some(seen);
+        }
+        if !refuses {
+            return Ok(());
         }
         anyhow::bail!(
             "agent {agent} has seen a coordinator with a higher epoch ({seen}, this one has {}); \
@@ -340,7 +353,7 @@ impl Inner {
     async fn all_heard(&self) -> anyhow::Result<()> {
         {
             let mut st = self.lock();
-            let silent = |s: &AgentSlot| !s.removed && s.hello.is_none();
+            let silent = |s: &AgentSlot| !s.removed && !s.heard();
             if st.restored.is_none() || st.agents.values().any(silent) {
                 return Ok(());
             }
@@ -352,7 +365,17 @@ impl Inner {
     /// Revokes `agent` (durably first) and ends its live session.
     async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
-        let can = self.abilities(agent);
+        let mut can = self.abilities(agent);
+        // What agents have said of orbs is known to the core only.
+        let (reply, mut said) = mpsc::unbounded_channel();
+        self.emit(BackendEvent::Removing {
+            location: at.clone(),
+            reply,
+        });
+        match tokio::time::timeout(CORE_TIMEOUT, said.recv()).await {
+            Ok(Some(said)) => can.said = said,
+            _ => can.unknown = Some("the coordinator does not say what is on it".into()),
+        }
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -390,11 +413,20 @@ impl Inner {
     fn abilities(&self, agent: &AgentId) -> Abilities {
         let st = self.lock();
         let slot = st.agents.get(agent);
+        let unknown = match slot {
+            Some(s) if !s.heard() => Some("it has not connected since the coordinator started"),
+            Some(_) if st.restored.is_some() => {
+                Some("the coordinator's database is from a backup (`orbd status`)")
+            }
+            _ => None,
+        };
         let runtimes = slot
             .and_then(|s| s.hello.as_ref())
             .map(|h| h.runtimes.as_slice())
             .unwrap_or_default();
         Abilities {
+            said: Vec::new(),
+            unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),
             moves: runtimes
                 .iter()

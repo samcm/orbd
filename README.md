@@ -283,11 +283,13 @@ image then feeds root-run tar and ext4 tooling on every agent. An agent with
 
 `orbd agent list` and `orbd agent remove <id>`
 manage agents. Removing one is for good: it can never connect again. It is therefore refused
-while orbs that are not deleted are recorded on the agent, or it has the only copy of one that
-is being moved; it lists them, and which of them `orbd orb move <orb> --to <agent>` (below) can
-still move off it (both agents must be connected for that). An agent that is dead for good is
-removed with `--force`: its orbs stay recorded on it, and no job for them works any more, a
-delete neither. Either way it says what becomes of unfinished moves. `orbd agent list` shows
+while orbs that are not deleted are recorded on the agent, it has the only copy of one that is
+being moved, or agents say that it has one; also while it is not known what it has, because it
+has not connected since the coordinator started or the database is from a backup. It lists
+them, and which of them `orbd orb move <orb> --to <agent>` (below) can still move off it (both
+agents must be connected for that). An agent that is dead for good is removed with `--force`:
+its orbs stay recorded on it, and no job for them works any more, a delete neither. Either way
+it says what becomes of unfinished moves. `orbd agent list` shows
 each agent's orbs, its reservations against its capacity, and its disk: free, allocated
 by orbd, reserved and limit (also exported as `orbd_agent_disk_*_bytes` and
 `orbd_reserved_disk_bytes`).
@@ -532,10 +534,13 @@ that: it takes no memory from others, and their orbs move there only with `--los
 keep its copy of an orb whatever it answers, and a hostile new one can destroy the orb. An
 agent cannot get an orb that was not moved to it by saying that it has it.
 
-**Backups.** What an orb did is only on its agent, so these are about orbd's own databases. If
+**Restored backups.** What an orb did is only on its agent, so these are about orbd's own databases. If
 the coordinator's or an agent's was put back from a backup, what they say of an orb may no
 longer fit. orbd then does not guess: the orb gets no commands, nothing is deleted, and
 `orbd status` says what its agent said.
+
+After you put any backup back, connect all agents first, before you use orbs that may have moved
+and before you remove an agent: each says what it has as it connects.
 
 - `orbd orb locate <amp orb id> --on <agent>` settles it. It asks every agent, prints what each
   has of the orb, with the number of the last command it took and when it was last used, and
@@ -549,16 +554,23 @@ longer fit. orbd then does not guess: the orb gets no commands, nothing is delet
   which the orb left there: that may be the only copy.
 - An orb whose agent has nothing of it any more is not started on an empty disk. If no other
   agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over. So
-  does `orbd orb delete --force` if its agent says that it moved the orb to one that was removed.
+  does `orbd orb delete --force` if its agent says that it moved the orb to one that was removed,
+  once every other agent has said that it does not have it. `--give-up` with it goes ahead though
+  some of them cannot be asked, or the one it went to is not known in this database: if one of
+  them has the orb, it may still run there.
 - `orbd status` says that the coordinator's database is from a backup, if agents know of a later
-  start of the coordinator, until all of them have connected. Connect them before you use orbs
-  that may have moved. Nothing is blocked by it.
+  start of the coordinator, until all of them have connected. It blocks nothing but
+  `orbd agent remove`. A backup from the coordinator's last run has every start, so it is not
+  noticed: that `orbd status` says nothing proves nothing.
 - Agents refuse a coordinator that started before one they have seen, by a number (its epoch)
   that rises with the clock: this is what keeps them from obeying two coordinators with a copy
   of the same state directory. They also refuse one put back from a backup if its clock was
   ahead before. `orbd status` names them. If no other coordinator runs, `orbd agent take-over`,
   then a restart of the coordinator, has them accept it. orbd does not do so by itself, as two
-  running coordinators would then take the agents from each other in turn.
+  running coordinators would then take the agents from each other in turn. An epoch more than a
+  year ahead is not a clock's: `take-over` leaves such an agent out, whose own record is wrong.
+  To correct it, stop the agent and run `sqlite3 agent.sqlite "UPDATE meta SET value = '0' WHERE
+  key = 'controller_epoch'"` in its state directory.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
   after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`

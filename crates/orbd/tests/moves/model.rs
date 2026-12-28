@@ -324,7 +324,16 @@ impl World {
         assert_eq!(running(&self.c, self.id), [on.as_str()]);
         for other in AGENTS.into_iter().filter(|a| *a != on) {
             if holders(&self.c, self.id).contains(&other) {
-                let d = delete_copy(&self.c, other, true);
+                let mut d = delete_copy(&self.c, other, true);
+                // On a busy machine an agent may miss its heartbeats just then.
+                for _ in 0..3 {
+                    let away = ["does not say", "not connected", "disconnected"];
+                    if d.code == 0 || !away.iter().any(|w| d.stderr.contains(w)) {
+                        break;
+                    }
+                    self.c.wait_connected(2);
+                    d = delete_copy(&self.c, other, true);
+                }
                 self.log.push(format!(
                     "delete-copy on {other}: {} {}",
                     d.code,
@@ -423,7 +432,8 @@ impl World {
         // Without force only if the orb is not lost by that.
         let by_force = j.code != 0;
         if by_force {
-            assert!(j.stderr.contains("amp-1: "), "{}", j.stderr);
+            let why = ["amp-1: ", "not known: "];
+            assert!(why.iter().any(|w| j.stderr.contains(w)), "{}", j.stderr);
             j = self.c.admin(&["agent", "remove", AGENTS[gone], "--force"]);
         }
         self.log.push(format!(

@@ -832,6 +832,7 @@ pub async fn delete(
     socket: &Path,
     orb: &str,
     min_asleep: Option<Duration>,
+    give_up: bool,
     json: bool,
 ) -> Result<String, CliError> {
     let r = orbs_client(socket)
@@ -840,6 +841,7 @@ pub async fn delete(
             amp_orb_id: orb.to_owned(),
             min_asleep_secs: min_asleep.unwrap_or_default().as_secs(),
             force: min_asleep.is_none(),
+            give_up,
         })
         .await
         .map_err(|s| job_error(&s, &format!("{orb} not deleted")))?;

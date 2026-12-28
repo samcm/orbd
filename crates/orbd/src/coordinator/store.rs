@@ -636,6 +636,7 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
 pub const BY_AMP: &str = "amp";
 const BY_SPAWN: &str = "spawn:";
 const BY_OPERATOR: &str = "operator:";
+const GIVING_UP: &str = ":give-up";
 
 /// [`BY_AMP`] for a delete a spawn starts itself, to finish one of Amp's that failed.
 pub fn by_spawn(spawn: InvocationId) -> String {
@@ -647,10 +648,15 @@ pub fn by_operator(orb: OrbId) -> String {
     format!("{BY_OPERATOR}{orb}")
 }
 
+/// The same for a delete that also gives up an orb which may be on agents that cannot be asked.
+pub fn by_operator_giving_up(orb: OrbId) -> String {
+    format!("{BY_OPERATOR}{orb}{GIVING_UP}")
+}
+
 /// Whether the job `by` was meant for another orb than `orb`.
 pub fn meant_for_another(by: Option<&str>, orb: OrbId) -> bool {
     by.and_then(|b| b.strip_prefix(BY_OPERATOR))
-        .is_some_and(|id| id != orb.to_string())
+        .is_some_and(|id| id.strip_suffix(GIVING_UP).unwrap_or(id) != orb.to_string())
 }
 
 /// What may be done about an orb whose delete failed.

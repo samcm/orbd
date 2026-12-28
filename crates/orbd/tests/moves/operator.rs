@@ -173,11 +173,7 @@ fn an_orb_that_went_with_its_agent_can_be_given_up() {
     assert_ne!(j.code, 0, "B is only away: {}", j.stdout);
     assert_eq!(c.orb_id("amp-1"), id);
     assert_ok(&remove(&c, B, &["--force"]), "remove");
-    wait_until(Duration::from_secs(20), "the way out", || {
-        c.admin(&["orb", "show", "amp-1"])
-            .stdout
-            .contains("orbd orb delete --force")
-    });
+    wait_show(&c, "`orbd orb delete --force <orb>` lets");
     // Not by Amp: it does not know that the orb may be elsewhere.
     assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0);
     let j = c.admin(&delete);
@@ -185,6 +181,147 @@ fn an_orb_that_went_with_its_agent_can_be_given_up() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_ne!(c.orb_id("amp-1"), id, "a new orb");
     assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+}
+
+fn wait_show(c: &Cluster, part: &str) {
+    wait_until(Duration::from_secs(20), part, || {
+        c.admin(&["orb", "show", "amp-1"]).stdout.contains(part)
+    });
+}
+
+const DELETE: [&str; 5] = ["orb", "delete", "amp-1", "--force", "--give-up"];
+const C: &str = "agent-c";
+
+/// The coordinator is put back to `old`, and `connect` agents come back.
+fn set_back(c: &mut Cluster, old: &PathBuf, connect: usize) {
+    c.kill_coordinator();
+    restore(c, "coordinator", old);
+    c.start_coordinator("");
+    c.wait_connected(connect);
+}
+
+/// By a database from before the move the orb is on A; B has the only copy, and says so.
+#[test]
+fn an_agent_that_says_it_has_an_orb_is_not_removed() {
+    let mut c = asleep_on_a("", "");
+    let old = backup(&c, "coordinator");
+    let id = c.orb_id("amp-1");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    set_back(&mut c, &old, 2);
+    refused(&c);
+    assert_eq!(holders(&c, id), [B]);
+    kept(&c, B, "`orbd orb locate amp-1 --on <agent>` settles");
+    // The orb itself is not in the database either.
+    c.kill_coordinator();
+    let forget = "PRAGMA foreign_keys = OFF; DELETE FROM commands; DELETE FROM orbs";
+    sql(&c, "coordinator", forget);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    wait_until(Duration::from_secs(10), "it to be said", || {
+        let j = remove(&c, B, &[]);
+        assert_ne!(j.code, 0, "removed with the only copy");
+        j.stderr.contains(&id.to_string()) && j.stderr.contains("not known in this database")
+    });
+}
+
+/// The orb went from A to B, which is removed, and by then on to C.
+#[test]
+fn an_orb_that_another_agent_may_have_is_not_given_up() {
+    each(&[false, true], |&there| {
+        let mut c = asleep_on_a_with(Cluster::new(&[A, B, C], 4), "", "");
+        c.start_agent(C, "");
+        c.wait_connected(3);
+        let id = c.orb_id("amp-1");
+        let old = backup(&c, "coordinator");
+        for to in [B, C] {
+            assert_ok(&move_to(&c, to, &[]), "move");
+            settle(&c, "moved");
+        }
+        c.kill_agent(B);
+        if !there {
+            c.kill_agent(C);
+        }
+        set_back(&mut c, &old, 1 + usize::from(there));
+        refused(&c);
+        assert_ok(&remove(&c, B, &["--force"]), "remove B");
+        if there {
+            std::thread::sleep(Duration::from_secs(2));
+            for n in [4, 5] {
+                let j = c.admin(&DELETE[..n]);
+                assert_ne!(j.code, 0, "agent-c has it: {}", j.stdout);
+            }
+            assert_eq!(c.orb_id("amp-1"), id);
+            return;
+        }
+        wait_show(&c, "agent-c is not connected, and may have it");
+        let j = c.admin(&DELETE[..4]);
+        assert_ne!(j.code, 0, "agent-c was not asked: {}", j.stdout);
+        assert!(
+            j.stderr.contains("agent-c is not connected"),
+            "{}",
+            j.stderr
+        );
+        assert!(j.stderr.contains("--give-up"), "{}", j.stderr);
+        // Back, it says that it has the orb.
+        c.start_agent(C, "");
+        c.wait_connected(2);
+        assert_ok(&locate(&c, C, true), "locate");
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        assert_eq!(agent_of(&c), C);
+        assert_eq!(c.orb_id("amp-1"), id);
+    });
+}
+
+/// B was enrolled after the backup: this database does not know it, but it runs the orb.
+#[test]
+fn an_unknown_agent_is_not_taken_for_gone() {
+    let mut c = asleep_on_a("", "");
+    let old = backup(&c, "coordinator");
+    let id = c.orb_id("amp-1");
+    assert_ok(&move_to(&c, B, &[]), "move");
+    settle(&c, "moved");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    assert_eq!(running(&c, id), [B]);
+    c.kill_coordinator();
+    restore(&c, "coordinator", &old);
+    let unknown = "DELETE FROM agents WHERE id = 'agent-b';
+                   DELETE FROM join_tokens WHERE agent_id = 'agent-b'";
+    sql(&c, "coordinator", unknown);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    let said = "agent-b is not known in this database, so it may be alive";
+    wait_show(&c, said);
+    let j = c.admin(&DELETE[..4]);
+    assert_ne!(j.code, 0, "agent-b is alive and runs the orb");
+    assert!(j.stderr.contains(said), "{}", j.stderr);
+    assert_eq!(c.orb_id("amp-1"), id);
+    // It cannot be removed either: an operator who knows that it is dead says so.
+    assert_ok(&c.admin(&DELETE), "given up");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ne!(c.orb_id("amp-1"), id, "a new orb");
+}
+
+/// The orb was used on B, which was removed: what A has left is all there is.
+#[test]
+fn the_old_copy_of_a_removed_target_is_the_only_one() {
+    let mut c = asleep_on_a("", "fake::publish_import=1*sleep(3000)");
+    give_payload(&c, 1);
+    let job = move_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_agent(A);
+    assert_ok(&job.join().unwrap(), "move");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
+    c.kill_agent(B);
+    c.wait_connected(0);
+    assert_ok(&remove(&c, B, &["--force"]), "agent remove");
+    kept(
+        &c,
+        A,
+        "the copy here is the only one left. `orbd orb move amp-1 --cancel --old-copy`",
+    );
 }
 
 /// Nothing there, or only files that no record explains: neither is said to be deleted.
@@ -237,6 +374,12 @@ fn a_restored_database_is_shown() {
         for part in ["put back from a backup", "since: agent-b"] {
             assert!(text.contains(part), "{text}");
         }
+        // Only that one's word, until it has taken this start for the last one.
+        assert!(text.contains("own record is wrong"), "{text}");
+        let j = remove(&c, B, &[]);
+        assert_ne!(j.code, 0, "what it has is not known");
+        assert!(j.stderr.contains("not known: "), "{}", j.stderr);
+        assert!(j.stderr.contains("Connect it first"), "{}", j.stderr);
     }
     // Shown, not blocked.
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
@@ -255,7 +398,7 @@ fn an_operator_settles_which_coordinator_agents_obey() {
     let none = c.admin(&["agent", "take-over"]);
     assert_ne!(none.code, 0, "{}", none.stdout);
     c.kill_coordinator();
-    let ahead = "UPDATE meta SET value = value + 1000000000000 WHERE key = 'controller_epoch'";
+    let ahead = "UPDATE meta SET value = value + 10000000000 WHERE key = 'controller_epoch'";
     sql(&c, "coordinator", ahead);
     c.start_coordinator("");
     c.wait_connected(2);
@@ -267,6 +410,10 @@ fn an_operator_settles_which_coordinator_agents_obey() {
     });
     let text = wait_problem(&c, "agent_refuses");
     assert!(text.contains("a higher epoch"), "{text}");
+    // Those that refuse it have not said what they have.
+    let text = wait_problem(&c, "database_restored");
+    assert!(text.contains("since: agent-a, agent-b"), "{text}");
+    assert!(text.contains("another coordinator runs"), "{text}");
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(c.connected_agents(), Some(0), "it overtook the other one");
     let j = c.admin(&["agent", "take-over"]);
@@ -319,4 +466,48 @@ fn a_job_hears_that_the_coordinator_restarted_during_a_copy() {
         j.stdout,
         j.stderr
     );
+}
+
+/// One wrong number does not use up the epochs for the other agents.
+#[test]
+fn an_epoch_that_cannot_be_is_left_out() {
+    let mut c = asleep_on_a("", "");
+    c.kill_agent(B);
+    let wrong = "UPDATE meta SET value = '4611686018427387903' WHERE key = 'controller_epoch'";
+    sql(&c, B, wrong);
+    c.start_agent(B, "");
+    let text = wait_problem(&c, "agent_refuses");
+    assert!(text.contains("its own record is wrong"), "{text}");
+    assert!(!kinds(&c).contains(&"database_restored".to_owned()));
+    let j = c.admin(&["agent", "take-over"]);
+    assert_ne!(j.code, 0, "{}", j.stdout);
+    assert!(j.stderr.contains("only agent-b refuses"), "{}", j.stderr);
+    // With another that refuses for a clock that was ahead, only that one counts.
+    c.kill_agent(A);
+    let ahead = "UPDATE meta SET value = value + 10000000000 WHERE key = 'controller_epoch'";
+    sql(&c, A, ahead);
+    c.start_agent(A, "");
+    wait_until(Duration::from_secs(20), "agent-a refuses", || {
+        problems(&c)
+            .iter()
+            .filter(|p| p.0 == "agent_refuses")
+            .count()
+            == 2
+    });
+    let j = c.admin(&["agent", "take-over"]);
+    assert_ok(&j, "take-over");
+    assert!(j.stdout.contains("Still not: agent-b"), "{}", j.stdout);
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    // As the README says.
+    c.kill_agent(B);
+    sql(
+        &c,
+        B,
+        "UPDATE meta SET value = '0' WHERE key = 'controller_epoch'",
+    );
+    c.start_agent(B, "");
+    c.wait_connected(2);
 }

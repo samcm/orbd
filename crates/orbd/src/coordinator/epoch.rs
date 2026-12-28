@@ -8,7 +8,8 @@
 //! * If it is one that this database never gave out ([`heard`]), then a later start of the
 //!   coordinator is missing here: the database was put back from a backup, and orbs may have
 //!   moved since. `orbd status` says so until every agent has connected; nothing is blocked
-//!   by that, as each agent's own word about its orbs is what counts (`super::strays`).
+//!   by that, as each agent's own word about its orbs is what counts (`super::strays`). A
+//!   backup from the coordinator's last run has every start: that is not noticed.
 //! * If it is above this coordinator's own, the agent refuses. That is so when the clock was
 //!   ahead before the backup was put back, but also when another coordinator is alive, and
 //!   the number does not tell which. A coordinator that went above it by itself would undo
@@ -21,8 +22,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// How many starts are remembered.
 const KEPT: u32 = 1000;
-/// No clock gives such a number; above it there may be too few left to go on counting.
-pub const MAX: u64 = 1 << 62;
+/// How far ahead of this clock another start's may have been.
+const AHEAD_MS: u64 = 366 * 86_400_000;
+
+/// Whether a coordinator's clock can have given `epoch`. One wrong number of one agent must
+/// not take every later one from the fleet.
+pub fn plausible(epoch: u64, now: u64) -> bool {
+    epoch <= now.saturating_add(AHEAD_MS)
+}
 
 fn get(c: &Connection, key: &str) -> Result<Option<i64>> {
     let sql = "SELECT value FROM meta WHERE key = ?1";
@@ -68,9 +75,10 @@ pub fn bump(c: &mut Connection, now: u64) -> Result<u64> {
 /// An agent has seen `epoch`. True if a start of the coordinator is missing in this database,
 /// which is recorded.
 pub fn heard(c: &mut Connection, epoch: u64, now: u64) -> Result<bool> {
-    let Ok(epoch) = i64::try_from(epoch) else {
+    if !plausible(epoch, now) {
         return Ok(false); // shown as refused
-    };
+    }
+    let epoch = epoch as i64;
     // One from before the list says nothing.
     let missing: bool = c.query_row(
         "SELECT coalesce(?1 > min(epoch), 0) AND NOT coalesce(max(epoch = ?1), 0) FROM epochs",
@@ -96,8 +104,8 @@ pub fn all_heard(c: &Connection) -> Result<()> {
 }
 
 /// The next start goes above `seen`, the highest epoch an agent refuses this coordinator for.
-pub fn take_over(c: &Connection, seen: u64) -> Result<()> {
-    if seen >= MAX {
+pub fn take_over(c: &Connection, seen: u64, now: u64) -> Result<()> {
+    if !plausible(seen, now) {
         bail!("{seen} is no epoch that a coordinator can have had");
     }
     let above = get(c, "epoch_above")?.unwrap_or(0);
@@ -130,7 +138,11 @@ mod tests {
             assert!(!heard(&mut c, known, 9).unwrap(), "{known}");
         }
         assert_eq!(restored(&c).unwrap(), None);
-        for missing in [501, 1_500, 3_000, i64::MAX as u64] {
+        for wrong in [1 << 62, i64::MAX as u64, u64::MAX] {
+            assert!(!heard(&mut c, wrong, 9).unwrap(), "{wrong}");
+        }
+        assert_eq!(restored(&c).unwrap(), None);
+        for missing in [501, 1_500, 3_000] {
             assert!(heard(&mut c, missing, 9).unwrap(), "{missing}");
         }
         assert_eq!(restored(&c).unwrap(), Some(9));
@@ -148,15 +160,15 @@ mod tests {
     fn an_operator_goes_above_what_agents_have_seen() {
         let mut c = test_connection();
         assert_eq!(bump(&mut c, 1_000).unwrap(), 1_000);
-        take_over(&c, 9_000).unwrap();
-        take_over(&c, 8_000).unwrap();
+        take_over(&c, 9_000, 1_000).unwrap();
+        take_over(&c, 8_000, 1_000).unwrap();
         assert_eq!(bump(&mut c, 2_000).unwrap(), 9_001);
         assert_eq!(bump(&mut c, 3_000).unwrap(), 9_002);
         // The start that had the 9000 is still missing here.
         assert!(heard(&mut c, 9_000, 9).unwrap());
-        assert!(take_over(&c, MAX).is_err() && take_over(&c, u64::MAX).is_err());
-        take_over(&c, MAX - 1).unwrap();
-        assert_eq!(bump(&mut c, 3_000).unwrap(), MAX);
-        assert_eq!(bump(&mut c, 3_000).unwrap(), MAX + 1);
+        for wrong in [1_001 + AHEAD_MS, 1 << 62, u64::MAX] {
+            assert!(take_over(&c, wrong, 1_000).is_err(), "{wrong}");
+        }
+        assert_eq!(bump(&mut c, 3_000).unwrap(), 9_003);
     }
 }

@@ -1,7 +1,8 @@
 //! `orbd status` (agents, orbs and what needs attention) and `orbd agent list`.
 
 use super::orbs::{OrbJson, fetch};
-use super::{CliError, Exit, admin_client, age, gib, gib_short, table, to_json};
+use super::{CliError, Exit, admin_client, age, gib, gib_short, table, to_json, utc};
+use crate::coordinator::epoch;
 use crate::model::unix_ms_now;
 use orbd_proto::control::v1 as pb;
 use serde::Serialize;
@@ -42,8 +43,10 @@ pub struct AgentJson {
     pub certificate_expires_unix_ms: u64,
     /// Set while it refuses this coordinator, having seen this higher epoch.
     pub refused_epoch: Option<u64>,
-    /// It has connected since the coordinator started.
+    /// It has connected since the coordinator started, and does not refuse it.
     pub heard: bool,
+    /// It has seen a start of the coordinator that the database does not know.
+    pub missing_start: bool,
 }
 
 impl AgentJson {
@@ -89,6 +92,7 @@ impl AgentJson {
             certificate_expires_unix_ms: a.certificate_expires_unix_ms,
             refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
             heard: a.heard,
+            missing_start: a.missing_start,
         }
     }
 }
@@ -196,7 +200,8 @@ Problem kinds (stable; `kind` in --json), worst first:
                       spawn fits now)
   orb_command_stuck   a command has been in flight for over 10 minutes
   database_restored   the coordinator's database was put back from a backup, and agents have
-                      not connected since
+                      not connected since. A backup from the coordinator's last run is not
+                      noticed: after putting any back, connect all agents first
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
@@ -397,6 +402,22 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     for a in agents.iter().filter(|a| a.state != "removed") {
         let id = a.agent_id.as_str();
         let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == id).collect();
+        if let Some(seen) = a.refused_epoch.filter(|e| !epoch::plausible(*e, now)) {
+            out.push(
+                Problem::new(
+                    Severity::Error,
+                    "agent_refuses",
+                    format!(
+                        "{id} refuses this coordinator for a higher epoch ({seen}) that no \
+                         coordinator's clock can have given: its own record is wrong"
+                    ),
+                )
+                .agent(id)
+                .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
+                .hint("`orbd agent take-over` leaves it out; README, \"Restored backups\", says how to correct it".into()),
+            );
+            continue;
+        }
         if let Some(seen) = a.refused_epoch {
             out.push(
                 Problem::new(
@@ -404,9 +425,10 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                     "agent_refuses",
                     format!(
                         "{id} refuses this coordinator, having seen one with a higher epoch \
-                         ({seen}): either another coordinator runs with a copy of this one's \
+                         ({}): either another coordinator runs with a copy of this one's \
                          state directory, or this database was put back from a backup and the \
-                         clock was ahead before"
+                         clock was ahead before",
+                        utc(seen)
                     ),
                 )
                 .agent(id)
@@ -690,24 +712,36 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
 
 /// What is wrong with the coordinator's database, if it is from a backup (noticed at `at`).
 fn restored(agents: &[AgentJson], at: u64, now: u64) -> Problem {
-    let missing: Vec<&str> = agents
-        .iter()
-        .filter(|a| a.state != "removed" && !a.heard)
-        .map(|a| a.agent_id.as_str())
-        .collect();
-    Problem::new(
-        Severity::Warning,
-        "database_restored",
-        format!(
-            "the coordinator's database was put back from a backup (noticed {} ago): it does not \
-             know what happened since, such as orbs that moved. Not connected since: {}",
-            age(now.saturating_sub(at)),
-            missing.join(", ")
-        ),
-    )
-    .hint(
+    let ids = |f: fn(&AgentJson) -> bool| -> Vec<&str> {
+        let these = agents.iter().filter(|a| a.state != "removed" && f(a));
+        these.map(|a| a.agent_id.as_str()).collect()
+    };
+    let says = ids(|a| a.missing_start);
+    let who = match says.as_slice() {
+        [] => "an agent knew".into(),
+        [one] => format!("{one} knows"),
+        all => format!("{} know", all.join(", ")),
+    };
+    let mut message = format!(
+        "{who} of a later start of the coordinator than its database does (noticed {} ago). \
+         Either the database was put back from a backup, and does not know what happened since, \
+         such as orbs that moved",
+        age(now.saturating_sub(at))
+    );
+    // Two do not make up the same.
+    if says.len() < 2 {
+        message += ", or that agent's own record is wrong";
+    }
+    if !ids(|a| a.refused_epoch.is_some()).is_empty() {
+        message += ", or another coordinator runs with a copy of the state directory";
+    }
+    let missing = ids(|a| !a.heard);
+    if !missing.is_empty() {
+        message += &format!(". Not connected since: {}", missing.join(", "));
+    }
+    Problem::new(Severity::Warning, "database_restored", message).hint(
         "connect every agent before using orbs that may have moved: each says what it has as it \
-         connects. One that is gone for good: `orbd agent remove`"
+         connects. Do not remove one instead: it may have the only copy of an orb"
             .into(),
     )
 }
@@ -936,6 +970,7 @@ mod tests {
             certificate_expires_unix_ms: 0,
             refused_epoch: None,
             heard: state == "connected",
+            missing_start: false,
         }
     }
 

@@ -18,7 +18,7 @@ use crate::secrets::{PermittedGuestEnv, SecretKey};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -104,6 +104,8 @@ pub enum OperatorJob {
     /// it whatever it is doing.
     Delete {
         min_asleep: Option<Duration>,
+        /// Also an orb that agents which cannot be asked may have.
+        give_up: bool,
     },
 }
 
@@ -126,6 +128,8 @@ pub struct Core {
     waker: Option<Waker>,
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
+    /// Orbs that agents list and this database does not know, as after a backup was put back.
+    pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
 }
@@ -174,6 +178,7 @@ impl Core {
             waker: None,
             moves: HashMap::new(),
             strays: HashMap::new(),
+            unknown_orbs: HashSet::new(),
             move_views: Default::default(),
             db,
             key,
@@ -1868,6 +1873,9 @@ impl Core {
                 self.complete(key, outcome, true).await?;
             }
             BackendEvent::ReconcileNeeded { key } => self.start_reconcile(key.operation_id),
+            BackendEvent::Removing { location, reply } => {
+                let _ = reply.send(self.said_to_be_on(&location).await?);
+            }
             BackendEvent::Removed { location } => {
                 // Its host will never run, or answer for, what it was sent: those commands
                 // end failed, the orbs as last recorded, so a spawn of one that never
@@ -2281,7 +2289,9 @@ impl Core {
                 "deleting orb asleep past the idle TTL"
             );
             metrics::counter!("orbd_idle_orbs_reclaimed_total").increment(1);
-            self.queue_job(&orb, ReqAction::Delete, now, None).await?;
+            let by = store::by_operator(orb.id);
+            self.queue_job(&orb, ReqAction::Delete, by, now, None)
+                .await?;
         }
         Ok(())
     }
@@ -2307,7 +2317,7 @@ impl Core {
     ) -> Result<()> {
         let now = unix_ms_now();
         let min_asleep = match job {
-            OperatorJob::Delete { min_asleep } => min_asleep,
+            OperatorJob::Delete { min_asleep, .. } => min_asleep,
             OperatorJob::Pause => None,
         };
         let cutoff = min_asleep.map(|m| now.saturating_sub(m.as_millis() as u64));
@@ -2315,7 +2325,13 @@ impl Core {
         // A forced delete also takes an orb whose earlier delete did not finish (it has a
         // tombstone but is not deleted): Amp's next spawn finishes only a delete of Amp's own
         // ([`DeleteLeft`]).
-        let force = matches!(job, OperatorJob::Delete { min_asleep: None });
+        let force = matches!(
+            job,
+            OperatorJob::Delete {
+                min_asleep: None,
+                ..
+            }
+        );
         let id = amp_orb_id.clone();
         let (orbs, idle) = self
             .db
@@ -2382,7 +2398,11 @@ impl Core {
                 _ => "pausing",
             }
         );
-        self.queue_job(&orb, action, now, Some(tx)).await
+        let by = match job {
+            OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
+            _ => store::by_operator(orb.id),
+        };
+        self.queue_job(&orb, action, by, now, Some(tx)).await
     }
 
     /// Every Amp endpoint an orb may belong to.
@@ -2404,6 +2424,7 @@ impl Core {
         &mut self,
         orb: &OrbRecord,
         action: ReqAction,
+        by: String,
         now: u64,
         tx: Option<EventTx>,
     ) -> Result<()> {
@@ -2414,7 +2435,7 @@ impl Core {
             amp_endpoint: orb.identity.amp_endpoint.clone(),
             amp_orb_id: orb.identity.amp_orb_id.clone(),
             action,
-            fingerprint: Some(store::by_operator(orb.id)),
+            fingerprint: Some(by),
             seq: 0,
             start_ms: due.start_ms,
             work_deadline_ms: due.work_ms,

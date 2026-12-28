@@ -1818,11 +1818,12 @@ impl Core {
             }
             // Only for an operator: by Amp's word alone no orb is given up that another agent
             // may have.
+            let give_up = head.fingerprint == Some(store::by_operator_giving_up(orb.id));
             if matches!(head.action, ReqAction::Delete)
-                && head.fingerprint == Some(store::by_operator(orb.id))
-                && let Some(peer) = self.delete_gone(&orb).await?
+                && (give_up || head.fingerprint == Some(store::by_operator(orb.id)))
+                && let Some(peer) = self.delete_gone(&orb, give_up).await?
             {
-                let what = format!("delete: the orb was on {peer}, which is gone; forgotten here");
+                let what = format!("delete: the orb went to {peer}; forgotten here");
                 return self
                     .finish_plain(head, Status::Succeeded, &what)
                     .await
@@ -2347,6 +2348,13 @@ mod tests {
             StableOrbState::DiskOnlyStopped { .. }
         ));
         revert(&mut c, id, false).unwrap();
+        // Until the source has said that it has it, the other copy may be the only one.
+        let ties = super::super::removal::ties(&c, &at("b"), &Default::default()).unwrap();
+        assert!(
+            ties.held[0].contains("may be the only one"),
+            "{:?}",
+            ties.held
+        );
         let back = store::get_orb(&c, o).unwrap().unwrap();
         assert_eq!(back.location, before.location);
         assert_eq!(back.observation.state, before.observation.state);

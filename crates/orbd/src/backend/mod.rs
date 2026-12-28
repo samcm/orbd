@@ -201,6 +201,12 @@ pub enum BackendEvent {
     Removed {
         location: Location,
     },
+    /// The host is about to be removed: which orbs it has, by what hosts have said, each with
+    /// its name (see `coordinator::removal`)?
+    Removing {
+        location: Location,
+        reply: tokio::sync::mpsc::UnboundedSender<Vec<(String, String)>>,
+    },
     /// A host's answer to a [`MoveOrder`](crate::model::MoveOrder), or what it still
     /// holds of a move as it connects.
     Move {

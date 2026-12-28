@@ -831,8 +831,10 @@ message AgentInfo {
   bool overflow = 17; // as in Hello
   // Set while it refuses this coordinator: the higher epoch it has seen.
   uint64 refused_epoch = 18;
-  // It has connected since this coordinator started.
+  // It has connected since this coordinator started, and does not refuse it.
   bool heard = 19;
+  // It says that it has seen a start of the coordinator that the database does not know.
+  bool missing_start = 20;
 }
 
 message ListAgentsResponse {
@@ -840,6 +842,8 @@ message ListAgentsResponse {
   // When agents were found to know of a later start of the coordinator than its database,
   // which was therefore put back from a backup; 0 once every agent has connected since.
   uint64 restored_unix_ms = 2;
+  // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
+  bool checks_removal = 3;
 }
 
 message TakeOverRequest {}
@@ -847,6 +851,8 @@ message TakeOverRequest {}
 message TakeOverResponse {
   // The agents that refused this coordinator; it goes above their epochs at its next start.
   repeated string agent_ids = 1;
+  // Those whose epoch no clock can have given: it was left out.
+  repeated string implausible_agent_ids = 2;
 }
 
 // Also served on the admin socket: the coordinator's orbs.
@@ -1052,6 +1058,9 @@ message DeleteOrbRequest {
   uint64 min_asleep_secs = 2;
   // Delete whatever the orb's state; min_asleep_secs is ignored.
   bool force = 3;
+  // With force, for an orb that its agent moved on to one that is gone: also while agents
+  // that may have it cannot be asked.
+  bool give_up = 4;
 }
 
 message DeleteOrbResponse {

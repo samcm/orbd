@@ -158,7 +158,13 @@ impl Orbs for OrbsService {
         let r = request.into_inner();
         let min_asleep = (!r.force).then(|| Duration::from_secs(r.min_asleep_secs));
         let message = self
-            .job(&r.amp_orb_id, OperatorJob::Delete { min_asleep })
+            .job(
+                &r.amp_orb_id,
+                OperatorJob::Delete {
+                    min_asleep,
+                    give_up: r.give_up,
+                },
+            )
             .await?;
         Ok(Response::new(pb::DeleteOrbResponse { message }))
     }

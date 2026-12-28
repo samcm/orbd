@@ -205,7 +205,7 @@ pub fn remove(
         true => Ties::default(),
         false => removal::ties(&tx, at, can)?,
     };
-    if !force && !ties.held.is_empty() {
+    if !force && (!ties.held.is_empty() || ties.unknown.is_some()) {
         return Ok(Removal::Refused(ties));
     }
     let agents = tx.execute(

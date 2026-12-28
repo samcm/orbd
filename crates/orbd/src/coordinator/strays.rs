@@ -44,7 +44,7 @@ pub(super) enum Reach {
     Away,
     /// Connected, with an orbd that knows no moves.
     Old,
-    /// It does not have the orb's runtime, so it can have got nothing of the orb.
+    /// Connected, without the orb's runtime: it has nothing of the orb, or listed it.
     Unfit,
     /// For good.
     Removed,
@@ -55,7 +55,7 @@ impl Reach {
         match (h.removed, h.connected, h.runs) {
             (true, ..) => Self::Removed,
             (_, true, _) if h.support.is_some() => Self::Here,
-            (_, _, Some(false)) => Self::Unfit,
+            (_, true, Some(false)) => Self::Unfit,
             (_, true, _) => Self::Old,
             _ => Self::Away,
         }
@@ -344,6 +344,26 @@ fn delete(location: &Location, o: &Order, held: &Answers) -> std::result::Result
     Ok(MoveStep::Release { leftover: Some(at) })
 }
 
+/// An orb that went to an agent which is gone.
+struct Gone {
+    peer: String,
+    /// Why it is not certain that nobody has it.
+    why_not: Vec<String>,
+    /// Those who can say.
+    ask: Vec<Location>,
+}
+
+impl Gone {
+    fn refusal(&self) -> String {
+        format!(
+            "it went to {}, which is not there any more, but {}. If none of them has it, or it \
+             does not matter, `orbd orb delete --force --give-up <orb>` lets its thread start over",
+            self.peer,
+            self.why_not.join(", and ")
+        )
+    }
+}
+
 /// Whether a move holds the orb, and whether a command for it is open.
 fn in_use(c: &mut rusqlite::Connection, id: OrbId) -> Result<(bool, bool)> {
     let busy = store::open_command(c, id)?.is_some();
@@ -366,39 +386,139 @@ impl Core {
         own.is_some_and(Held::is_lost)
     }
 
-    /// The agent the orb went to by its own agent's word, if that one is gone for good, or not
-    /// known here: then nobody can say more, and only a delete makes sense. Not while another
-    /// agent has something of it.
-    fn went_with(&self, orb: &OrbRecord) -> Option<String> {
+    /// Whether the agent that the orb went to, by its own agent's word, is gone, or not known
+    /// here: then only a delete makes sense. None while that one is only away, or another
+    /// agent has something of the orb.
+    fn went_with(&self, orb: &OrbRecord) -> Option<Gone> {
         let held = &self.strays.get(&orb.id)?.held;
         let own = held.get(&orb.location)?;
         let peer = peer_of(&orb.location, &own.peer)?;
-        let host = self
-            .backend_of(&peer)?
-            .move_host(&peer, &orb.spec.template.target);
+        let target = &orb.spec.template.target;
+        let backend = self.backend_of(&peer)?;
+        let host = backend.move_host(&peer, target);
         let elsewhere = held
             .iter()
             .any(|(at, h)| *at != orb.location && !h.is_lost() && h.holding != Holding::Released);
-        (own.checked
-            && own.holding == Holding::Released
-            && host.is_none_or(|h| h.removed)
-            && !elsewhere)
-            .then(|| name(&peer))
+        if !own.checked
+            || own.holding != Holding::Released
+            || host.as_ref().is_some_and(|h| !h.removed)
+            || elsewhere
+        {
+            return None;
+        }
+        let peer = name(&peer);
+        let mut why_not = Vec::new();
+        if host.is_none() {
+            why_not.push(format!(
+                "{peer} is not known in this database, so it may be alive, and run the orb"
+            ));
+        }
+        // It may have gone on from there.
+        let mut hosts = backend.move_hosts(target);
+        hosts.sort_by_key(|(at, _)| name(at));
+        let mut ask = Vec::new();
+        for (at, h) in hosts {
+            let answered = held.get(&at).is_some_and(|h| h.checked);
+            let reach = Reach::of(&h);
+            if at == orb.location || answered || matches!(reach, Reach::Removed | Reach::Unfit) {
+                continue;
+            }
+            why_not.push(match reach {
+                Reach::Here => format!("{} has not said yet whether it has it", name(&at)),
+                Reach::Old => format!(
+                    "{} runs an orbd too old to say whether it has it",
+                    name(&at)
+                ),
+                _ => format!("{} is not connected, and may have it", name(&at)),
+            });
+            if reach == Reach::Here {
+                ask.push(at);
+            }
+        }
+        Some(Gone { peer, why_not, ask })
     }
 
     /// An operator's delete of an orb that went to an agent which is gone: its own agent has
-    /// nothing to delete, and would refuse. Returns that agent.
-    pub(super) async fn delete_gone(&mut self, orb: &OrbRecord) -> Result<Option<String>> {
-        let Some(peer) = self.went_with(orb) else {
+    /// nothing to delete, and would refuse. Returns that agent. `give_up`: also if agents that
+    /// may have the orb cannot be asked.
+    pub(super) async fn delete_gone(
+        &mut self,
+        orb: &OrbRecord,
+        give_up: bool,
+    ) -> Result<Option<String>> {
+        let gone = self.went_with(orb);
+        let Some(g) = gone.filter(|g| give_up || g.why_not.is_empty()) else {
             return Ok(None);
         };
         let id = orb.id;
-        tracing::warn!(orb = %id, %peer, "an operator gives up an orb that went to an agent which is gone");
+        tracing::warn!(orb = %id, peer = %g.peer, not_certain = ?g.why_not, "an operator gives up an orb that went to an agent which is gone");
         self.db
             .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
             .await?;
         self.strays.remove(&id);
-        Ok(Some(peer))
+        Ok(Some(g.peer))
+    }
+
+    /// Orbs that `at` has by what agents have said, and not by this database: a line for each,
+    /// with the orb's name. Not a copy older than the orb its own agent confirms.
+    pub(super) async fn said_to_be_on(&self, at: &Location) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for (id, s) in &self.strays {
+            let id = *id;
+            let found = self
+                .db
+                .call(move |c| match store::get_orb(c, id)? {
+                    Some(o) => Ok(Some((o, moves::moves_of(c, id)?))),
+                    None => Ok(None),
+                })
+                .await?;
+            // Where a move here explains it, that is said of the move.
+            let Some((orb, _)) = found.filter(|(o, rows)| {
+                o.location != *at && !rows.iter().any(|m| m.source == *at || m.target == *at)
+            }) else {
+                continue;
+            };
+            let own = s.held.get(&orb.location);
+            let copy = s.held.get(at);
+            let here = name(&orb.location);
+            let what = match (copy, own) {
+                (Some(h), _)
+                    if matches!(
+                        h.holding,
+                        Holding::Orb | Holding::Fenced | Holding::Staged | Holding::Unclear
+                    ) =>
+                {
+                    let has = |o: &&Held| o.checked && o.holding == Holding::Orb;
+                    if own
+                        .filter(has)
+                        .is_some_and(|o| o.generation >= h.generation)
+                    {
+                        continue;
+                    }
+                    format!(
+                        "it {}, and {here} has not confirmed that it has it",
+                        h.says()
+                    )
+                }
+                (Some(h), _) if h.checked => continue,
+                (_, Some(o))
+                    if o.holding == Holding::Released
+                        && peer_of(&orb.location, &o.peer).as_ref() == Some(at) =>
+                {
+                    format!("{here} says that it moved the orb to this agent")
+                }
+                _ => continue,
+            };
+            let orb = orb.identity.amp_orb_id.to_string();
+            let line = format!("{what}; `orbd orb locate {orb} --on <agent>` settles where it is");
+            out.push((orb, line));
+        }
+        for (_, id) in self.unknown_orbs.iter().filter(|(l, _)| l == at) {
+            let line = "it has this orb, which is not known in this database".to_owned();
+            out.push((id.to_string(), line));
+        }
+        out.sort();
+        Ok(out)
     }
 
     fn reach(&self, at: &Location, orb: &OrbRecord) -> Reach {
@@ -519,7 +639,16 @@ impl Core {
                 None => Ok(None),
             })
             .await?;
+        let none = matches!(
+            state.last_known(),
+            StableOrbState::Deleted | StableOrbState::Uncreated
+        );
         let Some((rec, rows)) = known else {
+            let key = (at.clone(), orb);
+            match none {
+                true => self.unknown_orbs.remove(&key),
+                false => self.unknown_orbs.insert(key),
+            };
             return Ok(());
         };
         let h = Held {
@@ -530,10 +659,6 @@ impl Core {
         if rec.location == *at {
             return self.catch_up(&rec, &h).await;
         }
-        let none = matches!(
-            state.last_known(),
-            StableOrbState::Deleted | StableOrbState::Uncreated
-        );
         // What it holds for a move it says itself, more exactly.
         if !none && !rows.iter().any(|m| m.source == *at || m.target == *at) {
             let s = self.strays.entry(orb).or_default();
@@ -562,8 +687,13 @@ impl Core {
         let exists = store::has_disk(&orb);
         let own = s.held.get(&orb.location);
         let mut problem = own.and_then(|h| doubt(&orb.location, h, &rows, exists));
-        if let (Some(why), Some(_)) = (&mut problem, self.went_with(&orb)) {
-            why.push_str(NOBODY);
+        let gone = self.went_with(&orb);
+        if let Some(why) = &mut problem {
+            match &gone {
+                Some(g) if g.why_not.is_empty() => why.push_str(NOBODY),
+                Some(g) => *why = format!("{why}; {}", g.refusal()),
+                None => {}
+            }
         }
         let checked = own.is_some_and(|h| h.checked && !h.may_change());
         let certain = own.filter(|h| h.checked && h.has_orb()).is_some() && problem.is_none();
@@ -600,6 +730,7 @@ impl Core {
                 .cloned();
             ask |= discard.is_none() && !parts.is_empty() && !held_up && !checked;
         }
+        let others = gone.map(|g| g.ask).unwrap_or_default();
         let s = self.strays.get_mut(&id).expect("checked above");
         s.problem = problem;
         s.ask &= !checked;
@@ -614,6 +745,10 @@ impl Core {
             if due && self.reach(&orb.location, &orb) == Reach::Here {
                 let at = orb.location.clone();
                 self.tell(&orb, &at, MoveId::generate(), MoveStep::Query);
+            }
+        } else if !others.is_empty() {
+            for at in others.iter().filter(|_| due) {
+                self.tell(&orb, at, MoveId::generate(), MoveStep::Query);
             }
         } else if let Some(s) = self.strays.get(&id) {
             let over = |h: &Held| {
@@ -1063,7 +1198,7 @@ mod tests {
             (host(true, Some(true), true), Reach::Here),
             (host(true, Some(true), false), Reach::Old),
             (host(true, Some(false), false), Reach::Unfit),
-            (host(false, Some(false), false), Reach::Unfit),
+            (host(false, Some(false), false), Reach::Away),
             (host(false, Some(true), true), Reach::Away),
             (host(false, None, false), Reach::Away),
         ] {
