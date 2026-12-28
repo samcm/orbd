@@ -273,10 +273,10 @@ fn delete(location: &Location, o: &Order, held: &Answers) -> std::result::Result
     let Some(own) = held.get(location).filter(|h| h.checked) else {
         return Err(format!("{at} does not say whether it has the orb"));
     };
-    let copy = held.get(&o.at);
-    if !matches!(own.holding, Holding::Orb | Holding::Deleted)
-        || copy.is_some_and(|c| c.generation > own.generation)
-    {
+    let Some(copy) = held.get(&o.at).filter(|h| h.checked) else {
+        return Err(format!("{from} does not say what it has"));
+    };
+    if !matches!(own.holding, Holding::Orb | Holding::Deleted) || copy.generation > own.generation {
         return Err(format!(
             "{at} does not say that it has the orb, at least as recent as the copy: that may be \
              the only copy of its data"
@@ -284,11 +284,9 @@ fn delete(location: &Location, o: &Order, held: &Answers) -> std::result::Result
     }
     // The one names the other, which says that it took the orb by that move.
     let left = o.moved
-        || copy.is_some_and(|c| {
-            matches!(c.holding, Holding::Fenced | Holding::Released)
-                && peer_of(location, &c.peer).as_ref() == Some(location)
-                && own.took
-        });
+        || (matches!(copy.holding, Holding::Fenced | Holding::Released)
+            && peer_of(location, &copy.peer).as_ref() == Some(location)
+            && own.took);
     if !left && !o.force {
         return Err(format!(
             "nothing shows that the orb left {from}: this may be the only copy of its data. If \
@@ -317,7 +315,7 @@ impl Core {
             .strays
             .get(&orb.id)
             .and_then(|s| s.held.get(&orb.location));
-        own.is_some_and(|h| h.checked && h.holding == Holding::Nothing)
+        own.is_some_and(|h| h.holding == Holding::Nothing)
     }
 
     fn reach(&self, at: &Location, orb: &OrbRecord) -> Reach {
@@ -341,6 +339,11 @@ impl Core {
                 if (ordered && said_why) || (asked && !said_why) {
                     s.answer(Err(format!("{}: {}", name(&from), f.message)));
                 }
+            }
+            // Asked again, but not at once: it may be in the middle of a delete.
+            (Ok(_), Some(h)) if h.holding == Holding::Unclear => {
+                (s.sent, s.wait) = (Some(Instant::now()), (s.wait * 2).min(RESEND_MAX));
+                s.held.insert(from.clone(), h);
             }
             (Ok(_), held) => {
                 (s.sent, s.wait) = (None, RESEND);
@@ -456,7 +459,6 @@ impl Core {
         let exists = store::has_disk(&orb);
         let own = s.held.get(&orb.location);
         let problem = own.and_then(|h| doubt(&orb.location, h, &rows, exists));
-        // Unclear may be in the middle of a delete: asked again.
         let checked = own.is_some_and(|h| h.checked && h.holding != Holding::Unclear);
         let certain = own.filter(|h| h.checked && h.has_orb()).is_some() && problem.is_none();
         let changed = s.problem != problem;
@@ -742,10 +744,12 @@ impl Core {
             h.checked = false;
         }
         // About the move the copy says it is there by, if any: did the orb arrive by that?
+        // Not one with a row here: its answers go to that.
         let query = s
             .held
             .get(&at)
             .and_then(|h| h.move_id)
+            .filter(|id| rows.iter().all(|m| m.id != *id))
             .unwrap_or_else(MoveId::generate);
         s.sent = None;
         let ask: Vec<Location> = hosts
@@ -803,4 +807,142 @@ fn own_counts(h: Option<&Held>) -> bool {
             Holding::Orb | Holding::Deleted | Holding::Nothing
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Holding::*;
+
+    fn at(agent: &str) -> Location {
+        Location::Fleet {
+            backend_id: BackendId::new("fleet"),
+            agent_id: AgentId::new(agent),
+        }
+    }
+
+    /// What an agent says having looked, after `generation` commands.
+    fn has(holding: Holding, generation: u64, peer: &str) -> Held {
+        Held {
+            generation,
+            peer: peer.into(),
+            checked: true,
+            ..Held::new(holding)
+        }
+    }
+
+    fn order(on: &str, force: bool, hosts: &[(&str, Reach)]) -> Order {
+        Order {
+            at: at(on),
+            wish: Wish::Locate,
+            force,
+            moved: false,
+            since: Instant::now(),
+            hosts: hosts.iter().map(|(a, r)| (at(a), *r)).collect(),
+            sent: false,
+            said: String::new(),
+            reply: tokio::sync::oneshot::channel().0,
+        }
+    }
+
+    fn answers(all: &[(&str, Held)]) -> Answers {
+        all.iter().map(|(a, h)| (at(a), h.clone())).collect()
+    }
+
+    #[test]
+    fn only_what_the_orbs_agent_lacks_is_a_doubt() {
+        let of = |h, exists| doubt(&at("a"), &has(h, 5, "b"), &[], exists).is_some();
+        for fine in [Orb, Deleted] {
+            assert!(!of(fine, true));
+        }
+        for bad in [Fenced, Released, Partial, Staged, Unclear, Nothing] {
+            assert!(of(bad, true), "{bad:?}");
+        }
+        assert!(!of(Nothing, false), "never started");
+        let why = doubt(&at("a"), &has(Released, 5, "b"), &[], true).unwrap();
+        for part in ["a moved the orb to b", "orbd orb locate"] {
+            assert!(why.contains(part), "{why}");
+        }
+    }
+
+    /// Where the orb is said to be must have it; what may be lost by that takes --force, and
+    /// nothing makes two agents run it.
+    #[test]
+    fn an_orb_is_located_with_care() {
+        let all = [("a", Reach::Here), ("b", Reach::Here)];
+        let try_it = |force, hosts: &[(&str, Reach)], said: &[(&str, Held)]| {
+            locate(&at("a"), 5, &order("b", force, hosts), &answers(said))
+        };
+        let gone = ("a", has(Released, 5, "b"));
+        let said = try_it(false, &all, &[gone.clone(), ("b", has(Orb, 9, "a"))]).unwrap();
+        assert!(said.contains("a moved the orb to b") && said.contains("b has the orb"));
+        for h in [Fenced, Staged] {
+            assert!(try_it(false, &all, &[gone.clone(), ("b", has(h, 5, "a"))]).is_ok());
+        }
+        // Whatever is forced: it has nothing, was not looked at, or cannot be used.
+        let mut unchecked = has(Orb, 9, "a");
+        unchecked.checked = false;
+        for h in [
+            has(Nothing, 0, ""),
+            has(Partial, 5, "a"),
+            has(Unclear, 5, "a"),
+            has(Released, 5, "a"),
+            has(Orb, u64::MAX, "a"),
+            unchecked,
+        ] {
+            assert!(try_it(true, &all, &[gone.clone(), ("b", h)]).is_err());
+        }
+        let b = ("b", has(Orb, 5, "a"));
+        let mut runs = has(Orb, 4, "");
+        runs.state = Some(OrbState::known(StableOrbState::Running));
+        let e = try_it(true, &all, &[("a", runs), b.clone()]).unwrap_err();
+        assert!(e.contains("a runs the orb now"), "{e}");
+        // Only by force.
+        let away = [("a", Reach::Away), ("b", Reach::Here)];
+        let removed = [("a", Reach::Removed), ("b", Reach::Here)];
+        for (hosts, said, why) in [
+            (
+                &all,
+                vec![("a", has(Fenced, 6, "b")), b.clone()],
+                "a newer copy",
+            ),
+            (&all, vec![("a", has(Orb, 5, "")), b.clone()], "as recorded"),
+            (&all, vec![b.clone()], "cannot be asked"),
+            (&away, vec![b.clone()], "cannot be asked"),
+            (&removed, vec![b.clone()], "cannot be asked"),
+        ] {
+            let e = try_it(false, hosts, &said).unwrap_err();
+            assert!(e.contains(why) && e.contains("--force"), "{e}");
+            assert!(try_it(true, hosts, &said).is_ok());
+        }
+    }
+
+    /// A copy goes only once the orb's agent has said that it has the orb, no older than it.
+    #[test]
+    fn a_copy_is_deleted_with_care() {
+        let try_it = |force, moved, own: Held, copy: Held| {
+            let mut o = order("b", force, &[]);
+            o.moved = moved;
+            delete(&at("a"), &o, &answers(&[("a", own), ("b", copy)]))
+        };
+        let own = has(Orb, 5, "");
+        assert!(try_it(false, false, own.clone(), has(Orb, 5, "")).is_err());
+        assert!(try_it(true, false, own.clone(), has(Orb, 5, "")).is_ok());
+        assert!(try_it(false, true, own.clone(), has(Orb, 5, "")).is_ok());
+        // The two name each other and the move.
+        let mut took = own.clone();
+        took.took = true;
+        assert!(try_it(false, false, took.clone(), has(Fenced, 5, "a")).is_ok());
+        assert!(try_it(false, false, took, has(Fenced, 5, "c")).is_err());
+        assert!(try_it(false, false, own.clone(), has(Fenced, 5, "a")).is_err());
+        // Never, whatever is forced.
+        let mut unchecked = own.clone();
+        unchecked.checked = false;
+        assert!(try_it(true, true, own.clone(), has(Orb, 6, "")).is_err());
+        assert!(try_it(true, true, own, unchecked.clone()).is_err());
+        assert!(try_it(true, true, unchecked, has(Orb, 5, "")).is_err());
+        for h in [Fenced, Released, Partial, Staged, Unclear, Nothing] {
+            assert!(try_it(true, true, has(h, 5, ""), has(Orb, 5, "")).is_err());
+        }
+    }
 }

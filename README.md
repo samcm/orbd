@@ -355,7 +355,7 @@ To see what needs attention, run on the coordinator (e.g. `docker exec orbd orbd
   `T-<uuid>`): whether it would wake now, its failures since its last success, its latest
   commands and Amp requests, and next steps.
 
-These, `orbd agent list` and `orbd orb pause|move|delete|delete-copy` (which take an Amp id or thread id,
+These, `orbd agent list` and `orbd orb pause|move|delete|locate|delete-copy` (which take an Amp id or thread id,
 never a prefix) take `--json` for one JSON object on stdout, for scripts and coding
 agents: fields are only added, and errors go to stderr as one JSON object. They exit 1
 when a pause, move or delete ran and failed or its outcome is unknown, 2 for bad arguments, 3
@@ -481,7 +481,8 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   move orbs. It is refused, with nothing changed, for a running orb (pause it first), one
   that is faulted, being deleted or has a job, and when the other agent is away, short of
   disk, too small for the orb, or does not allow its image or egress policy.
-- The disk always moves (an archived one as it is). The memory checkpoint moves only to an
+- The disk always moves (an archived one as it is, but the other agent must have room for all
+  of the disk). The memory checkpoint moves only to an
   agent that can restore it: the same Firecracker, host kernel release, CPU model, stepping,
   microcode and flags, and the same state and run directories. To any other, the orb's processes would be lost: the move is
   refused, saying so, unless you pass `--lose-processes`. A sleep held in RAM is written to
@@ -504,34 +505,44 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   `orbd status` lists those that are stuck.
 - `orbd orb move <amp orb id> --cancel` gives a move up. One that is committed goes back only
   after the new agent has confirmed that it threw its copy away, and no longer once the orb
-  is there.
+  is there. While that agent is away, or keeps failing, `--old-copy` as well goes back without
+  asking it; should the orb have run there, that work is lost.
 - An orb whose memory checkpoint may hold file writes that its disk lacks does not move
   without it, `--lose-processes` or not: let it wake and sleep again first.
 
-If the agent an orb moved to is removed before the old one deleted its copy, the orb goes
-back to that copy, unless it was used since the move: then the copy is kept, the orb gets no
+The old agent deletes its copy once the new one has looked at its files and said that it has
+the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was
+used since the move or the coordinator restarted: then the copy is kept, the orb gets no
 commands, and `orbd orb move <amp orb id> --cancel --old-copy` goes back to it, without what
 the orb did since.
 
 **Trust.** A move trusts the old agent with what is in the orb, and the new one with the
 orb's secrets. An agent checks everything it receives (names, sizes, the recipe, the egress
-policy, and before a restored VM runs that its devices are those orbd gives it), but memory
-from a hostile agent could carry a CPU state that has virtualisation exposed to the orb.
-`ORBD_MOVE_MEMORY=refuse` on an agent takes no memory from others (their orbs move there
-only with `--lose-processes`), or `nested=0` for the host's KVM module, closes that.
+policy, and before a restored VM runs that its devices are those orbd gives it). But
+Firecracker reads a memory checkpoint's state file before that last check, and the CPU state in
+it could have virtualisation exposed to the orb. `ORBD_MOVE_MEMORY=refuse` on an agent closes
+that: it takes no memory from others, and their orbs move there only with `--lose-processes`.
+(`nested=0` for the host's KVM module closes the second part alone.) A hostile old agent can
+keep its copy of an orb whatever it answers, and a hostile new one can destroy the orb. An
+agent cannot get an orb that was not moved to it by saying that it has it.
 
-**Backups.** What an orb did is only on its agent, so these are about orbd's own databases:
+**Backups.** What an orb did is only on its agent, so these are about orbd's own databases. If
+the coordinator's or an agent's was put back from a backup, what they say of an orb may no
+longer fit. orbd then does not guess: the orb gets no commands, nothing is deleted, and
+`orbd status` says what its agent said.
 
-- *The coordinator's database* may be put back from a backup from before a move. Agents tell
-  it what they gave away and took, and it follows an orb to where it is. Until the agent the
-  orb went to is connected, the orb gets no commands and `orbd status` says which agent is
-  missing. Start all agents before you use the orbs. Orbs created after the backup are not
-  known to it, and stay on their agents.
-- *An agent* must not be put back to before its orbs last ran: that loses their work. One put
-  back to before an orb moved away has a copy of it again. orbd does not run it and does not
-  delete it; `orbd status` shows it, and `orbd orb delete-copy <amp orb id> --on <agent>`
-  deletes it once the orb's own agent confirms that it has the orb.
-- Do not put both back to before the same move.
+- `orbd orb locate <amp orb id> --on <agent>` settles it. It asks every agent, prints what each
+  has of the orb, with the number of the last command it took and when it was last used, and
+  makes that agent's the orb. It wants `--force` when another agent has a newer copy or cannot
+  be asked, and refuses while another agent runs the orb. Start all agents first.
+- Other copies stay, unused; `orbd status` shows them. `orbd orb delete-copy <amp orb id> --on
+  <agent>` deletes one once the orb's own agent confirms that it has the orb, at least as
+  recent. It wants `--force` unless the two agents or the coordinator know of the move by which
+  the orb left there: that may be the only copy.
+- An orb whose agent has nothing of it any more is not started on an empty disk. If no other
+  agent has it, `orbd orb delete --force` lets its thread start over.
+- An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
+  after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`
   and `orbd orb list` show none) and delete copies. An older agent does not know which copies
   it set aside.

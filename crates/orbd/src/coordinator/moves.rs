@@ -731,6 +731,20 @@ impl Core {
             (Phase::Committed, MoveStepKind::Activate, Err(f))
                 if at_target && f.code == FailureCode::OrbDeleted =>
             {
+                // It staged the orb before the commit: if it knows nothing of that, its records
+                // are not from then, and the orb may have been used there since.
+                let knows = r.held.as_ref().is_some_and(|h| h.move_id == Some(m.id));
+                if recovered && !knows {
+                    if let Some(l) = self.moves.get_mut(&m.id) {
+                        l.problem = Some(format!(
+                            "{} has no record of the orb or its move; `orbd orb move <orb> \
+                             --cancel --old-copy` goes back to the copy on {}",
+                            name(&m.target),
+                            name(&m.source)
+                        ));
+                    }
+                    return Ok(());
+                }
                 // It may be left with part of a copy, which goes too.
                 if let Some(h) = r.held.filter(|h| h.holding == Holding::Partial) {
                     self.note_stray(orb.id, &m.target, m.id, h.peer);
@@ -1595,7 +1609,11 @@ impl Core {
             return Ok(Some(Step::Finished));
         }
         let host = self.move_host(waits_for, &orb);
+        let problem = self.moves.get(&id).and_then(|l| l.problem.clone());
         if host.connected && host.support.is_some() {
+            if let Some(why) = problem {
+                return self.refuse_moving(head, &orb, why).await.map(Some);
+            }
             // It waits for one answer: asked for at once, and often.
             if let Some(l) = self.moves.get_mut(&id)
                 && !l.urgent

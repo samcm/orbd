@@ -305,6 +305,9 @@ impl World {
         self.quiet();
         let mut j = self.job("spawn");
         self.check("spawn after everything is back");
+        if j.code != 0 {
+            j = self.job("spawn"); // the first may only find out that the orb is not there
+        }
         // After a restored database: an operator, who sees which copy is the newest, says so.
         if j.code != 0 && j.stderr.contains("orbd orb locate") {
             let on = AGENTS.into_iter().find(|a| self.has_all(a));
