@@ -41,6 +41,23 @@ CREATE TABLE IF NOT EXISTS moves (
     -- The orb's last command at the commit: more since, and it was used at the target.
     generation INTEGER
 );
+-- Orbs that ran when they were to be moved, until they run again (`super::running`). An older
+-- orbd leaves the table alone, so nothing refers to other tables.
+CREATE TABLE IF NOT EXISTS running_moves (
+    orb_id TEXT PRIMARY KEY,
+    phase TEXT NOT NULL CHECK (phase IN ('pausing', 'moving', 'waking')),
+    backend_id TEXT NOT NULL,
+    -- Room to run the orb is kept in both.
+    from_pool TEXT NOT NULL,
+    to_pool TEXT NOT NULL,
+    vcpus INTEGER NOT NULL,
+    memory_bytes INTEGER NOT NULL,
+    disk_bytes INTEGER NOT NULL,
+    -- The invocation id of its last job of this move's.
+    job TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    phase_ms INTEGER NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

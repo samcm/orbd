@@ -190,7 +190,11 @@ impl Orbs for OrbsService {
         self.ask(|reply| Msg::MoveOrb {
             amp_orb_id,
             to: crate::model::AgentId::new(r.to_agent),
-            lose_processes: r.lose_processes,
+            how: super::moves::How {
+                lose_processes: r.lose_processes,
+                running: r.running,
+                paused: false,
+            },
             reply,
         })
         .await

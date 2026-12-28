@@ -7,6 +7,7 @@
 use super::recovery::{
     backup, delete_copy, delete_files, files_of, locate, problems, restore, running,
 };
+use super::running::unfinished;
 use super::*;
 
 struct Random(u64);
@@ -57,7 +58,7 @@ const CRASHES: [&str; 14] = [
     "agent::move::activated=50%return",
     "fake::publish_import=50%return(broken)",
 ];
-const COORDINATOR_CRASHES: [&str; 8] = [
+const COORDINATOR_CRASHES: [&str; 11] = [
     "",
     "",
     "",
@@ -66,6 +67,9 @@ const COORDINATOR_CRASHES: [&str; 8] = [
     "coordinator::move::committed=30%return",
     "coordinator::move::activated=30%return",
     "coordinator::move::ending=30%return",
+    "coordinator::running::paused=30%return",
+    "coordinator::running::waking=30%return",
+    "coordinator::running::queued=30%return",
 ];
 
 impl World {
@@ -153,13 +157,15 @@ impl World {
                 self.job("pause");
                 return self.check("pause");
             }
-            // Mostly paused before, to the other agent, and left alone for a while.
+            // Mostly paused before, or as it is, to the other agent, and left alone for a while.
             6..=10 => {
-                if self.r.below(5) > 0 {
+                let as_it_is = self.r.below(3) == 0;
+                if !as_it_is && self.r.below(5) > 0 {
                     self.job("pause");
                 }
                 let to = if self.has_all(A) { B } else { A };
-                let job = move_bg(&self.c, to);
+                let how: &[&str] = if as_it_is { &["--running"] } else { &[] };
+                let job = move_bg_with(&self.c, to, how);
                 let ms = self.r.of(&[0, 100, 300, 1000, 3000]);
                 let until = std::time::Instant::now() + Duration::from_millis(ms);
                 while !job.is_finished() && std::time::Instant::now() < until {
@@ -168,14 +174,14 @@ impl World {
                 if job.is_finished() {
                     let j = job.join().unwrap();
                     format!(
-                        "move to {to}: {} {}{}",
+                        "move to {to} {how:?}: {} {}{}",
                         j.code,
                         j.stdout.trim(),
                         j.stderr.trim()
                     )
                 } else {
                     self.moves.push(job);
-                    format!("move to {to}, {ms} ms")
+                    format!("move to {to} {how:?}, {ms} ms")
                 }
             }
             11 => {
@@ -231,8 +237,12 @@ impl World {
         self.write();
     }
 
-    /// The orb, if it runs, does some work.
+    /// The orb, if it runs, does some work. Not while it may be put to sleep: a real one could
+    /// not write then, this test could.
     fn write(&mut self) {
+        if unfinished(&self.c) > 0 || !self.moves.iter().all(|m| m.is_finished()) {
+            return;
+        }
         if let [on] = running(&self.c, self.id)[..] {
             self.written += 1;
             let p = payload_file(&state_dir(&self.c, on), self.id);
@@ -399,7 +409,10 @@ impl World {
     /// One of the agents is removed for good somewhere in a move. The orb is never said to be
     /// where it is not, and what the other one has can still be had.
     fn remove_one(&mut self) {
-        self.job("pause");
+        let runs = self.r.below(3) == 0;
+        if !runs {
+            self.job("pause");
+        }
         let from = agent_of(&self.c);
         let source = AGENTS.iter().position(|a| *a == from).unwrap();
         let (at_source, at_target) = self.r.of(&HOLDS);
@@ -411,7 +424,8 @@ impl World {
             );
         }
         self.c.wait_connected(2);
-        let job = move_bg(&self.c, AGENTS[1 - source]);
+        let how: &[&str] = if runs { &["--running"] } else { &[] };
+        let job = move_bg_with(&self.c, AGENTS[1 - source], how);
         let ms = self.r.of(&[0, 100, 300, 600, 1000, 2000, 3500]);
         std::thread::sleep(Duration::from_millis(ms));
         let (gone, left) = match self.r.below(3) {
@@ -437,13 +451,15 @@ impl World {
             j = self.c.admin(&["agent", "remove", AGENTS[gone], "--force"]);
         }
         self.log.push(format!(
-            "{from} with {at_source}, the other with {at_target}, {ms} ms: remove {} in {phases:?}, by force: {by_force}, restarted: {restarted}: {} {}",
+            "runs: {runs}, {from} with {at_source}, the other with {at_target}, {ms} ms: remove {} in {phases:?}, by force: {by_force}, restarted: {restarted}: {} {}",
             AGENTS[gone],
             j.code,
             j.stderr.trim()
         ));
         assert_eq!(j.code, 0, "{}", self.log.join("\n"));
         self.c.kill_agent(AGENTS[gone]);
+        // Removed by force is for a host that is gone, and what ran there with it.
+        stopped(&self.c, AGENTS[gone], self.id);
         let _ = job.join().unwrap();
         self.c.kill_agent(AGENTS[left]);
         self.c.start_agent(AGENTS[left], "");

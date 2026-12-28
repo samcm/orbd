@@ -70,11 +70,11 @@ pub enum Msg {
         job: OperatorJob,
         tx: EventTx,
     },
-    /// `orbd orb move`: moves a stopped orb to another agent (see `super::moves`).
+    /// `orbd orb move`: moves an orb to another agent (see `super::moves`).
     MoveOrb {
         amp_orb_id: AmpOrbId,
         to: AgentId,
-        lose_processes: bool,
+        how: super::moves::How,
         reply: super::moves::MoveReply,
     },
     /// `orbd orb move --cancel`.
@@ -127,6 +127,7 @@ pub struct Core {
     ticks: u64,
     waker: Option<Waker>,
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
+    pub(super) running: HashMap<OrbId, super::running::Running>,
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
@@ -177,6 +178,7 @@ impl Core {
         Self {
             waker: None,
             moves: HashMap::new(),
+            running: HashMap::new(),
             strays: HashMap::new(),
             unknown_orbs: HashSet::new(),
             move_views: Default::default(),
@@ -214,6 +216,7 @@ impl Core {
             }
         }
         self.recover_moves().await?;
+        self.recover_running().await?;
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
             self.evaluate(&ep, &orb).await;
         }
@@ -276,11 +279,11 @@ impl Core {
             Msg::MoveOrb {
                 amp_orb_id,
                 to,
-                lose_processes,
+                how,
                 reply,
             } => {
                 // An error drops `reply`, which its caller sees.
-                if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
+                if let Err(err) = self.start_move(amp_orb_id, to, how, reply).await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
                 }
             }
@@ -489,6 +492,11 @@ impl Core {
 
     /// Best-effort delivery to a connected client. Disconnected clients are dropped;
     /// accepted work never depends on them.
+    /// The hosts are being put to sleep.
+    pub(super) fn hosts_held(&self) -> bool {
+        self.waker.as_ref().is_some_and(|w| w.holding())
+    }
+
     pub(super) fn send_event(&mut self, inv: InvocationId, ev: pb::DispatchEvent) {
         if let Some(tx) = self.subs.get(&inv)
             && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Ok(ev))
@@ -706,8 +714,25 @@ impl Core {
                 // A requested project snapshot still has to be published, so only a
                 // plain pause of a stopped orb is a no-op.
                 if snapshot_id.is_none() && state.is_some_and(stopped) {
+                    // It is asleep to be moved: whoever pauses it wants it to stay so.
+                    if let Some(id) = orb.as_ref().map(|o| o.id) {
+                        self.let_sleep(id, head.invocation_id).await?;
+                    }
                     return self
                         .finish_plain(head, Status::Succeeded, "pause: orb is already stopped")
+                        .await;
+                }
+            }
+            ReqAction::Resume => {
+                let asleep = matches!(
+                    state,
+                    Some(OrbState::Known {
+                        state: StableOrbState::Sleeping { .. }
+                    })
+                );
+                if !asleep || tomb {
+                    return self
+                        .finish_plain(head, Status::Succeeded, "resume: orb is not asleep")
                         .await;
                 }
             }
@@ -1208,6 +1233,7 @@ impl Core {
         };
         plan.action = match &head.action {
             ReqAction::Spawn { .. } => Action::Spawn,
+            ReqAction::Resume => Action::Resume,
             ReqAction::Pause { snapshot_id } => Action::Pause {
                 publish_snapshot: snapshot_id
                     .as_deref()
@@ -1256,7 +1282,7 @@ impl Core {
                 };
                 // An orb with restricted egress never starts where it would run open
                 // (e.g. its agent was downgraded); its agent refuses it as well.
-                if matches!(head.action, ReqAction::Spawn { .. })
+                if head.action.starts()
                     && template.requirements.egress.is_some()
                     && cand.capabilities.egress_policy != crate::model::Support::Supported
                 {
@@ -1266,7 +1292,7 @@ impl Core {
                          has (egress)",
                     )));
                 }
-                if matches!(head.action, ReqAction::Spawn { .. }) {
+                if head.action.starts() {
                     let demand = self.demand(template);
                     // A running orb already holds its reservation; re-spawning it (a
                     // bootstrap retry) needs nothing new.
@@ -2012,6 +2038,7 @@ impl Core {
                     self.ack(&orb.location, key);
                 }
                 self.evaluate(&ep, &aid).await;
+                self.drive_running(orb.id).await;
                 return Ok(());
             }
         };
@@ -2242,7 +2269,7 @@ impl Core {
             let running = pools
                 .iter()
                 .any(|(pool, u)| pool.starts_with(&fleet) && u.running > 0);
-            w.tick(fleet_jobs || running);
+            w.tick(fleet_jobs || running || !self.running.is_empty());
         }
         metrics::gauge!("orbd_queue_depth").set(queued as f64);
         metrics::gauge!("orbd_active_commands").set(active as f64);
@@ -2290,7 +2317,8 @@ impl Core {
             );
             metrics::counter!("orbd_idle_orbs_reclaimed_total").increment(1);
             let by = store::by_operator(orb.id);
-            self.queue_job(&orb, ReqAction::Delete, by, now, None)
+            let inv = InvocationId::generate();
+            self.queue_job(inv, &orb, ReqAction::Delete, by, now, None)
                 .await?;
         }
         Ok(())
@@ -2402,7 +2430,8 @@ impl Core {
             OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
             _ => store::by_operator(orb.id),
         };
-        self.queue_job(&orb, action, by, now, Some(tx)).await
+        let inv = InvocationId::generate();
+        self.queue_job(inv, &orb, action, by, now, Some(tx)).await
     }
 
     /// Every Amp endpoint an orb may belong to.
@@ -2417,11 +2446,12 @@ impl Core {
         endpoints
     }
 
-    /// Queues a pause or delete request for `orb`, and only for this incarnation of it
+    /// Queues a request that is not Amp's for `orb`, and only for this incarnation of it
     /// ([`store::by_operator`]), and starts it if the orb is free. With `tx`, the caller
     /// follows it like a dispatch.
-    async fn queue_job(
+    pub(super) async fn queue_job(
         &mut self,
+        inv: InvocationId,
         orb: &OrbRecord,
         action: ReqAction,
         by: String,
@@ -2430,7 +2460,7 @@ impl Core {
     ) -> Result<()> {
         let due = Deadlines::from_start(action.budget(), now);
         let req = Req {
-            invocation_id: InvocationId::generate(),
+            invocation_id: inv,
             offering_id: orb.offering_id.clone(),
             amp_endpoint: orb.identity.amp_endpoint.clone(),
             amp_orb_id: orb.identity.amp_orb_id.clone(),
@@ -2445,7 +2475,6 @@ impl Core {
             operation_id: None,
             result: None,
         };
-        let inv = req.invocation_id;
         self.db
             .call(move |c| store::insert_request(c, &req, None))
             .await?;
@@ -2902,7 +2931,7 @@ fn refused_for_good(u: &store::Unstarted) -> Option<String> {
     }
 }
 
-fn describe(short: &[(FailureCode, String)]) -> String {
+pub(super) fn describe(short: &[(FailureCode, String)]) -> String {
     short
         .iter()
         .map(|(_, s)| s.as_str())

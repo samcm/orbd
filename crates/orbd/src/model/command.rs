@@ -41,11 +41,14 @@ impl JobBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(from = "StoredAction", into = "StoredAction")]
 pub enum Action {
     /// Create, restore or cold-boot the orb, then (re)bootstrap it with the command's
     /// sealed guest env. Runs bootstrap even when the orb is already running.
     Spawn,
+    /// Restore the orb from its memory checkpoint, or do nothing. Amp did not ask for it, so
+    /// there is no guest env: the orb goes on as it was put to sleep (to be moved).
+    Resume,
     Pause {
         publish_snapshot: Option<ProjectSnapshotKey>,
     },
@@ -56,8 +59,46 @@ impl Action {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn => "spawn",
+            Self::Resume => "resume",
             Self::Pause { .. } => "pause",
             Self::Delete => "delete",
+        }
+    }
+}
+
+/// [`Action`] in databases. An orbd that knows no `Resume` still reads its database after a
+/// rollback: it takes one for a spawn, whose guest env is missing, and does not run it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+enum StoredAction {
+    Spawn {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
+    },
+    Pause {
+        publish_snapshot: Option<ProjectSnapshotKey>,
+    },
+    Delete,
+}
+
+impl From<StoredAction> for Action {
+    fn from(a: StoredAction) -> Self {
+        match a {
+            StoredAction::Spawn { resume: false } => Self::Spawn,
+            StoredAction::Spawn { resume: true } => Self::Resume,
+            StoredAction::Pause { publish_snapshot } => Self::Pause { publish_snapshot },
+            StoredAction::Delete => Self::Delete,
+        }
+    }
+}
+
+impl From<Action> for StoredAction {
+    fn from(a: Action) -> Self {
+        match a {
+            Action::Spawn => Self::Spawn { resume: false },
+            Action::Resume => Self::Spawn { resume: true },
+            Action::Pause { publish_snapshot } => Self::Pause { publish_snapshot },
+            Action::Delete => Self::Delete,
         }
     }
 }

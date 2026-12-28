@@ -38,11 +38,30 @@ impl Deadlines {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(from = "StoredReqAction", into = "StoredReqAction")]
 pub enum ReqAction {
     Spawn {
         image_ref: String,
         snapshot_id: Option<String>,
+    },
+    /// Never Amp's: the orb was put to sleep to be moved and goes on (`super::running`).
+    Resume,
+    Pause {
+        snapshot_id: Option<String>,
+    },
+    Delete,
+}
+
+/// [`ReqAction`] in the database, for the reason `model::Action` has one: an orbd that knows
+/// no `Resume` takes it for a spawn without its secrets, and refuses that.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+enum StoredReqAction {
+    Spawn {
+        image_ref: String,
+        snapshot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     Pause {
         snapshot_id: Option<String>,
@@ -50,21 +69,68 @@ pub enum ReqAction {
     Delete,
 }
 
+impl From<StoredReqAction> for ReqAction {
+    fn from(a: StoredReqAction) -> Self {
+        match a {
+            StoredReqAction::Spawn { resume: true, .. } => Self::Resume,
+            StoredReqAction::Spawn {
+                image_ref,
+                snapshot_id,
+                resume: false,
+            } => Self::Spawn {
+                image_ref,
+                snapshot_id,
+            },
+            StoredReqAction::Pause { snapshot_id } => Self::Pause { snapshot_id },
+            StoredReqAction::Delete => Self::Delete,
+        }
+    }
+}
+
+impl From<ReqAction> for StoredReqAction {
+    fn from(a: ReqAction) -> Self {
+        match a {
+            ReqAction::Spawn {
+                image_ref,
+                snapshot_id,
+            } => Self::Spawn {
+                image_ref,
+                snapshot_id,
+                resume: false,
+            },
+            ReqAction::Resume => Self::Spawn {
+                image_ref: String::new(),
+                snapshot_id: None,
+                resume: true,
+            },
+            ReqAction::Pause { snapshot_id } => Self::Pause { snapshot_id },
+            ReqAction::Delete => Self::Delete,
+        }
+    }
+}
+
 impl ReqAction {
+    /// Whether the orb runs once it is done.
+    pub fn starts(&self) -> bool {
+        matches!(self, Self::Spawn { .. } | Self::Resume)
+    }
+
     pub fn budget(&self) -> JobBudget {
         match self {
             Self::Pause {
                 snapshot_id: Some(_),
             } => JobBudget::SNAPSHOT_PAUSE,
-            Self::Pause { snapshot_id: None } | Self::Spawn { .. } | Self::Delete => {
-                JobBudget::STANDARD
-            }
+            Self::Pause { snapshot_id: None }
+            | Self::Spawn { .. }
+            | Self::Resume
+            | Self::Delete => JobBudget::STANDARD,
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn { .. } => "spawn",
+            Self::Resume => "resume",
             Self::Pause { .. } => "pause",
             Self::Delete => "delete",
         }
@@ -309,6 +375,41 @@ mod tests {
 
     /// Only a pause that saves a project snapshot gets Amp's ten minutes. Every budget
     /// answers before Amp's limit, with cleanup after the work and before the answer.
+    /// What an orbd without `Resume` reads after a rollback.
+    #[test]
+    fn a_resume_is_stored_as_a_spawn_that_an_older_orbd_refuses() {
+        use crate::model::Action;
+        let request = ReqAction::Resume;
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"spawn","image_ref":"","snapshot_id":null,"resume":true}"#
+        );
+        assert_eq!(serde_json::from_str::<ReqAction>(&json).unwrap(), request);
+        let json = serde_json::to_string(&Action::Resume).unwrap();
+        assert_eq!(json, r#"{"kind":"spawn","resume":true}"#);
+        assert_eq!(
+            serde_json::from_str::<Action>(&json).unwrap(),
+            Action::Resume
+        );
+        // The others are what they always were.
+        let pause = Action::Pause {
+            publish_snapshot: None,
+        };
+        for (action, json) in [
+            (Action::Spawn, r#"{"kind":"spawn"}"#),
+            (pause, r#"{"kind":"pause","publish_snapshot":null}"#),
+            (Action::Delete, r#"{"kind":"delete"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&action).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Action>(json).unwrap(), action);
+        }
+        let json = r#"{"kind":"spawn","image_ref":"i","snapshot_id":null}"#;
+        let spawn = serde_json::from_str::<ReqAction>(json).unwrap();
+        assert!(matches!(spawn, ReqAction::Spawn { .. }));
+        assert_eq!(serde_json::to_string(&spawn).unwrap(), json);
+    }
+
     #[test]
     fn only_a_snapshot_pause_gets_ten_minutes() {
         let spawn = ReqAction::Spawn {

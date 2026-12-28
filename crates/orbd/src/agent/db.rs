@@ -364,7 +364,10 @@ pub fn decide_delivery(
     }
     // A new disk in place of one that is elsewhere, or lost, would pass for the orb.
     if new.orb_exists
-        && matches!(new.command.action, crate::model::Action::Spawn)
+        && matches!(
+            new.command.action,
+            crate::model::Action::Spawn | crate::model::Action::Resume
+        )
         && !get_orb(&tx, new.command.orb_id)?.is_some_and(|r| r.created && !r.is_deleted())
     {
         tx.commit()?;

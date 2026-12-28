@@ -2115,6 +2115,87 @@ fn orbs_move_between_agents() {
     assert!(!on_a.exists() && !on_b.exists());
 }
 
+/// `orb move --running`: the orb's processes stand still while it moves and then go on, on the
+/// other agent or, if that one fails, where they were. Amp's bootstrap is not run again.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_running_orb_moves_and_goes_on() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only Firecracker orbs move; skipped");
+        return;
+    }
+    let mut c = cluster(1);
+    let second = SecondHost::new(&c);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    let on_b = c
+        .root()
+        .join("agents/agent-b/state/orbs")
+        .join(on_a.file_name().unwrap());
+    wait_progress(&on_a, (0, 0));
+    let bootstraps = line_count(&on_a, "fake-amp-bootstrap:");
+    let same_process = |orb: &Path, (pid, n): (u32, u64), after: usize| {
+        wait_progress(orb, (after, 0));
+        assert_continuous(orb);
+        let next = samples(&console(orb)).0[after];
+        assert_eq!(next.0, pid, "the same process");
+        assert!(next.1 > n, "it went on: {next:?} after {n}");
+    };
+
+    second.start(&mut c, "agent-b", "agent::move::staged=return");
+    c.wait_connected(2);
+    let refused = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+    assert!(refused.stderr.contains("--running"), "{}", refused.stderr);
+    let to_b = ["orb", "move", "amp-1", "--to", "agent-b", "--running"];
+    let failed = c.admin(&to_b);
+    eprintln!("with a target that dies: {}", failed.stderr.trim());
+    assert_ne!(failed.code, 0, "{}", failed.stdout);
+    assert!(
+        failed.stderr.contains("it runs on agent-a"),
+        "{}",
+        failed.stderr
+    );
+    let (before, _) = counts(&on_a);
+    same_process(&on_a, samples(&console(&on_a)).0[before - 1], before);
+    assert_eq!(line_count(&on_a, "fake-amp-bootstrap:"), bootstraps);
+
+    c.wait_agent_crash("agent-b", Duration::from_secs(20));
+    wait_until(Duration::from_secs(20), "agent session ended", || {
+        c.connected_agents() == Some(1)
+    });
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(2);
+    let t = Instant::now();
+    let moved = c.admin(&to_b);
+    assert_ok(&moved, "move");
+    eprintln!("moved in {:?}: {}", t.elapsed(), moved.stdout.trim());
+    assert!(
+        moved.stdout.contains("it runs there again"),
+        "{}",
+        moved.stdout
+    );
+    wait_until(Duration::from_secs(20), "the source's copy deleted", || {
+        !on_a.exists()
+    });
+    // The console of its new host begins with the wake.
+    wait_progress(&on_b, (0, 0));
+    assert_continuous(&on_b);
+    assert_eq!(line_count(&on_b, "fake-amp-bootstrap:"), 0);
+    assert_eq!(vmm_pids(c.root()).len(), 1);
+    // Amp finds it running, and all goes on as usual.
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let (asleep, _) = counts(&on_b);
+    let last = samples(&console(&on_b)).0[asleep - 1];
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    same_process(&on_b, last, asleep);
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert!(!on_a.exists() && !on_b.exists());
+}
+
 /// Memory goes only to a host that is alike: not to one with another kernel, microcode or CPU
 /// model. There the orb goes without it, if told to, and boots from its disk.
 #[test]

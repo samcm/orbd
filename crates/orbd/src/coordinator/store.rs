@@ -844,14 +844,26 @@ pub struct PoolUse {
 }
 
 /// Rows from before disk headroom: a stopped row may still carry its orb's nominal disk
-/// size, so only running rows count.
+/// size, so only running rows count. Besides them, the room kept for running orbs that are
+/// being moved (`super::running`), on both hosts, where they do not run.
 const POOL_USE_SQL: &str = "SELECT
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN vcpus ELSE 0 END), 0),
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN memory_bytes ELSE 0 END), 0),
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN disk_bytes ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN kind <> 'stopped' THEN vcpus ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN kind <> 'stopped' THEN memory_bytes ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN kind <> 'stopped' THEN disk_bytes ELSE 0 END), 0),
         COALESCE(SUM(kind = 'running'), 0),
-        COUNT(*)
-     FROM reservations";
+        COALESCE(SUM(kind <> 'kept'), 0)
+     FROM (
+        SELECT orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind FROM reservations
+        UNION ALL
+        SELECT * FROM (
+            SELECT orb_id, backend_id, from_pool AS pool, vcpus, memory_bytes, disk_bytes, 'kept'
+            FROM running_moves
+            UNION
+            SELECT orb_id, backend_id, to_pool, vcpus, memory_bytes, disk_bytes, 'kept'
+            FROM running_moves
+        ) k WHERE NOT EXISTS (SELECT 1 FROM reservations r WHERE r.orb_id = k.orb_id
+            AND r.backend_id = k.backend_id AND r.pool = k.pool AND r.kind = 'running')
+     )";
 
 fn pool_use_row(r: &Row, off: usize) -> rusqlite::Result<PoolUse> {
     Ok(PoolUse {
@@ -1063,6 +1075,8 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
         if n != 1 {
             bail!("orb generation changed concurrently");
         }
+        // Any other job than its own takes over from a running orb's move.
+        super::running::superseded(&tx, p.orb_id, p.invocation_id)?;
     }
     tx.execute(
         "INSERT INTO commands(operation_id, orb_id, generation, action_json, command_digest,

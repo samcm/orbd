@@ -372,6 +372,7 @@ impl From<&Command> for pb::Command {
         use pb::command::Action as A;
         let action = match &c.action {
             Action::Spawn => A::Spawn(pb::SpawnAction {}),
+            Action::Resume => A::Resume(pb::ResumeAction {}),
             Action::Pause { publish_snapshot } => A::Pause(pb::PauseAction {
                 project_snapshot_key: publish_snapshot.as_ref().map(|k| k.0.clone()),
             }),
@@ -394,6 +395,7 @@ impl TryFrom<&pb::Command> for Command {
         use pb::command::Action as A;
         let action = match &c.action {
             Some(A::Spawn(_)) => Action::Spawn,
+            Some(A::Resume(_)) => Action::Resume,
             Some(A::Pause(p)) => Action::Pause {
                 publish_snapshot: p.project_snapshot_key.clone().map(ProjectSnapshotKey),
             },

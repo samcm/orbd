@@ -862,9 +862,10 @@ pub async fn pause(socket: &Path, orb: &str, json: bool) -> Result<String, CliEr
 /// An unfinished move of an orb (see `coordinator::moves`), or what one left behind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MoveJson {
-    /// fencing, copying, committed (the orb is the new agent's, which has not confirmed it),
+    /// pausing (it runs and is put to sleep first), fencing, copying, committed (the orb is the new agent's, which has not confirmed it),
     /// releasing (the new agent has it, the old one still a copy) or aborting (the orb
-    /// stays, which its agent has not confirmed). Null when none is under way.
+    /// stays, which its agent has not confirmed), waking (it ran before, and is woken where it
+    /// is now). Null when none is under way.
     pub phase: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -930,6 +931,8 @@ impl MoveJson {
         let or = |s: &Option<String>| s.clone().unwrap_or_default();
         let (from, to) = (or(&self.from), or(&self.to));
         let mut l = match self.phase.as_deref() {
+            Some("pausing") => format!("to {to}: it is put to sleep on {from}"),
+            Some("waking") => format!("it ran before the move and is woken on {to}"),
             Some("fencing") => format!("to {to}: {from} sets the orb aside"),
             // Compressed: usually well below what the target writes.
             Some("copying") => format!(
@@ -1026,6 +1029,7 @@ pub async fn move_to(
     orb: &str,
     to: &str,
     lose_processes: bool,
+    running: bool,
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
@@ -1033,6 +1037,7 @@ pub async fn move_to(
         amp_orb_id: orb.to_owned(),
         to_agent: to.to_owned(),
         lose_processes,
+        running,
     });
     let r = tokio::select! {
         r = ask => r,
@@ -1054,11 +1059,15 @@ pub async fn move_to(
             .await
             .ok()
             .and_then(|r| r.into_inner().orb);
-        if let Some(o) = there.filter(|o| !o.wake_blockers.is_empty()) {
-            let why: Vec<_> = o.wake_blockers.iter().map(|b| b.message.as_str()).collect();
-            message += &format!(". It could not wake there now: {}", why.join("; "));
-        } else {
-            message += ". It could wake there now";
+        // One that ran, and does or is about to again, needs no such word.
+        let ran = message.contains("; it runs ") || message.contains(". It ran before");
+        match there.filter(|o| !o.wake_blockers.is_empty()) {
+            _ if ran => {}
+            Some(o) => {
+                let why: Vec<_> = o.wake_blockers.iter().map(|b| b.message.as_str()).collect();
+                message += &format!(". It could not wake there now: {}", why.join("; "));
+            }
+            None => message += ". It could wake there now",
         }
     }
     done(orb, if waiting { "moving" } else { "moved" }, message, json)

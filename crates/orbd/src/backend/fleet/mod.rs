@@ -945,6 +945,7 @@ impl ComputeBackend for FleetBackend {
                 .map(|m| crate::model::MoveSupport {
                     format: m.format,
                     restore_identity: m.restore_identity.clone(),
+                    resume: m.resume,
                 }),
         })
     }

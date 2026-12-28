@@ -101,6 +101,12 @@ pub(super) async fn run_loop(sh: &Arc<Shared>) {
     }
 }
 
+/// Feature `failpoints`: `agent::hello::no_resume=return` is an agent from before it.
+fn takes_resume() -> bool {
+    fail::fail_point!("agent::hello::no_resume", |_| false);
+    true
+}
+
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
@@ -128,6 +134,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                 moves: moves.map(|restore_identity| pb::MoveSupport {
                     format: crate::bundle::VERSION,
                     restore_identity,
+                    resume: takes_resume(),
                 }),
             })
             .collect(),
@@ -405,7 +412,8 @@ pub(super) fn refused_by_policy(
     action: &crate::model::Action,
     orb: &OrbDefinition,
 ) -> Option<&'static str> {
-    let spawn = matches!(action, crate::model::Action::Spawn);
+    use crate::model::Action;
+    let spawn = matches!(action, Action::Spawn | Action::Resume);
     if spawn && agent.refuse_nested_kvm && crate::runtime::needs_nested_kvm(orb) {
         return Some(crate::runtime::NESTED_KVM_REFUSED);
     }

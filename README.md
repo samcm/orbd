@@ -480,10 +480,11 @@ first if it runs. Both queue behind any job Amp has for the orb; a forced delete
 the orb's files and processes even if its thread is in use.
 
 `orbd orb move <amp orb id> --to <agent>` moves an orb that is asleep or stopped to another
-agent, e.g. off one that has no room to wake it, and returns once it is there:
+agent, e.g. off one that has no room to wake it, and returns once it is there. With
+`--running` it moves one that runs, too (below):
 
 - Only `firecracker` orbs, between agents of one architecture that both run an orbd that can
-  move orbs. It is refused, with nothing changed, for a running orb (pause it first), one
+  move orbs. It is refused, with nothing changed, for a running orb (without `--running`), one
   that is faulted, being deleted or has a job, and when the other agent is away, short of
   disk, too small for the orb, or does not allow its image or egress policy.
 - The disk always moves (an archived one as it is, but the other agent must have room for all
@@ -516,6 +517,25 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
   asking it; should the orb have run there, that work is lost.
 - An orb whose memory checkpoint may hold file writes that its disk lacks does not move
   without it, `--lose-processes` or not: let it wake and sleep again first.
+
+**Running orbs.** This is not a live migration. `orbd orb move <orb> --to <agent> --running`
+puts the orb to sleep, moves it with its memory and wakes it on the new agent. Its processes
+stand still all that time, minutes for a big orb, and then go on; connections it had open to
+elsewhere are likely to be gone. No processes are ever lost to it: it is refused, with the orb
+still running, if the new agent could not restore its memory, has no room to run it, or the
+orb's type does not keep its memory in a pause. Both agents need an orbd that has `--running`.
+
+- If the move fails or is given up (`--cancel`) before it is committed, the orb wakes where it
+  was. After that it wakes on the new agent. Room to run it is kept on both until then.
+- A message for the orb meanwhile wakes it, by the same rules as above: where it was while the
+  copy still runs, which ends the move, else on its new agent. If Amp pauses the orb meanwhile,
+  it stays asleep.
+- A coordinator that restarts before the copy is committed gives the move up and wakes the orb.
+- A wake that fails is tried again for 30 minutes. After that, or if the memory turns out not
+  to be restorable, the orb stays asleep or stopped until its next message, and the log says so
+  (`orbd_running_moves_total{result="not_woken"}`).
+- Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for
+  paused until the orb's connection is back.
 
 The old agent deletes its copy once the new one has looked at its files and said that it has
 the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was

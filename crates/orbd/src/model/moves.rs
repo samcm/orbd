@@ -13,6 +13,8 @@ pub struct MoveSupport {
     /// Hosts with equal, non-empty identities can restore each other's memory
     /// checkpoints.
     pub restore_identity: String,
+    /// It takes [`Action::Resume`](super::Action::Resume): what a running orb's move ends with.
+    pub resume: bool,
 }
 
 /// One step ordered from an agent. Each may arrive again until it is answered.

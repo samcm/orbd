@@ -203,7 +203,7 @@ enum OrbCommand {
     /// until it is there. Its memory checkpoint moves too if the other agent can restore
     /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
     /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
-    /// agents of one architecture; pause a running one first. A job from Amp for the orb
+    /// agents of one architecture; a running one only with `--running`. A job from Amp for the orb
     /// cancels a move that is still copying: the orb then wakes where it was. The move
     /// goes on if this command is interrupted.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
@@ -217,10 +217,15 @@ enum OrbCommand {
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
+        /// Also move an orb that is running: it is put to sleep, moved with its memory, and
+        /// woken there. Its processes stand still meanwhile, a minute or more. If it cannot
+        /// be moved it goes on where it is
+        #[arg(long)]
+        running: bool,
         /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
         /// where it is; after, it goes back once the new agent has confirmed that it threw
         /// its copy away. Refused once the orb is there.
-        #[arg(long, conflicts_with_all = ["to", "lose_processes"])]
+        #[arg(long, conflicts_with_all = ["to", "lose_processes", "running"])]
         cancel: bool,
         /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
         /// removed: go back to the old agent's copy without asking it. What the orb did there,
@@ -630,6 +635,7 @@ fn main() -> anyhow::Result<()> {
             orb,
             to,
             lose_processes,
+            running,
             cancel: _,
             old_copy,
             op,
@@ -637,7 +643,8 @@ fn main() -> anyhow::Result<()> {
             let socket = socket(&op.coordinator)?;
             match to {
                 Some(to) => {
-                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose_processes, op.json).await
+                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose_processes, running, op.json)
+                        .await
                 }
                 None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
             }
