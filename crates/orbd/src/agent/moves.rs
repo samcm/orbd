@@ -59,10 +59,8 @@ type Answer = Result<Fenced, CommandFailure>;
 
 /// Why this agent takes no memory from other agents, if it does not.
 fn memory_refused(sh: &Shared) -> Option<&'static str> {
-    (sh.config.agent.move_memory == MoveMemory::Refuse).then_some(
-        "this agent restores no memory from other agents (ORBD_MOVE_MEMORY); \
-         --lose-processes moves the orb without it",
-    )
+    (sh.config.agent.move_memory == MoveMemory::Refuse)
+        .then_some("this agent restores no memory from other agents (ORBD_MOVE_MEMORY)")
 }
 
 /// Exports and imports running here, by move.

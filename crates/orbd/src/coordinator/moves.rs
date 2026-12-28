@@ -162,6 +162,8 @@ pub(super) struct Live {
     /// The checkpoint moves too.
     memory: bool,
     how: How,
+    /// The orb ran as the check began.
+    runs: bool,
     /// Still asking the target: there is no row yet.
     pub(super) checking: bool,
     /// Checking, fencing or copying: it takes one of [`MAX_MOVES`].
@@ -205,6 +207,7 @@ impl Live {
             target,
             memory: false,
             how: How::default(),
+            runs: false,
             checking: false,
             busy: false,
             recovered: false,
@@ -259,6 +262,18 @@ pub(super) struct Vetted {
     estimate: u64,
 }
 
+/// The way to move an orb whose memory its target does not take. One that runs is only ever
+/// moved with it.
+fn leave_memory(runs: bool) -> &'static str {
+    match runs {
+        true => {
+            "to move it without its processes, pause it (`orbd orb pause`) and pass \
+             --lose-processes"
+        }
+        false => "--lose-processes moves it without its memory",
+    }
+}
+
 fn is_running(state: &OrbState) -> bool {
     *state == OrbState::known(StableOrbState::Running)
 }
@@ -293,6 +308,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             how,
+            runs: is_running(&v.orb.observation.state),
             checking: true,
             busy: true,
             ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
@@ -365,6 +381,13 @@ impl Core {
         }
         if let Some(why) = self.strays.get(&orb.id).and_then(|s| s.problem.as_ref()) {
             return no(format!("it is not certain where {amp_orb_id} is: {why}"));
+        }
+        if !how.paused && self.only_to_wake(orb.id) {
+            return no(format!(
+                "{amp_orb_id} ran before its last move, and is still to be woken on {}: `orbd orb \
+                 move {amp_orb_id} --cancel` leaves it asleep, and it can be moved again",
+                name(&orb.location)
+            ));
         }
         if !how.paused && self.running.contains_key(&orb.id) {
             return no(format!("{amp_orb_id} is already being moved"));
@@ -843,10 +866,7 @@ impl Core {
                         self.order(m.id, &orb, &m.source, fence);
                         return Ok(());
                     }
-                    let why = format!(
-                        "{} (--lose-processes moves it without its memory)",
-                        f.message
-                    );
+                    let why = format!("{} ({})", f.message, leave_memory(l.how.paused));
                     return self.abort_move(&m, &why).await;
                 }
                 self.abort_move(&m, &f.message).await
@@ -859,7 +879,13 @@ impl Core {
                 self.commit_move(m, orb).await
             }
             (Phase::Copying, MoveStepKind::Import, Err(f)) if at_target && !recovered => {
-                let why = format!("{}: {}", name(&m.target), f.message);
+                let mut why = format!("{}: {}", name(&m.target), f.message);
+                // Taken once the check had passed: it takes no memory since.
+                if f.code == FailureCode::UnsupportedCapability
+                    && let Some(l) = self.moves.get(&m.id).filter(|l| l.memory)
+                {
+                    why += &format!(" ({})", leave_memory(l.how.paused));
+                }
                 self.abort_move(&m, &why).await
             }
             // Its import just ended for that; or thrown away, or not yet.
@@ -918,7 +944,11 @@ impl Core {
             return Ok(());
         };
         if let Err(f) = r.result {
-            let m = format!("{to} does not take the orb: {}", f.message);
+            let mut m = format!("{to} does not take the orb: {}", f.message);
+            // It takes no memory from others.
+            if f.code == FailureCode::UnsupportedCapability && l.memory {
+                m += &format!(" ({})", leave_memory(l.runs));
+            }
             self.answer(r.id, Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
         }
@@ -1482,7 +1512,12 @@ impl Core {
                     name(&m.source)
                 ),
             };
-            self.answer(m.id, Ok(message));
+            // Of one that ran, more is to be said than this.
+            let running = self.running.get_mut(&m.orb);
+            match running.filter(|_| l.how.paused && !l.cancelling) {
+                Some(r) => r.waits(message),
+                None => self.answer(m.id, Ok(message)),
+            }
         }
         let l = &self.moves[&m.id];
         let limit = match m.phase {
@@ -1629,9 +1664,14 @@ impl Core {
         let id = orb.id;
         let rows = self.db.call(move |c| moves_of(c, id)).await?;
         if !rows.iter().any(|m| m.phase.holds())
-            && let Some(said) = self.cancel_running(&orb).await?
+            && let Some(said) = self
+                .cancel_running(
+                    &orb,
+                    !old_copy && !self.move_host(&orb.location, &orb).removed,
+                )
+                .await?
         {
-            let _ = reply.send(Ok(said));
+            let _ = reply.send(said);
             return Ok(());
         }
         let refuse = |m: String| Err(GrpcStatus::failed_precondition(m));

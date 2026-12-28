@@ -95,7 +95,10 @@ pub(super) struct Running {
     /// The move's own answer, until it has come.
     moving: Option<oneshot::Receiver<Answer>>,
     outcome: Option<Answer>,
-    /// When that came.
+    /// What to say while the move takes long: it is committed, and its target has not taken the
+    /// orb yet.
+    interim: Option<String>,
+    /// When the outcome came, or before it the first `interim`.
     since: Instant,
     /// When it was last tried to wake it, since its host is there, and how long to wait before
     /// the next time.
@@ -109,6 +112,13 @@ pub(super) struct Running {
 
 type Answer = std::result::Result<String, GrpcStatus>;
 
+/// In what an operator hears of an orb that ran before its move and does not run now: whether
+/// it moved, as one of the three below.
+pub const NOT_RUNNING: &str = "orbd-not-running";
+pub const MOVED: &str = "moved";
+pub const MOVING: &str = "moving";
+pub const NOT_MOVED: &str = "not moved";
+
 impl Running {
     fn new(amp_orb_id: AmpOrbId, to: AgentId, reply: Option<MoveReply>) -> Self {
         Self {
@@ -117,6 +127,7 @@ impl Running {
             stay: None,
             moving: None,
             outcome: None,
+            interim: None,
             since: Instant::now(),
             tried: None,
             wait: RETRY,
@@ -155,31 +166,66 @@ impl Running {
         }
     }
 
-    fn answer(&mut self, then: &str) {
+    /// The move goes on, but waits for its target.
+    pub(super) fn waits(&mut self, message: String) {
+        if self.interim.replace(message).is_none() {
+            self.since = Instant::now();
+        }
+    }
+
+    /// The move is over, and the orb is on `at`: it may have gone back since the move said
+    /// that it was done.
+    fn is_on(&mut self, at: &str) {
+        if at != self.to.as_str() && matches!(self.outcome, Some(Ok(_))) {
+            let m = format!("the orb had moved to {}, and is on {at} again", self.to);
+            self.outcome = Some(Err(GrpcStatus::aborted(m)));
+        }
+    }
+
+    /// `then`: what became of the orb. `fine`: it runs, or somebody else wanted otherwise.
+    fn answer(&mut self, then: &str, fine: bool) {
         let Some(reply) = self.reply.take() else {
             return;
         };
         // Kept: it tells a move that is over from one that can be cancelled.
-        let _ = reply.send(match self.outcome.clone() {
-            Some(Ok(m)) => Ok(format!("{m}{then}")),
-            Some(Err(s)) => Err(GrpcStatus::new(s.code(), format!("{}{then}", s.message()))),
-            None => Err(GrpcStatus::aborted(format!("the orb was not moved{then}"))),
-        });
+        let (moved, outcome) = match (self.outcome.clone(), &self.interim) {
+            (Some(Ok(m)), _) => (MOVED, Ok(m)),
+            (Some(Err(s)), _) => (NOT_MOVED, Err(s)),
+            (None, Some(m)) => (MOVING, Ok(m.clone())),
+            (None, None) => (NOT_MOVED, Err(GrpcStatus::aborted("the orb was not moved"))),
+        };
+        let mut status = match outcome {
+            Ok(m) if fine => {
+                let _ = reply.send(Ok(format!("{m}{then}")));
+                return;
+            }
+            Ok(m) => GrpcStatus::aborted(format!("{m}{then}")),
+            Err(s) => GrpcStatus::new(s.code(), format!("{}{then}", s.message())),
+        };
+        if !fine {
+            let moved = tonic::metadata::MetadataValue::from_static(moved);
+            status.metadata_mut().insert(NOT_RUNNING, moved);
+        }
+        let _ = reply.send(Err(status));
     }
 
     /// Why it does not run yet, for whoever waited long enough.
     fn answer_late(&mut self) {
-        if self.outcome.is_none() || self.error.is_none() && self.since.elapsed() < ANSWER_WITHIN {
+        let news = self.outcome.is_some() || self.interim.is_some();
+        if !news || self.since.elapsed() < ANSWER_WITHIN {
             return;
         }
         let why = match &self.error {
             Some(e) => format!(" ({e})"),
             None => String::new(),
         };
-        self.answer(&format!(
+        self.answer(
+            &format!(
             ". It ran before and does not run again yet{why}; orbd goes on trying, and its next \
              message wakes it too"
-        ));
+            ),
+            false,
+        );
     }
 
     /// For operators, while no move holds the orb.
@@ -327,17 +373,20 @@ impl Core {
         live.hear();
         let Some(row) = row else {
             // Another job took over. The move, if one goes on, has yet to say how it went.
+            let then = match live.outcome {
+                Some(_) => "",
+                None => ": another job for it came first",
+            };
             if live.moving.is_none() {
-                let mut live = self.running.remove(&id).expect("just seen");
-                live.answer(match live.outcome {
-                    Some(_) => "",
-                    None => ": another job for it came first",
-                });
+                live.answer(then, true);
+                self.running.remove(&id);
+            } else if live.interim.is_some() && live.since.elapsed() >= ANSWER_WITHIN {
+                live.answer("", true);
             }
             return Ok(false);
         };
         let Some(orb) = orb.filter(|_| !tomb) else {
-            return self.end_running(&row, "; it was deleted").await;
+            return self.end_running(&row, "; it was deleted", true).await;
         };
         if row.generation != orb.last_issued_generation {
             return self.outdated(id).await;
@@ -358,6 +407,7 @@ impl Core {
             }
             return Ok(false);
         }
+        live.is_on(&name(&orb.location));
         match (&orb.observation.state, row.phase) {
             (
                 OrbState::Known {
@@ -377,7 +427,7 @@ impl Core {
                     ),
                     _ => format!("; it runs on {}", name(&orb.location)),
                 };
-                self.end_running(&row, &then).await
+                self.end_running(&row, &then, true).await
             }
             (
                 OrbState::Known {
@@ -439,7 +489,7 @@ impl Core {
                     name(&orb.location),
                     why.unwrap_or_default()
                 );
-                self.end_running(&row, &then).await
+                self.end_running(&row, &then, false).await
             }
         }
     }
@@ -483,10 +533,16 @@ impl Core {
             let why = live.error.clone().unwrap_or_default();
             tracing::error!(orb = %orb.id, host = %at, error = %why, "an orb that ran before it was to be moved could not be woken");
             metrics::counter!("orbd_running_moves_total", "result" => "not_woken").increment(1);
-            let then = format!(
-                ". It ran before and could not be woken on {at} ({why}): its next message wakes it"
-            );
-            return self.end_running(row, &then).await;
+            let next = match hopeless {
+                // Every wake there fails like this one.
+                true => {
+                    "it is asleep there with its memory, and its messages fail too, until it is \
+                     moved to an agent that can load that (`orbd orb move`)"
+                }
+                false => "its next message wakes it",
+            };
+            let then = format!(". It ran before and could not be woken on {at} ({why}): {next}");
+            return self.end_running(row, &then, false).await;
         }
         live.answer_late();
         if !able || held || live.tried.is_some_and(|t| t.elapsed() < live.wait) {
@@ -512,32 +568,79 @@ impl Core {
         Ok(true)
     }
 
-    /// The orb runs, or never will by this.
-    async fn end_running(&mut self, row: &RunningRow, then: &str) -> Result<bool> {
+    /// The orb runs, or never will by this (see [`Running::answer`]).
+    async fn end_running(&mut self, row: &RunningRow, then: &str, fine: bool) -> Result<bool> {
         let id = row.orb;
         self.db.call(move |c| delete(c, id)).await?;
         if let Some(mut live) = self.running.remove(&id) {
             tracing::info!(orb = %id, outcome = ?live.outcome.as_ref().map(|o| o.is_ok()), "the move of a running orb is over{then}");
-            live.answer(then);
+            live.answer(then, fine);
         }
         Ok(false)
     }
 
-    /// `orbd orb move --cancel` before the move itself has begun: what to say.
-    pub(super) async fn cancel_running(&mut self, orb: &OrbRecord) -> Result<Option<String>> {
-        // Once moved, or given up already, there is nothing left to cancel.
-        let to_go = |l: &&mut Running| l.stay.is_none() && l.outcome.is_none();
-        let Some(live) = self.running.get_mut(&orb.id).filter(to_go) else {
+    /// `orbd orb move --cancel` before the move itself has begun, or once it is over and the
+    /// orb is to be woken (unless `!waking`): what to say.
+    pub(super) async fn cancel_running(
+        &mut self,
+        orb: &OrbRecord,
+        waking: bool,
+    ) -> Result<Option<Answer>> {
+        let from = name(&orb.location);
+        let Some(live) = self.running.get_mut(&orb.id) else {
             return Ok(None);
         };
-        let from = name(&orb.location);
+        if live.stay.is_some() || live.outcome.is_some() {
+            return match waking {
+                true => self.leave_asleep(orb).await,
+                false => Ok(None),
+            };
+        }
         live.stay(&from, "an operator cancelled the move");
         let amp = live.amp_orb_id.clone();
         self.end_check(&amp, GrpcStatus::aborted("an operator cancelled the move"));
         self.stays_put(orb.id).await?;
-        Ok(Some(format!(
+        Ok(Some(Ok(format!(
             "cancelled; the orb stays on {from} and runs on"
-        )))
+        ))))
+    }
+
+    /// An operator does not want an orb woken any more that was moved, or was not.
+    async fn leave_asleep(&mut self, orb: &OrbRecord) -> Result<Option<Answer>> {
+        let (id, i) = (orb.id, orb.identity.clone());
+        let (row, busy) = self
+            .db
+            .call(move |c| {
+                let (ep, amp) = (i.amp_endpoint.as_str(), i.amp_orb_id.as_str());
+                let queued = !store::queued_for(c, ep, amp)?.is_empty();
+                Ok((get(c, id)?, store::open_command(c, id)?.is_some() || queued))
+            })
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let at = name(&orb.location);
+        if busy || row.phase != Phase::Waking {
+            return Ok(Some(Err(GrpcStatus::failed_precondition(format!(
+                "the move is over, and the orb is being woken on {at} right now (`orbd orb show`)"
+            )))));
+        }
+        let then = format!(
+            ". It ran before, and an operator gave up waking it: it stays asleep on {at} until its \
+             next message"
+        );
+        self.end_running(&row, &then, false).await?;
+        Ok(Some(Ok(format!(
+            "the orb is not woken any more: it stays asleep on {at}, with its memory, until its \
+             next message"
+        ))))
+    }
+
+    /// Whether the orb is only still to be woken: its move is over.
+    pub(super) fn only_to_wake(&self, orb: OrbId) -> bool {
+        self.running
+            .get(&orb)
+            .is_some_and(|l| l.outcome.is_some() || l.stay.is_some())
     }
 
     /// Someone else's pause `job` found the orb asleep: it is not woken after its move.

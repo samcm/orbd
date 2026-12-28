@@ -178,6 +178,13 @@ impl FakeRuntime {
     }
 }
 
+/// `NAME=return(MS)`: that long the call hears nothing, not even that it is cancelled.
+#[cfg_attr(not(feature = "failpoints"), allow(unused_variables))]
+fn stuck(name: &str) -> Option<u64> {
+    fail::fail_point!(name, |ms| ms.and_then(|v| v.parse().ok()));
+    None
+}
+
 /// Async delay failpoint, bounded by cancellation and the work deadline.
 #[cfg(feature = "failpoints")]
 async fn delay(name: &'static str, ctx: &OpContext) -> Result<(), RuntimeError> {
@@ -316,12 +323,16 @@ impl Runtime for FakeRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _hold: bool,
+        _sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         check_ctx(ctx)?;
         delay("fake::checkpoint_and_stop::delay", ctx).await?;
         // The guest runs on, as after any save that does not come to its end.
+        if let Some(ms) = stuck("fake::checkpoint_and_stop::stuck") {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            return Err(RuntimeError::DeadlineExceeded);
+        }
         fail::fail_point!("fake::checkpoint_and_stop::late", |_| Err(
             RuntimeError::DeadlineExceeded
         ));

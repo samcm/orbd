@@ -1043,11 +1043,10 @@ pub async fn move_to(
         r = ask => r,
         () = progress(socket, orb) => unreachable!("it never ends"),
     };
-    let mut message = r
-        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb} not moved"))))?
-        .into_inner()
-        .message;
+    let mut message = r.map_err(|s| move_error(orb, &s))?.into_inner().message;
     let waiting = message.starts_with("committed");
+    // Only one that ran is woken, and if that fails, this is no success.
+    let runs = message.contains("; it runs ");
     if !waiting {
         // As its new agent stands now.
         let get = pb::GetOrbRequest {
@@ -1059,10 +1058,9 @@ pub async fn move_to(
             .await
             .ok()
             .and_then(|r| r.into_inner().orb);
-        // One that ran, and does or is about to again, needs no such word.
-        let ran = message.contains("; it runs ") || message.contains(". It ran before");
+        // One that ran needs no such word.
         match there.filter(|o| !o.wake_blockers.is_empty()) {
-            _ if ran => {}
+            _ if runs => {}
             Some(o) => {
                 let why: Vec<_> = o.wake_blockers.iter().map(|b| b.message.as_str()).collect();
                 message += &format!(". It could not wake there now: {}", why.join("; "));
@@ -1070,7 +1068,40 @@ pub async fn move_to(
             None => message += ". It could wake there now",
         }
     }
-    done(orb, if waiting { "moving" } else { "moved" }, message, json)
+    let what = if waiting { "moving" } else { "moved" };
+    if json {
+        return Ok(to_json(&serde_json::json!({
+            "orb": orb,
+            "result": what,
+            "running": runs,
+            "message": message,
+        })));
+    }
+    done(orb, what, message, false)
+}
+
+/// Of `orbd orb move`. An orb that ran and does not now is a failure, also if it moved.
+fn move_error(orb: &str, s: &tonic::Status) -> CliError {
+    use crate::coordinator::running::{MOVED, MOVING, NOT_RUNNING};
+    let moved = s.metadata().get(NOT_RUNNING).and_then(|v| v.to_str().ok());
+    let what = match moved {
+        Some(MOVED) => format!("{orb} moved, but does not run"),
+        Some(MOVING) => format!("{orb} moving, and does not run yet"),
+        _ => format!("{orb} not moved"),
+    };
+    let mut e = CliError::from_status(s, Some(&what));
+    if let Some(moved) = moved {
+        e.more.insert("result".into(), moved.into());
+        e.more.insert("running".into(), false.into());
+    }
+    // Not from the coordinator: the connection to it broke.
+    if std::error::Error::source(s).is_some() && s.code() == tonic::Code::Unknown {
+        e.hint = Some(format!(
+            "the coordinator stopped meanwhile. Once it runs again, it gives the move up, or \
+             finishes it if the orb had arrived: `orbd orb show {orb}` says where the orb is"
+        ));
+    }
+    e
 }
 
 fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, CliError> {

@@ -289,18 +289,246 @@ fn a_wake_is_tried_before_it_is_given_up() {
 #[test]
 fn a_hopeless_wake_is_given_up_at_once() {
     let c = runs_on_a("", "fake::start::incompatible=1*return(cpu)");
-    let j = move_running(&c, B);
-    assert_ok(&j, "move");
-    assert!(
-        j.stdout.contains("could not be woken on agent-b") && j.stdout.contains("cpu"),
-        "{}",
-        j.stdout
+    let j = move_to(&c, B, &["--running", "--json"]);
+    // It moved, but an orb that ran and does not now is no success.
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    let e = error_json(&j);
+    assert_eq!(
+        (&e["result"], &e["running"]),
+        (&"moved".into(), &false.into())
     );
+    let m = e["message"].as_str().unwrap();
+    assert!(
+        m.contains("could not be woken on agent-b") && m.contains("cpu"),
+        "{m}"
+    );
+    assert!(m.contains("its messages fail too"), "{m}");
     assert_eq!(unfinished(&c), 0);
     let metrics = c.metrics().unwrap();
     let missed = r#"orbd_running_moves_total{result="not_woken"} 1"#;
     assert!(metrics.contains(missed), "{metrics}");
     assert_only_on(&c, B, true, None, "it keeps its memory");
+}
+
+/// What the CLI printed to stderr with `--json`, after its lines on how far the move is.
+fn error_json(j: &Job) -> serde_json::Value {
+    let last = j.stderr.lines().last().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(last).expect(&j.stderr);
+    v["error"].clone()
+}
+
+/// The runtime is still at it long after the last deadline, as behind a memory write that
+/// Firecracker does not end sooner: its agent waits, and the orb runs on.
+#[test]
+fn a_pause_that_does_not_return_in_time_costs_nothing() {
+    let c = runs_on_a("fake::checkpoint_and_stop::stuck=1*return(9000)", "");
+    recovery::sql(
+        &c,
+        "coordinator",
+        "CREATE TRIGGER hurry AFTER INSERT ON requests WHEN NEW.action_json LIKE '%keep_running%'
+         BEGIN UPDATE requests SET work_deadline_ms = start_ms + 3000,
+             cleanup_deadline_ms = start_ms + 4000 WHERE seq = NEW.seq; END",
+    );
+    let j = move_running(&c, B);
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(j.stderr.contains("runs on agent-a"), "{}", j.stderr);
+    let k = c.fake_orb(A, "amp-1").counters;
+    assert_eq!((k.cold_stops, k.checkpoints), (0, 0), "{k:?}");
+    assert_runs_on(&c, A, None, "stuck");
+}
+
+/// The orb's agent goes away while it puts the orb to sleep, and does not come back: whoever
+/// waits is told.
+#[test]
+fn a_source_that_stays_away_is_not_waited_for() {
+    let mut c = runs_on_a("fake::checkpoint_and_stop::delay=return(60000)", "");
+    recovery::sql(
+        &c,
+        "coordinator",
+        "CREATE TRIGGER hurry AFTER INSERT ON requests WHEN NEW.action_json LIKE '%keep_running%'
+         BEGIN UPDATE requests SET work_deadline_ms = start_ms + 3000,
+             cleanup_deadline_ms = start_ms + 4000, dispatch_deadline_ms = start_ms + 5000
+             WHERE seq = NEW.seq; END",
+    );
+    let job = move_running_bg(&c, B);
+    wait_until(CRASH, "the move to begin", || unfinished(&c) == 1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.kill_agent(A);
+    wait_until(Duration::from_secs(45), "an answer", || job.is_finished());
+    let j = job.join().unwrap();
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("not put to sleep in time"),
+        "{}",
+        j.stderr
+    );
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    assert_runs_on(&c, A, None, "back");
+}
+
+/// The target is slow to take over what is its already. Whoever waits hears the end of it, or
+/// if that does not come, that the orb does not run.
+#[test]
+fn a_move_that_waits_for_its_target_ends_as_it_ends() {
+    let cancel = |c: &Cluster| {
+        // The move has said by now that it waits.
+        std::thread::sleep(Duration::from_secs(12));
+        let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+        assert_ok(&j, "cancel");
+    };
+    let remove = |c: &Cluster| {
+        std::thread::sleep(Duration::from_secs(12));
+        c.admin(&["agent", "remove", B, "--force"]);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let c = runs_on_a("", "fake::publish_import=1*sleep(13000)");
+            let j = move_running(&c, B);
+            assert_ok(&j, "slow");
+            assert!(j.stdout.contains("moved: from agent-a"), "{}", j.stdout);
+            assert!(j.stdout.contains("it runs there again"), "{}", j.stdout);
+            assert!(!j.stdout.contains("waiting"), "{}", j.stdout);
+            assert_runs_on(&c, B, None, "slow");
+        });
+        s.spawn(|| {
+            let c = runs_on_a("", "fake::publish_import=return(broken)");
+            let job = move_running_bg(&c, B);
+            wait_phase(&c, "committed");
+            cancel(&c);
+            let j = job.join().unwrap();
+            assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+            assert!(j.stderr.contains("cancelled the move"), "{}", j.stderr);
+            assert!(j.stderr.contains("it runs on agent-a"), "{}", j.stderr);
+            assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+        });
+        s.spawn(|| {
+            let mut c = runs_on_a("", "fake::publish_import=return(broken)");
+            let job = move_running_bg(&c, B);
+            wait_phase(&c, "committed");
+            c.kill_agent(B);
+            c.wait_connected(1);
+            remove(&c);
+            let j = job.join().unwrap();
+            assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+            assert!(j.stderr.contains("it runs on agent-a"), "{}", j.stderr);
+            assert_eq!(running(&c, c.orb_id("amp-1")), [A]);
+        });
+        s.spawn(|| {
+            // It had arrived, and its old agent still has its copy.
+            let mut c = runs_on_a("fake::delete=return(busy)", "agent::admit=return");
+            let job = move_running_bg(&c, B);
+            wait_phase(&c, "releasing");
+            c.kill_agent(B);
+            c.wait_connected(1);
+            assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "remove");
+            let back = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
+            assert_ok(&c.admin(&back), "the old copy");
+            let j = job.join().unwrap();
+            assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+            assert!(j.stderr.contains("is on agent-a again"), "{}", j.stderr);
+            assert!(j.stderr.contains("it runs on agent-a"), "{}", j.stderr);
+        });
+        s.spawn(|| {
+            let c = runs_on_a("", "fake::publish_import=return(broken)");
+            let j = move_to(&c, B, &["--running", "--json"]);
+            assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+            let e = error_json(&j);
+            assert_eq!(
+                (&e["result"], &e["running"]),
+                (&"moving".into(), &false.into())
+            );
+            let m = e["message"].as_str().unwrap();
+            assert!(m.contains("waiting for agent-b"), "{m}");
+            assert!(m.contains("does not run again yet"), "{m}");
+        });
+    });
+}
+
+/// The orb moved, and there is no room to wake it: an operator can end that, and move it on.
+#[test]
+fn an_orb_that_waits_to_be_woken_can_be_let_go() {
+    let c = runs_on_a("", "agent::admit=return");
+    let j = move_running(&c, B);
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("amp-1 moved, but does not run"),
+        "{}",
+        j.stderr
+    );
+    assert!(j.stderr.contains("orbd goes on trying"), "{}", j.stderr);
+    let j = move_to(&c, A, &[]);
+    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+    assert!(j.stderr.contains("move amp-1 --cancel"), "{}", j.stderr);
+    recovery::sql(&c, "coordinator", "UPDATE running_moves SET created_ms = 1");
+    wait_until(CRASH, "`orbd status` to say how", || {
+        let j = c.admin(&["status"]);
+        j.stdout.contains("move amp-1 --cancel` leaves it asleep")
+    });
+    // Unless a wake is being tried just then.
+    let mut j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+    for _ in 0..50 {
+        if j.code != 4 || !j.stderr.contains("right now") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+    }
+    assert_ok(&j, "cancel");
+    assert!(j.stdout.contains("stays asleep on agent-b"), "{}", j.stdout);
+    assert_eq!(unfinished(&c), 0);
+    assert_ok(&move_to(&c, A, &[]), "back");
+    settle(&c, "back");
+    assert_only_on(&c, A, true, None, "back");
+}
+
+/// What to do instead is something that can be done.
+#[test]
+fn an_agent_that_takes_no_memory_is_told_with_a_way_out() {
+    let mut c = Cluster::new(&[A, B], 4);
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.start_agent_with_env(B, &[("ORBD_MOVE_MEMORY", "refuse")]);
+    c.wait_connected(2);
+    for extra in [&["--running"][..], &["--running", "--lose-processes"]] {
+        let j = move_to(&c, B, extra);
+        assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+        assert!(j.stderr.contains("ORBD_MOVE_MEMORY"), "{}", j.stderr);
+        assert!(
+            j.stderr.contains("pause it (`orbd orb pause`)"),
+            "{}",
+            j.stderr
+        );
+    }
+    assert_eq!(c.fake_orb(A, "amp-1").counters.checkpoints, 0);
+    assert_ok(&c.admin(&["orb", "pause", "amp-1"]), "pause");
+    let j = move_to(&c, B, &[]);
+    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("(--lose-processes moves it"),
+        "{}",
+        j.stderr
+    );
+}
+
+/// The coordinator goes away under whoever waits.
+#[test]
+fn a_coordinator_that_stops_leaves_word_of_where_to_look() {
+    let mut c = runs_on_a("fake::checkpoint_and_stop::delay=return(5000)", "");
+    let job = move_running_bg(&c, B);
+    wait_until(CRASH, "the move to begin", || unfinished(&c) == 1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.kill_coordinator();
+    let j = job.join().unwrap();
+    assert_eq!(j.code, 1, "{}{}", j.stdout, j.stderr);
+    assert!(
+        j.stderr.contains("hint: the coordinator stopped"),
+        "{}",
+        j.stderr
+    );
+    assert!(j.stderr.contains("orb show amp-1"), "{}", j.stderr);
 }
 
 /// A resume that is still queued when the orb runs already does nothing.
@@ -674,20 +902,28 @@ fn a_lost_source_frees_the_target() {
     });
 }
 
-/// A host that has no memory to spare just then is asked again.
+/// A host that has no memory to spare just then is asked again. Whoever waits hears of it only
+/// if it takes long.
 #[test]
 fn a_refused_wake_is_tried_again() {
-    let c = runs_on_a("", "agent::admit=2*return");
-    let j = move_running(&c, B);
-    // It moved, which is what was asked for.
-    assert_ok(&j, "move");
-    assert!(
-        j.stdout.contains("does not run again yet") && j.stdout.contains("memory: injected"),
-        "{}",
-        j.stdout
+    each(
+        &[("agent::admit=1*return", 0), ("agent::admit=3*return", 1)],
+        |(b, code)| {
+            let c = runs_on_a("", b);
+            let j = move_running(&c, B);
+            assert_eq!(j.code, *code, "[{b}] {}{}", j.stdout, j.stderr);
+            match code {
+                0 => assert!(j.stdout.contains("it runs there again"), "{}", j.stdout),
+                _ => assert!(
+                    j.stderr.contains("does not run again yet")
+                        && j.stderr.contains("memory: injected"),
+                    "{}",
+                    j.stderr
+                ),
+            }
+            assert_runs_on(&c, B, None, b);
+            let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
+            assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
+        },
     );
-    // Nor is it cancelled any more, now that this was said.
-    let j = c.admin(&["orb", "move", "amp-1", "--cancel"]);
-    assert_eq!(j.code, 4, "{}{}", j.stdout, j.stderr);
-    assert_runs_on(&c, B, None, "tried again");
 }

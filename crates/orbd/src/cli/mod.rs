@@ -35,7 +35,7 @@ pub enum Exit {
 
 pub const EXIT_CODES_HELP: &str = "\
 Exit codes: 0 ok; 1 failed (a pause or delete that ran and failed, or whose outcome is
-unknown: `orbd orb show` says what happened); 2 bad arguments (e.g. an ambiguous orb
+unknown: `orbd orb show` says what happened; or an orb that ran does not run after its move); 2 bad arguments (e.g. an ambiguous orb
 prefix); 3 no such orb or agent; 4 refused, nothing done (e.g. deleting an orb in use);
 5 the coordinator or the orb's host is unreachable, retry later; 6 `status --check`
 found errors. With --json, errors are one JSON object on stderr:
@@ -47,6 +47,8 @@ pub struct CliError {
     pub exit: Exit,
     pub message: String,
     pub hint: Option<String>,
+    /// Further fields of its JSON object.
+    pub more: serde_json::Map<String, serde_json::Value>,
 }
 
 impl std::fmt::Display for CliError {
@@ -63,6 +65,7 @@ impl CliError {
             exit,
             message: message.into(),
             hint: None,
+            more: Default::default(),
         }
     }
 
@@ -95,6 +98,7 @@ impl CliError {
             exit,
             message,
             hint,
+            more: Default::default(),
         }
     }
 
@@ -102,7 +106,7 @@ impl CliError {
     /// single object `{"error": {"exit_code", "kind", "message", "hint"}}`.
     pub fn print(&self, json: bool) {
         if json {
-            let v = serde_json::json!({ "error": {
+            let mut v = serde_json::json!({ "error": {
                 "exit_code": self.exit as i32,
                 "kind": self.exit,
                 "message": self.message,
@@ -110,6 +114,9 @@ impl CliError {
                 // Trying again later may succeed (the coordinator or a host was away).
                 "retryable": self.exit == Exit::Unavailable,
             }});
+            for (k, more) in &self.more {
+                v["error"][k] = more.clone();
+            }
             eprintln!("{v}");
         } else {
             eprintln!("error: {}", self.message);

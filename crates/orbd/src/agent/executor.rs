@@ -29,7 +29,7 @@ use crate::model::{
 };
 use crate::runtime::{
     BootstrapRequest, GuestError, LogStream, OpContext, Runtime, RuntimeError, RuntimeObservation,
-    StartSource,
+    Sleep, StartSource,
 };
 use crate::secrets::PermittedGuestEnv;
 use std::sync::Arc;
@@ -564,9 +564,14 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
         Some(Err(Flow::Interrupted))
     } else {
         // Runtimes must honour ctx.cancel; if one hangs, give it until the cleanup
-        // deadline and then abandon the call.
+        // deadline and then abandon the call. Not one that has to see to it that the orb
+        // runs on ([`Sleep::OrRunOn`]): nobody else would, for as long as the VMM is busy.
+        let waits = run.keeps_running();
         let hard_stop = async {
             work_cancel.cancelled().await;
+            if waits {
+                std::future::pending::<()>().await;
+            }
             tokio::time::sleep_until(cleanup_dl.into()).await;
         };
         tokio::select! {
@@ -1522,12 +1527,16 @@ impl Run {
                     self.check()?;
                     // Held until the pause is done: concurrent pauses count it.
                     let reservation = self.may_hold();
-                    let hold = reservation.is_some();
+                    let sleep = match reservation {
+                        _ if self.keeps_running() => Sleep::OrRunOn,
+                        Some(_) => Sleep::Hold,
+                        None => Sleep::Write,
+                    };
                     self.log("going to sleep");
                     let started = Instant::now();
                     let saved = self
                         .rt
-                        .checkpoint_and_stop(self.orb(), generation, hold, &self.ctx)
+                        .checkpoint_and_stop(self.orb(), generation, sleep, &self.ctx)
                         .await;
                     drop(reservation);
                     if saved.is_ok() && !super::hold::is_held(&*self.rt, orb_id) {

@@ -83,8 +83,8 @@ fn hosts_stay_awake_for_a_running_orbs_move() {
     c.start_agent("agent-a", "");
     c.wait_connected(1);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    // It is refused twice, with 5 s after each.
-    c.start_agent("agent-b", "agent::admit=2*return");
+    // It is refused once, and tried again 5 s later.
+    c.start_agent("agent-b", "agent::admit=1*return");
     c.wait_connected(2);
     let j = c.admin(&["orb", "move", "amp-1", "--to", "agent-b", "--running"]);
     assert_ok(&j, "move");

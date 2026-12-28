@@ -2174,6 +2174,49 @@ fn a_running_orb_moves_and_goes_on() {
     let refused = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
     assert!(refused.stderr.contains("--running"), "{}", refused.stderr);
     let to_b = ["orb", "move", "amp-1", "--to", "agent-b", "--running"];
+
+    // The disk hangs in the middle of the memory write until long after the last deadline of the
+    // pause: the guest stands still until Firecracker is done, and goes on in the same VM.
+    let sql = |sql: &str| {
+        let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite"));
+        let db = db.unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    sql(r#"CREATE TRIGGER hurry AFTER INSERT ON requests
+           WHEN NEW.action_json LIKE '%"keep_running":true%'
+           BEGIN UPDATE requests SET work_deadline_ms = start_ms + 10000,
+               cleanup_deadline_ms = start_ms + 12000 WHERE seq = NEW.seq; END"#);
+    let vmm = vmm_pid(&on_a).expect("a VMM");
+    let bg = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(to_b)
+        .arg("--config")
+        .arg(c.root().join("coordinator.yaml"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !checkpoint_files(&on_a).iter().any(|(_, len, _)| *len > 0) {
+        assert!(begun.elapsed() < Duration::from_secs(20), "no memory write");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    signal(vmm, "-STOP");
+    let (before, _) = counts(&on_a);
+    let last = samples(&console(&on_a)).0[before - 1];
+    std::thread::sleep(Duration::from_secs(18));
+    assert_eq!(vmm_pid(&on_a), Some(vmm), "the VMM lives");
+    signal(vmm, "-CONT");
+    let late = bg.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&late.stderr);
+    eprintln!("with a write that ends too late: {}", said.trim());
+    assert_eq!(late.status.code(), Some(1), "{said}");
+    assert!(said.contains("it runs on agent-a"), "{said}");
+    same_process(&on_a, last, before);
+    assert_eq!(vmm_pid(&on_a), Some(vmm), "the same VM");
+    assert!(checkpoint_files(&on_a).is_empty());
+    sql("DROP TRIGGER hurry");
+
     let failed = c.admin(&to_b);
     eprintln!("with a target that dies: {}", failed.stderr.trim());
     assert_ne!(failed.code, 0, "{}", failed.stdout);

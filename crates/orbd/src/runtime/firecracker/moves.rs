@@ -361,7 +361,7 @@ impl FirecrackerRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::bundle::FileEntry;
     use crate::model::*;
@@ -387,7 +387,7 @@ mod tests {
         }
     }
 
-    fn orb() -> OrbDefinition {
+    pub(in super::super) fn orb() -> OrbDefinition {
         let spec = OrbSpec {
             template: SpecTemplate {
                 target: ExecutionTarget::Fleet {
@@ -424,7 +424,7 @@ mod tests {
         }
     }
 
-    fn header(
+    pub(in super::super) fn header(
         orb: &OrbDefinition,
         edit: impl Fn(&mut serde_json::Value),
         files: &[(&str, u64)],

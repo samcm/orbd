@@ -357,6 +357,10 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                         "`orbd orb show {id}`; `orbd orb delete-copy {id} --on {from}` deletes \
                          the copy left there"
                     ),
+                    (Some("waking"), _) => format!(
+                        "`orbd orb show {id}`; `orbd orb move {id} --cancel` leaves it asleep until \
+                         its next message"
+                    ),
                     _ => format!("`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"),
                 }),
             );

@@ -18,7 +18,7 @@ mod logs;
 mod moves;
 pub mod orbs;
 pub(crate) mod removal;
-mod running;
+pub(crate) mod running;
 mod service;
 pub(crate) mod store;
 mod strays;

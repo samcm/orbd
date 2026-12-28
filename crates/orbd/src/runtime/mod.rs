@@ -186,6 +186,20 @@ pub struct OpContext {
     pub log: LogSink,
 }
 
+/// How [`Runtime::checkpoint_and_stop`] puts an orb to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sleep {
+    /// Its memory is written to disk.
+    Write,
+    /// It is held in RAM if the runtime can do that (Firecracker), else written.
+    Hold,
+    /// Its memory is written, and nothing may cost the orb its processes (it sleeps only to be
+    /// moved). Refused unless this host could restore the memory and has the time to write it.
+    /// If the write fails or is late, the call returns only once the guest runs on, however
+    /// long the VMM takes to end the write: past `ctx`'s deadlines too.
+    OrRunOn,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("image not ready: {0}")]
@@ -241,16 +255,16 @@ pub trait Runtime: Send + Sync {
     /// Saves memory to a new checkpoint generation, stops and reaps the VMM, then
     /// atomically publishes the checkpoint. Never returns Ok while the source can run.
     ///
-    /// With `hold`, a runtime that can (Firecracker) instead pauses the VM in place once
+    /// With [`Sleep::Hold`], a runtime that can instead pauses the VM in place once
     /// the guest synced its disk, durably records the hold and returns: the orb sleeps
     /// on `checkpoint_generation` held in RAM ([`HeldSleep`]) until it is woken (resumed
     /// in place by `start` from that checkpoint) or [`flush_held`](Self::flush_held)
-    /// writes the checkpoint. Others ignore `hold`.
+    /// writes the checkpoint.
     async fn checkpoint_and_stop(
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        hold: bool,
+        sleep: Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError>;
 
@@ -262,7 +276,7 @@ pub trait Runtime: Send + Sync {
         Vec::new()
     }
 
-    /// Whether `checkpoint_and_stop`'s `hold` does anything here.
+    /// Whether [`Sleep::Hold`] holds sleeps here.
     fn holds_sleeps(&self) -> bool {
         false
     }

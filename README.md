@@ -363,7 +363,8 @@ To see what needs attention, run on the coordinator (e.g. `docker exec orbd orbd
 These, `orbd agent list` and `orbd orb pause|move|delete|locate|delete-copy` (which take an Amp id or thread id,
 never a prefix) take `--json` for one JSON object on stdout, for scripts and coding
 agents: fields are only added, and errors go to stderr as one JSON object. They exit 1
-when a pause, move or delete ran and failed or its outcome is unknown, 2 for bad arguments, 3
+when a pause, move or delete ran and failed or its outcome is unknown, or an orb that ran before
+its move does not run after it, 2 for bad arguments, 3
 for an unknown orb, 4 when refused (nothing was done) and 5 when the coordinator or the
 orb's host is unreachable. `orbd orb list` without `--json` is a table now; scripts
 should use `--json`.
@@ -527,6 +528,15 @@ old one has no room to write its memory to disk, or if the orb's type does not k
 in a pause. If its memory then cannot be written after all, or not within four minutes, it runs
 on where it is. Both agents need an orbd that has `--running`.
 
+An agent writes the memory of one orb at a time. An orb whose turn comes too late for its size, or
+whose VM was started by another Firecracker than its agent has now, is not put to sleep at all.
+Firecracker cannot stop a write that it has begun: on a disk that is far too slow, the orb stands
+still until the write ends, also after the four minutes, and then runs on.
+
+The command exits 0 only if the orb runs again (or was asleep before). If it moved but does not
+run, or not within some 15 seconds, it exits 1 and says why; with `--json`, `result` in the error
+says whether it `moved`, and `running` is `false`.
+
 - If the move fails or is given up (`--cancel`) before it is committed, the orb wakes where it
   was. After that it wakes on the new agent. Room to run it is kept on both until then; once
   the move is given up, only on the old one.
@@ -537,9 +547,11 @@ on where it is. Both agents need an orbd that has `--running`.
   It does not if an orbd without `--running` ran in between, or if the orb's agent says that the
   orb had other commands since (a restored database): Amp may have paused it.
 - A wake that fails is tried again for 30 minutes, not counting time in which the coordinator was
-  down, and at least once with the orb's agent connected. After that, or if the memory turns out not
-  to be restorable, the orb stays asleep or stopped until its next message, and the log says so
+  down, and at least once with the orb's agent connected. After that the orb stays asleep until its
+  next message. `--cancel` ends it sooner; the orb can be moved again then. The log says so
   (`orbd_running_moves_total{result="not_woken"}`).
+- If the agent finds that it cannot restore the memory, the orb stays asleep there with it, and its
+  messages fail too. Move it to an agent that can, such as the one it came from.
 - Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for
   paused until the orb's connection is back.
 
@@ -604,7 +616,9 @@ and before you remove an agent: each says what it has as it connects.
   after a backup of the coordinator are not known to it, and stay on their agents.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`
   and `orbd orb list` show none) and delete copies. An older agent does not know which copies
-  it set aside.
+  it set aside. An orb whose wake after a `--running` move was queued just then gets no commands
+  from an older coordinator, which does not know that kind: its messages and pauses time out until
+  the newer coordinator runs again.
 
 orbd never moves an orb by itself.
 
