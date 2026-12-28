@@ -1958,6 +1958,13 @@ impl SecondHost {
             for (k, v) in agent.get_envs() {
                 cmd.env(k, v.unwrap_or_default());
             }
+            // Both see each other's processes, unlike on two hosts, and deleting an orb
+            // kills all of its uid: with uids in common the source would kill the
+            // target's VM.
+            cmd.env(
+                "ORBD_VMM_JAIL_UID_BASE",
+                (JAIL_UID_BASE + 200_000_000).to_string(),
+            );
             cmd
         });
     }
