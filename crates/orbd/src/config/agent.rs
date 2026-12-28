@@ -874,6 +874,13 @@ pub struct FakeRuntimeConfig {
     /// default.
     #[serde(default)]
     pub restore_keeps_checkpoint: bool,
+    /// Take no part in moves of orbs between agents, like Docker and QEMU. Off by default.
+    #[serde(default)]
+    pub no_moves: bool,
+    /// Fake hosts with the same name here can restore each other's memory checkpoints
+    /// after a move.
+    #[serde(default)]
+    pub restore_identity: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

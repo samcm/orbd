@@ -185,6 +185,27 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
+    /// Move an orb that is asleep or stopped to another agent, disk and all, and wait
+    /// until it is there. Its memory checkpoint moves too if the other agent can restore
+    /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
+    /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
+    /// agents of one architecture; pause a running one first. A job from Amp for the orb
+    /// cancels a move that is still copying: the orb then wakes where it was. The move
+    /// goes on if this command is interrupted.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Move {
+        /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
+        orb: String,
+        /// The agent to move it to (`orbd agent list`).
+        #[arg(long, value_name = "AGENT")]
+        to: String,
+        /// Move it even if its memory checkpoint cannot move along: its processes are
+        /// lost, and it boots from its disk on its next wake.
+        #[arg(long)]
+        lose_processes: bool,
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
     /// Delete an orb whose thread is gone (Amp sends no delete for an archived thread),
     /// as if Amp had sent `delete`. Refused unless the orb was last seen asleep or
     /// stopped at least `--min-asleep-mins` ago, with no job from Amp open or started
@@ -275,7 +296,7 @@ struct AgentArgs {
     #[arg(long, env = "ORBD_METRICS_LISTEN")]
     metrics_listen: Option<std::net::SocketAddr>,
     /// Take new orbs only when no other agent fits them, e.g. on a laptop or workstation
-    /// that is not always on (orbs stay on the agent they were created on).
+    /// that is not always on (an orb stays on its agent until an operator moves it).
     #[arg(long, env = "ORBD_OVERFLOW")]
     overflow: bool,
     /// Private destinations VM orbs may reach, comma-separated
@@ -516,6 +537,21 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Orb(OrbCommand::Pause { orb, op }) => run_cli(&rt, op.json, async {
             orbd::cli::orbs::pause(&socket(&op.coordinator)?, &orb, op.json).await
+        }),
+        Command::Orb(OrbCommand::Move {
+            orb,
+            to,
+            lose_processes,
+            op,
+        }) => run_cli(&rt, op.json, async {
+            orbd::cli::orbs::move_to(
+                &socket(&op.coordinator)?,
+                &orb,
+                &to,
+                lose_processes,
+                op.json,
+            )
+            .await
         }),
         Command::Orb(OrbCommand::Delete {
             orb,

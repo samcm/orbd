@@ -589,6 +589,144 @@ impl TryFrom<&pb::CommandOutcome> for CommandOutcome {
     }
 }
 
+// --- moves ------------------------------------------------------------------
+
+impl From<MoveStepKind> for pb::MoveStep {
+    fn from(s: MoveStepKind) -> Self {
+        match s {
+            MoveStepKind::Check => Self::Check,
+            MoveStepKind::Fence => Self::Fence,
+            MoveStepKind::Export => Self::Export,
+            MoveStepKind::Import => Self::Import,
+            MoveStepKind::Activate => Self::Activate,
+            MoveStepKind::Release => Self::Release,
+            MoveStepKind::Discard => Self::Discard,
+            MoveStepKind::Unfence => Self::Unfence,
+        }
+    }
+}
+
+fn move_step(v: i32) -> Result<MoveStepKind, WireError> {
+    Ok(match pb::MoveStep::try_from(v) {
+        Ok(pb::MoveStep::Check) => MoveStepKind::Check,
+        Ok(pb::MoveStep::Fence) => MoveStepKind::Fence,
+        Ok(pb::MoveStep::Export) => MoveStepKind::Export,
+        Ok(pb::MoveStep::Import) => MoveStepKind::Import,
+        Ok(pb::MoveStep::Activate) => MoveStepKind::Activate,
+        Ok(pb::MoveStep::Release) => MoveStepKind::Release,
+        Ok(pb::MoveStep::Discard) => MoveStepKind::Discard,
+        Ok(pb::MoveStep::Unfence) => MoveStepKind::Unfence,
+        _ => return err(format!("move step {v}")),
+    })
+}
+
+fn move_id(s: &str) -> Result<MoveId, WireError> {
+    uuid(s, "move_id", MoveId)
+}
+
+/// `epoch`: the coordinator's, which agents check as for commands.
+pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireError> {
+    let mut m = pb::MoveOrder {
+        move_id: o.id.to_string(),
+        controller_epoch: epoch,
+        step: pb::MoveStep::from(o.step.kind()) as i32,
+        orb: Some((&o.orb).try_into()?),
+        ..Default::default()
+    };
+    match &o.step {
+        MoveStep::Check { bytes } => m.bytes = *bytes,
+        MoveStep::Fence {
+            generation,
+            checkpoint,
+            memory,
+        } => {
+            m.generation = *generation;
+            m.checkpoint_generation = checkpoint.as_ref().map(|c| c.generation);
+            m.memory = *memory;
+        }
+        MoveStep::Import(i) => {
+            m.generation = i.generation;
+            m.checkpoint_generation = i.checkpoint.as_ref().map(|c| c.generation);
+            m.next_checkpoint_generation = i.next_checkpoint;
+            m.bytes = i.bytes;
+        }
+        MoveStep::Export
+        | MoveStep::Activate
+        | MoveStep::Release
+        | MoveStep::Discard
+        | MoveStep::Unfence => {}
+    }
+    Ok(m)
+}
+
+impl TryFrom<&pb::MoveOrder> for MoveOrder {
+    type Error = WireError;
+    fn try_from(m: &pb::MoveOrder) -> Result<Self, WireError> {
+        let checkpoint = m
+            .checkpoint_generation
+            .map(|generation| SleepCheckpointRef { generation });
+        Ok(Self {
+            id: move_id(&m.move_id)?,
+            orb: m
+                .orb
+                .as_ref()
+                .ok_or_else(|| WireError("move order without an orb".into()))?
+                .try_into()?,
+            step: match move_step(m.step)? {
+                MoveStepKind::Check => MoveStep::Check { bytes: m.bytes },
+                MoveStepKind::Fence => MoveStep::Fence {
+                    generation: m.generation,
+                    checkpoint,
+                    memory: m.memory,
+                },
+                MoveStepKind::Export => MoveStep::Export,
+                MoveStepKind::Import => MoveStep::Import(Import {
+                    generation: m.generation,
+                    checkpoint,
+                    next_checkpoint: m.next_checkpoint_generation,
+                    bytes: m.bytes,
+                }),
+                MoveStepKind::Activate => MoveStep::Activate,
+                MoveStepKind::Release => MoveStep::Release,
+                MoveStepKind::Discard => MoveStep::Discard,
+                MoveStepKind::Unfence => MoveStep::Unfence,
+            },
+        })
+    }
+}
+
+impl From<&MoveReport> for pb::MoveReport {
+    fn from(r: &MoveReport) -> Self {
+        let fenced = r.result.as_ref().copied().unwrap_or_default();
+        Self {
+            move_id: r.id.to_string(),
+            orb_id: r.orb.to_string(),
+            step: pb::MoveStep::from(r.step) as i32,
+            failure: r.result.as_ref().err().map(Into::into),
+            next_checkpoint_generation: fenced.next_checkpoint,
+            bytes: fenced.bytes,
+        }
+    }
+}
+
+impl TryFrom<&pb::MoveReport> for MoveReport {
+    type Error = WireError;
+    fn try_from(r: &pb::MoveReport) -> Result<Self, WireError> {
+        Ok(Self {
+            id: move_id(&r.move_id)?,
+            orb: orb_id(&r.orb_id)?,
+            step: move_step(r.step)?,
+            result: match &r.failure {
+                Some(f) => Err(f.try_into()?),
+                None => Ok(Fenced {
+                    next_checkpoint: r.next_checkpoint_generation,
+                    bytes: r.bytes,
+                }),
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

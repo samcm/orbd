@@ -290,6 +290,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
            AND NOT EXISTS (SELECT 1 FROM commands m
                            WHERE m.orb_id = o.id AND m.status <> 'terminal')
            AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
+           AND NOT EXISTS (SELECT 1 FROM moves v
+                           WHERE v.orb_id = o.id AND v.phase <> 'releasing')
            AND NOT EXISTS (SELECT 1 FROM requests r
                            WHERE r.amp_endpoint = o.amp_endpoint
                              AND r.amp_orb_id = o.amp_orb_id
@@ -474,6 +476,7 @@ pub fn prune_retired_unstarted(
             "SELECT o.id FROM orbs o
              WHERE o.retired_ms IS NOT NULL AND o.retired_ms < ?1
                AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
+               AND NOT EXISTS (SELECT 1 FROM moves v WHERE v.orb_id = o.id)
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                                  AND m.status <> 'terminal')
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
@@ -997,6 +1000,9 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
             ],
         )?;
     } else {
+        if super::moves::holding_move(&tx, p.orb_id)?.is_some() {
+            bail!("orb {} is being moved", p.orb_id);
+        }
         let n = tx.execute(
             "UPDATE orbs SET last_issued_generation = ?2 WHERE id = ?1 AND last_issued_generation = ?3",
             params![p.orb_id.to_string(), p.generation as i64, p.prev_generation as i64],
@@ -1866,7 +1872,7 @@ pub(crate) mod tests {
     #[test]
     fn refused_hosts_are_where_incarnations_that_never_started_were() {
         let c = crate::coordinator::db::test_connection();
-        c.execute_batch("DROP TRIGGER orbs_identity_immutable")
+        c.execute_batch("DROP TRIGGER orbs_identity_immutable; DROP TRIGGER orbs_location_moves")
             .unwrap();
         let uncreated = OrbState::known(StableOrbState::Uncreated);
         let retire_at = |id: OrbId, at: u64, agent: &str| {

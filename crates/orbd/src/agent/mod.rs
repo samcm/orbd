@@ -17,6 +17,8 @@
 //!   a graceful stop.
 //! * [`archive`]: compresses the disks of orbs stopped and unused for
 //!   `ORBD_ARCHIVE_AFTER_HOURS`.
+//! * [`moves`]: hands stopped orbs to other agents and takes theirs, as the coordinator
+//!   orders.
 //! * The egress flow log (`ORBD_FLOW_LOG`, [`crate::runtime::vm::flowlog`]) runs on a
 //!   thread of its own, naming orbs from the network index and this agent's records.
 //! * On a Linux VM agent, the DNS proxy of orbs with restricted egress
@@ -33,7 +35,7 @@
 //! `agent::pause::after_stop`, `agent::pause::after_snapshot`, `agent::delete::after_stop`,
 //! `agent::delete::after_delete` (each after a runtime side effect, before the terminal
 //! commit) and `agent::terminal_committed` (result durable, Completed not yet sent).
-//! The fake runtime adds `fake::<method>::after_effect`.
+//! The fake runtime adds `fake::<method>::after_effect`. [`moves`] lists its own.
 
 mod archive;
 mod checkpoint_age;
@@ -45,6 +47,7 @@ mod hold;
 mod identity;
 mod logs;
 mod maintenance;
+mod moves;
 mod session;
 
 use crate::config::agent::AgentConfig;
@@ -122,6 +125,8 @@ pub(crate) struct Shared {
     pub tasks: TaskTracker,
     /// The image pipeline, when VM runtimes use it (for garbage collection).
     pub images: Option<crate::image::ImageStore>,
+    /// Orbs being sent to or fetched from other agents.
+    pub transfers: moves::Transfers,
     /// Signalled after an orb was deleted: its base may now be unused.
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
@@ -213,12 +218,13 @@ impl Shared {
         self.held_memory_bytes().saturating_add(pending)
     }
 
-    /// Disk committed but not written yet: what the holds have committed, restores
-    /// running, and room for the largest archived orb's restore.
+    /// Disk committed but not written yet: what the holds have committed, restores and
+    /// imports of orbs running, and room for the largest archived orb's restore.
     pub(crate) fn disk_committed(&self) -> u64 {
         let in_flight: u64 = self.runtimes.values().map(|r| r.disk_in_flight()).sum();
         self.holds_committed()
             .saturating_add(in_flight)
+            .saturating_add(self.transfers.disk_in_flight())
             .saturating_add(self.archive_restore_max.load(Ordering::Relaxed))
     }
 
@@ -659,6 +665,7 @@ pub async fn run(
         logs: Arc::new(logs::LogQueue::new(256)),
         tasks: TaskTracker::new(),
         images: image_store,
+        transfers: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
     });
@@ -668,6 +675,7 @@ pub async fn run(
         start_flow_log(&shared, socket);
     }
 
+    moves::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));

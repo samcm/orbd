@@ -6,12 +6,14 @@
 //!   database from another orbd version is refused (delete the state directory).
 //! * `store` — typed queries and the multi-statement transactions.
 //! * `core` — the single actor owning admission, queueing, delivery and results.
+//! * `moves` — moving a stopped orb from one agent to another.
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
 mod core;
 pub(crate) mod db;
 mod logs;
+mod moves;
 pub mod orbs;
 mod service;
 pub(crate) mod store;

@@ -1,4 +1,4 @@
-//! `orbd orb list|show|pause|delete`.
+//! `orbd orb list|show|pause|move|delete`.
 
 use super::{CliError, Exit, age, gib, orbs_client, size, table, to_json, utc};
 use crate::model::unix_ms_now;
@@ -27,8 +27,11 @@ pub struct OrbJson {
     pub faulted: bool,
     pub state_since_unix_ms: u64,
     pub state_for_secs: u64,
-    /// Agent the orb lives on (orbs never move); null outside the agent fleet.
+    /// Agent the orb lives on (until an operator moves it, `orbd orb move`); null outside
+    /// the agent fleet.
     pub agent_id: Option<String>,
+    /// Agent it is being moved to.
+    pub moving_to: Option<String>,
     /// Backend of an orb outside the agent fleet (e.g. boat).
     pub backend_id: Option<String>,
     pub overflow_agent: bool,
@@ -174,6 +177,7 @@ impl OrbJson {
             state_since_unix_ms: o.observed_unix_ms,
             state_for_secs: now.saturating_sub(o.observed_unix_ms) / 1000,
             agent_id: some(&o.agent_id),
+            moving_to: some(&o.moving_to),
             backend_id: some(&o.backend_id),
             overflow_agent: o.overflow_agent,
             orb_type: o.offering_id.clone(),
@@ -566,6 +570,9 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
             if o.overflow_agent { " (overflow)" } else { "" }
         ),
     );
+    if let Some(to) = &o.moving_to {
+        kv("moving to", to.clone());
+    }
     kv(
         "type",
         format!(
@@ -719,12 +726,12 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     let host = o.host();
     if o.blocked_by("backend_unavailable") {
         h.push(format!(
-            "its agent {host} is down; orbs never move, so it wakes once the agent is back (`orbd agent list`)"
+            "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));
     }
     if o.blocked_by_room() {
         h.push(format!(
-            "it needs {} on {host}, which is full; orbs never move to another agent. Make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
+            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
             gib(o.memory_bytes)
         ));
     }
@@ -827,6 +834,25 @@ pub async fn pause(socket: &Path, orb: &str, json: bool) -> Result<String, CliEr
         .await
         .map_err(|s| job_error(&s, &format!("{orb} not paused")))?;
     done(orb, "paused", r.into_inner().message, json)
+}
+
+pub async fn move_to(
+    socket: &Path,
+    orb: &str,
+    to: &str,
+    lose_processes: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let r = orbs_client(socket)
+        .await?
+        .move_orb(pb::MoveOrbRequest {
+            amp_orb_id: orb.to_owned(),
+            to_agent: to.to_owned(),
+            lose_processes,
+        })
+        .await
+        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb} not moved"))))?;
+    done(orb, "moved", r.into_inner().message, json)
 }
 
 fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, CliError> {

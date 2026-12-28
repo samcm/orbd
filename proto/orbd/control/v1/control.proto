@@ -385,6 +385,26 @@ service AgentControl {
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
   // Issues a fresh certificate for the calling agent's (unchanged) key.
   rpc Renew(RenewRequest) returns (RenewResponse);
+  // Carry the contents of an orb being moved between two agents (see MoveOrder): the
+  // source sends, the coordinator passes the parts on to the target as it takes them,
+  // storing nothing. Each needs an agent's certificate, takes only a transfer the
+  // coordinator opened for a move that has the caller as its source (SendOrb) or
+  // target (FetchOrb), and serves it once. Agents use a connection of their own for
+  // them, never the session's.
+  rpc SendOrb(stream OrbPart) returns (SendOrbResponse);
+  rpc FetchOrb(FetchOrbRequest) returns (stream OrbPart);
+}
+
+// A piece of the byte stream `orbd::bundle` describes.
+message OrbPart {
+  string move_id = 1;  // in the first part from the source; otherwise empty
+  bytes data = 2;
+}
+
+message SendOrbResponse {}
+
+message FetchOrbRequest {
+  string move_id = 1;
 }
 
 message EnrollRequest {
@@ -419,6 +439,18 @@ message RuntimeInfo {
   // Enforces OrbSpec.egress (Linux VM runtimes). Older agents leave it false and get no
   // restricted orbs.
   bool egress_policy = 8;
+  // Set if the runtime can hand its orbs to another agent and take them (MoveOrder).
+  // Older agents leave it unset and take no part in moves.
+  MoveSupport moves = 9;
+}
+
+message MoveSupport {
+  // Version of the exported orb (`orbd::bundle::VERSION`). Both agents need the same one;
+  // it may change in any release.
+  uint32 format = 1;
+  // Hosts with equal, non-empty identities can restore each other's memory checkpoints
+  // (same VMM build, CPU and paths): only between them does an orb move with its memory.
+  string restore_identity = 2;
 }
 
 message Hello {
@@ -573,7 +605,64 @@ message AgentEvent {
     CommandCompleted completed = 7;
     CancelResult cancel_result = 8;
     ReconcileResponse reconcile = 9;
+    MoveReport move = 10;
   }
+}
+
+// One step of moving an orb to another agent. The coordinator owns the move: exactly one
+// host may start the orb at any time, and only the coordinator changes which. Steps are
+// repeated until answered, and each is safe to repeat.
+//
+//   CHECK     target  would it take the orb? Changes nothing.
+//   FENCE     source  durably stop taking commands for the orb.
+//   EXPORT    source  send the orb's contents (SendOrb). Answered only if it fails.
+//   IMPORT    target  fetch them (FetchOrb), check them and keep them, not yet as an orb.
+//   (the coordinator then records the target as the orb's location, or gives up)
+//   ACTIVATE  target  make what was imported the orb. Only after that commit.
+//   RELEASE   source  delete its copy. Only after the target answered ACTIVATE.
+//   DISCARD   target  given up: delete what was imported.
+//   UNFENCE   source  given up: take commands for the orb again.
+enum MoveStep {
+  MOVE_STEP_UNSPECIFIED = 0;
+  MOVE_STEP_CHECK = 1;
+  MOVE_STEP_FENCE = 2;
+  MOVE_STEP_EXPORT = 3;
+  MOVE_STEP_IMPORT = 4;
+  MOVE_STEP_ACTIVATE = 5;
+  MOVE_STEP_RELEASE = 6;
+  MOVE_STEP_DISCARD = 7;
+  MOVE_STEP_UNFENCE = 8;
+}
+
+message MoveOrder {
+  string move_id = 1;
+  uint64 controller_epoch = 2;
+  MoveStep step = 3;
+  OrbDefinition orb = 4;
+  // FENCE: the orb's last command generation; the source refuses if it has seen a later
+  // one. IMPORT: the target takes only commands above it.
+  uint64 generation = 5;
+  // FENCE: the checkpoint the orb must be asleep on (unset: stopped without one).
+  // IMPORT: the checkpoint that comes with it.
+  optional uint64 checkpoint_generation = 6;
+  // FENCE: whether that checkpoint is to be sent.
+  bool memory = 7;
+  // IMPORT: the orb's next checkpoint generation, from the source's answer to FENCE.
+  uint64 next_checkpoint_generation = 8;
+  // CHECK, IMPORT: bytes the target will have to write (CHECK: an estimate).
+  uint64 bytes = 9;
+}
+
+// The answer to a MoveOrder. Also sent for every move an agent still holds something of
+// when its session starts.
+message MoveReport {
+  string move_id = 1;
+  string orb_id = 2;
+  MoveStep step = 3;
+  optional CommandFailure failure = 4;
+  // FENCE: as in MoveOrder.
+  uint64 next_checkpoint_generation = 5;
+  uint64 bytes = 6;
 }
 
 message Welcome {
@@ -619,6 +708,7 @@ message CoordinatorEvent {
     CancelCommand cancel = 3;
     ReconcileRequest reconcile = 4;
     AcknowledgeCompletion ack = 5;
+    MoveOrder move = 6;
   }
 }
 
@@ -632,7 +722,8 @@ service Admin {
   rpc CreateJoinToken(CreateJoinTokenRequest) returns (CreateJoinTokenResponse);
   rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
   // Revokes an agent for good: its outstanding join tokens, live session, renewal and
-  // reconnects. Its orbs stay recorded on it (unavailable), never moved or deleted.
+  // reconnects. Its orbs stay recorded on it (unavailable): they cannot be moved off a
+  // host that is gone, nor deleted.
   rpc RemoveAgent(RemoveAgentRequest) returns (RemoveAgentResponse);
 }
 
@@ -702,6 +793,12 @@ service Orbs {
   // FAILED_PRECONDITION; a command that ran and failed is ABORTED; a result that is
   // not known (it may have happened) is UNKNOWN; an unreachable host is UNAVAILABLE.
   rpc PauseOrb(PauseOrbRequest) returns (PauseOrbResponse);
+  // Moves one stopped or sleeping orb to another agent, with its disk and, where the
+  // target can restore it, its memory checkpoint, and returns once it is there. A
+  // refusal, a failed move, or one a job from Amp cut short (all FAILED_PRECONDITION,
+  // ABORTED or UNAVAILABLE) leaves the orb on its agent as it was. The move goes on if
+  // the caller goes away. Takes the orb's id as PauseOrb does.
+  rpc MoveOrb(MoveOrbRequest) returns (MoveOrbResponse);
   // One orb in detail: its recent commands and Amp requests. NOT_FOUND for no match,
   // INVALID_ARGUMENT for a prefix that matches several orbs.
   rpc GetOrb(GetOrbRequest) returns (GetOrbResponse);
@@ -762,6 +859,8 @@ message OrbInfo {
   // spawn) finishes it, files and all, and starts a new orb. Otherwise that spawn is
   // refused and the orb kept, until it is deleted by force.
   optional bool next_spawn_deletes = 22;
+  // The agent the orb is being moved to.
+  string moving_to = 23;
 }
 
 message DiskUse {
@@ -851,6 +950,18 @@ message PauseOrbRequest {
 }
 
 message PauseOrbResponse {
+  string message = 1;
+}
+
+message MoveOrbRequest {
+  string amp_orb_id = 1;
+  string to_agent = 2;
+  // Move the orb without its memory checkpoint if the target cannot restore it. Without
+  // this such a move is refused.
+  bool lose_processes = 3;
+}
+
+message MoveOrbResponse {
   string message = 1;
 }
 

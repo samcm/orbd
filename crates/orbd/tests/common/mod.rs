@@ -353,6 +353,32 @@ offerings:
         self.agents.insert(id.to_string(), Some(child));
     }
 
+    /// Starts agent `id` as `wrap` makes of its usual command, e.g. in namespaces of its own.
+    pub fn start_agent_wrapped(
+        &mut self,
+        id: &str,
+        failpoints: &str,
+        wrap: impl FnOnce(&Command) -> Command,
+    ) {
+        if !self.tokens.contains_key(id) {
+            let token = self.join_token(id);
+            self.tokens.insert(id.to_string(), token);
+        }
+        let mut cmd = wrap(&self.agent_command(id, &self.tokens[id], failpoints));
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root().join(format!("agent-{id}.log")))
+            .unwrap();
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.agents.insert(id.to_string(), Some(child));
+    }
+
     /// Starts an agent that is not part of the initial cluster, with a given token.
     pub fn start_agent_with_token(&mut self, id: &str, token: &str) {
         self.tokens.insert(id.to_string(), token.to_string());

@@ -373,7 +373,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 .agent(id)
                 .orbs(room.iter().map(|o| o.amp_orb_id.as_str()))
                 .hint(format!(
-                    "orbs never move between agents: delete orbs there whose threads are gone, or pause idle ones (`orbd orb list --agent {id} --state running`)"
+                    "delete orbs there whose threads are gone, pause idle ones (`orbd orb list --agent {id} --state running`), or move some that are asleep to another agent (`orbd orb move <id> --to <agent>`)"
                 )),
             );
         }
@@ -731,6 +731,7 @@ mod tests {
             state_since_unix_ms: since,
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
+            moving_to: None,
             backend_id: None,
             overflow_agent: false,
             orb_type: "4vcpu-8gb".into(),

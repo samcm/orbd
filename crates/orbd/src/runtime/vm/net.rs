@@ -129,6 +129,26 @@ impl NetAttachment {
         Ok(att)
     }
 
+    /// The attachment of an orb moved here from another host: its guest keeps the
+    /// addresses `from` gave it (a restored guest has them configured), on an index of
+    /// this host. `from` is another host's word: anything [`tap`](Self::tap) could not
+    /// have made is refused.
+    pub fn moved(
+        orb: OrbId,
+        state_dir: &Path,
+        from: &Self,
+        owner: Option<Ids>,
+        restricted: bool,
+    ) -> Result<Self, String> {
+        let (network, prefix) = from.subnet()?;
+        let network: GuestNetwork = format!("{network}/{prefix}").parse()?;
+        let expect = Self::with_backend(orb, network, from.backend.clone());
+        if !from.is_tap() || *from != expect {
+            return Err("the orb's network attachment is not one orbd makes".into());
+        }
+        Self::tap(orb, state_dir, network, owner, restricted)
+    }
+
     /// The namespace and network index of a TAP attachment.
     fn tap_parts(&self) -> Option<(&str, u32)> {
         match &self.backend {
