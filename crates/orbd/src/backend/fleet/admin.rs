@@ -66,6 +66,10 @@ impl Admin for AdminService {
         &self,
         _: Request<pb::ListAgentsRequest>,
     ) -> Result<Response<pb::ListAgentsResponse>, Status> {
+        let shared_store = match &self.0.shared {
+            Some(s) => Some(s.state().await.map_err(internal)?),
+            None => None,
+        };
         let backend = self.0.id.to_string();
         let pools: std::collections::HashMap<String, PoolUse> = self
             .0
@@ -117,6 +121,7 @@ impl Admin for AdminService {
             agents,
             restored_unix_ms: st.restored.unwrap_or_default(),
             checks_removal: true,
+            shared_store,
         }))
     }
 

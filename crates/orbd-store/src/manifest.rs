@@ -7,11 +7,12 @@
 
 use crate::crypto::{ScopeKeys, TAG};
 use crate::read::{self, Want};
-use crate::{CHUNK, Cancel, Object, Store, disk};
+use crate::{CHUNK, Cancel, Damage, Object, Store, disk};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAGIC: &[u8; 8] = b"ORBDMAN1";
@@ -278,15 +279,22 @@ impl Manifest {
         o
     }
 
-    /// The manifest without its entries, and how many there must be.
-    fn decode_root(b: &[u8]) -> Result<(Self, usize)> {
+    /// The manifest without its entries, and how many there must be. Nothing in it takes
+    /// more memory than a disk of `size` can need.
+    fn decode_root(b: &[u8], size: u64) -> Result<(Self, usize)> {
         let mut r = Reader(b);
         ensure!(r.u32()? == ROOT, "unknown manifest version");
         ensure!(r.u32()? == CHUNK as u32, "another chunk size");
         let disk_size = r.u64()?;
+        ensure!(disk_size == size, "another disk size");
         let has_base = r.take(1)?[0];
         let base: [u8; 16] = r.take(16)?.try_into()?;
         let (np, n, entries) = (r.u32()?, r.u32()? as usize, r.u32()? as usize);
+        let chunks = disk_size.div_ceil(CHUNK as u64);
+        let most = chunks.div_ceil(PAGE as u64);
+        ensure!(n as u64 <= most, "more pages than the disk has");
+        ensure!(entries as u64 <= chunks, "more entries than the disk has");
+        ensure!(np as usize <= entries + n, "packs of nothing");
         let mut packs = Vec::new();
         for _ in 0..np {
             packs.push(Pack {
@@ -297,6 +305,8 @@ impl Manifest {
         let mut no = r.col(n)?;
         undo(&mut no);
         ensure!(no.is_sorted_by(|a, b| a < b), "pages out of order");
+        let last = no.last().map_or(0, |n| *n as u64 + 1);
+        ensure!(last <= most, "page beyond the disk");
         let locs = r.locs(n)?;
         let ids = r.take(n.checked_mul(32).context("too many pages")?)?;
         ensure!(r.0.is_empty(), "trailing bytes");
@@ -335,6 +345,53 @@ impl Manifest {
                 Src::Own { loc, .. } => check_loc(&self.packs, &loc)?,
             }
         }
+        self.check_slots()
+    }
+
+    /// Everything at one place is the same chunk. Otherwise one entry's check would pass
+    /// for another's.
+    fn check_slots(&self) -> Result<()> {
+        let at = |i: u32| -> Option<(Loc, &[u8; 32])> {
+            let i = i as usize;
+            match self.entries.get(i) {
+                Some(e) => match &e.src {
+                    Src::Own { id, loc } => Some((*loc, id)),
+                    Src::Base(_) => None,
+                },
+                None => {
+                    let p = self.pages.get(i - self.entries.len())?;
+                    Some((p.loc, &p.id))
+                }
+            }
+        };
+        let mut all: Vec<(u32, u32, u32)> = (0..(self.entries.len() + self.pages.len()) as u32)
+            .filter_map(|i| at(i).map(|(l, _)| (l.pack, l.slot, i)))
+            .collect();
+        all.sort_unstable();
+        for two in all.windows(2) {
+            let ((p, s, a), (q, t, b)) = (two[0], two[1]);
+            ensure!(
+                (p, s) != (q, t) || at(a) == at(b),
+                "two chunks in one place"
+            );
+        }
+        Ok(())
+    }
+
+    /// Everything it refers to in `base` is there, and as long as it must be.
+    pub fn check_base(&self, base: &Manifest) -> Result<()> {
+        let len = disk::chunk_len;
+        for e in &self.entries {
+            let Src::Base(p) = e.src else { continue };
+            let b = base.entries.get(p as usize);
+            let fits = b.is_some_and(|b| {
+                matches!(b.src, Src::Own { .. })
+                    && len(base.disk_size, b.index) == len(self.disk_size, e.index)
+            });
+            if !fits {
+                return Err(anyhow::anyhow!("no such chunk in the base").context(Damage));
+            }
+        }
         Ok(())
     }
 
@@ -359,9 +416,17 @@ impl Manifest {
         });
         let pages = Arc::new(Mutex::new(Vec::new()));
         let out = pages.clone();
+        let found = AtomicUsize::new(0);
         let decode = move |w: &Want, d: &[u8]| {
             let no = w.indexes[0];
-            let p = decode_page(d, no, &packs).with_context(|| format!("page {no}"))?;
+            let p = decode_page(d, no, &packs)
+                .and_then(|p| {
+                    let sum = found.fetch_add(p.len(), Ordering::Relaxed) + p.len();
+                    ensure!(sum <= n, "more entries than it says");
+                    Ok(p)
+                })
+                .context(Damage)
+                .with_context(|| format!("page {no}"))?;
             out.lock().unwrap_or_else(|e| e.into_inner()).push((no, p));
             Ok(())
         };
@@ -380,12 +445,14 @@ impl Manifest {
         .with_context(what)?;
         let mut pages = std::mem::take(&mut *pages.lock().unwrap_or_else(|e| e.into_inner()));
         pages.sort_unstable_by_key(|p| p.0);
-        m.entries = pages.into_iter().flat_map(|p| p.1).collect();
+        m.entries
+            .reserve_exact(pages.iter().map(|p| p.1.len()).sum());
+        pages.into_iter().for_each(|p| m.entries.extend(p.1));
         let check = || {
             ensure!(m.entries.len() == n, "entries are missing");
             m.check()
         };
-        check().with_context(what)?;
+        check().context(Damage).with_context(what)?;
         Ok(m)
     }
 
@@ -396,13 +463,16 @@ impl Manifest {
 
     async fn load_root(store: &Store, keys: &ScopeKeys, v: &VersionRef) -> Result<(Self, usize)> {
         let what = || format!("manifest {} of {}", v.seq, v.scope);
-        ensure!(
-            v.bytes <= crate::MAX_OBJECT as u64,
-            "{} is too large",
-            what()
-        );
-        let obj = store.get(&v.object()?, v.bytes).await?;
-        Self::open_root(keys, v, &obj).with_context(what)
+        let fits = || {
+            ensure!(v.bytes <= crate::MAX_OBJECT as u64, "too large");
+            v.object()
+        };
+        let obj = store
+            .get(&fits().context(Damage).with_context(what)?, v.bytes)
+            .await?;
+        Self::open_root(keys, v, &obj)
+            .context(Damage)
+            .with_context(what)
     }
 
     fn open_root(keys: &ScopeKeys, v: &VersionRef, obj: &[u8]) -> Result<(Self, usize)> {
@@ -419,8 +489,8 @@ impl Manifest {
         let body = keys
             .manifest(&id)
             .open(0, &keys.manifest_aad(v.seq, &id), &mut body)?;
-        let (m, n) = Self::decode_root(&zstd::bulk::decompress(body, body_len(body)?)?)?;
-        ensure!(m.disk_size == v.disk_size, "another disk size");
+        let (m, n) =
+            Self::decode_root(&zstd::bulk::decompress(body, body_len(body)?)?, v.disk_size)?;
         let base = v.base.as_ref().map(|b| b.id16()).transpose()?;
         ensure!(m.base == base, "another base");
         Ok((m, n))
@@ -487,7 +557,7 @@ mod tests {
         }
     }
     fn reread(m: &Manifest, pages: &[(u32, Vec<u8>)]) -> Result<Manifest> {
-        let (mut r, n) = Manifest::decode_root(&m.encode_root())?;
+        let (mut r, n) = Manifest::decode_root(&m.encode_root(), sample().disk_size)?;
         let packs = (0..).zip(&r.packs).map(|(i, p)| (p.id, i)).collect();
         for (no, b) in pages {
             r.entries.extend(decode_page(b, *no, &packs)?);
@@ -505,7 +575,10 @@ mod tests {
         assert_eq!(reread(&m, &pages).unwrap(), m);
         let root = m.encode_root();
         for n in 0..root.len() {
-            assert!(Manifest::decode_root(&root[..n]).is_err(), "cut at {n}");
+            assert!(
+                Manifest::decode_root(&root[..n], m.disk_size).is_err(),
+                "cut at {n}"
+            );
         }
         for n in 0..pages[0].1.len() {
             let cut = [(0, pages[0].1[..n].to_vec())];
@@ -526,6 +599,56 @@ mod tests {
         bad(&|m| m.packs[1].len = 123);
         bad(&|m| m.pages[0].loc.pack = 2);
         bad(&|m| m.base = None);
+    }
+
+    /// One place cannot hold two chunks: checking one would pass for the other.
+    #[test]
+    fn refuses_two_chunks_in_one_place() {
+        let bad = |f: &dyn Fn(&mut Loc, &mut [u8; 32])| {
+            let mut m = sample();
+            let Src::Own { mut id, mut loc } = m.entries[5].src else {
+                unreachable!()
+            };
+            f(&mut loc, &mut id);
+            m.entries[5].src = Src::Own { id, loc };
+            let e = reread(&m, &m.encode_pages()).unwrap_err();
+            assert!(e.to_string().contains("two chunks"), "{e:#}");
+        };
+        bad(&|_, id| id[0] ^= 1);
+        bad(&|l, _| l.off += 1);
+        bad(&|l, _| l.len -= 1);
+        let mut m = sample();
+        m.pages[0].loc = Loc {
+            pack: 1,
+            slot: 2,
+            off: 24,
+            len: 100,
+        };
+        assert!(reread(&m, &m.encode_pages()).is_err(), "a page and a chunk");
+    }
+
+    /// Whoever holds a scope's key can seal any root: nothing is allocated for more than
+    /// the disk can have.
+    #[test]
+    fn a_root_is_no_larger_than_its_disk() {
+        let root = |f: &dyn Fn(&mut Manifest)| {
+            let mut m = sample();
+            f(&mut m);
+            let r = Manifest::decode_root(&m.encode_root(), sample().disk_size);
+            r.map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(root(&|_| {}), Ok(()));
+        let e = root(&|m| m.entries = vec![m.entries[0]; 602]).unwrap_err();
+        assert!(e.contains("more entries"), "{e}");
+        let e = root(&|m| m.pages[0].no = 3).unwrap_err();
+        assert!(e.contains("beyond the disk"), "{e}");
+        let pages = |m: &mut Manifest| {
+            m.pages = (0..4).map(|no| Page { no, ..m.pages[0] }).collect();
+        };
+        assert!(root(&pages).unwrap_err().contains("more pages"));
+        let e = root(&|m| m.packs = vec![m.packs[0].clone(); 8]).unwrap_err();
+        assert!(e.contains("packs of nothing"), "{e}");
+        assert!(root(&|m| m.disk_size *= 2).unwrap_err().contains("size"));
     }
 
     /// Packs listed in another order, or more of them, leave a page's bytes alone.

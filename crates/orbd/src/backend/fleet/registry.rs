@@ -217,6 +217,7 @@ pub fn remove(
          WHERE agent_id = ?1 AND redeemed_ms IS NULL AND revoked_ms IS NULL",
         params![agent_id, now],
     )?;
+    super::shared_store::forget_agent(&tx, agent_id)?;
     let known = agents + tokens > 0 || registered(&tx, agent_id)?;
     tx.commit()?;
     Ok(match known {

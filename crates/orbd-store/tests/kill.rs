@@ -16,7 +16,7 @@ async fn child() {
         return;
     };
     let _s = fail::FailScenario::setup();
-    let b = Bucket::open("store").unwrap();
+    let b = Bucket::open("store").await.unwrap();
     let s = State::new("state.json".into());
     match what.as_str() {
         "put" => {

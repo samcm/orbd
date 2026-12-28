@@ -97,21 +97,114 @@ impl AgentJson {
     }
 }
 
-/// The agents, and when the coordinator's database was found to be from a backup, if agents
-/// are still to connect since.
-async fn list_agents(socket: &Path) -> Result<(Vec<AgentJson>, Option<u64>), CliError> {
+/// The shared store (`store:` in the coordinator's configuration).
+#[derive(Clone, Debug, Serialize)]
+pub struct StoreJson {
+    pub url: String,
+    /// Why it is not used now.
+    pub problem: Option<String>,
+    /// None until it was counted, soon after the coordinator started.
+    pub used_bytes: Option<u64>,
+    pub max_bytes: u64,
+    pub project_snapshots: u32,
+    pub images: u32,
+    pub last_gc_unix_ms: Option<u64>,
+    pub last_stored_unix_ms: Option<u64>,
+}
+
+impl StoreJson {
+    fn from_pb(s: pb::SharedStoreState) -> Self {
+        let at = |ms: u64| Some(ms).filter(|ms| *ms > 0);
+        Self {
+            problem: Some(s.problem).filter(|p| !p.is_empty()),
+            used_bytes: at(s.last_gc_unix_ms).map(|_| s.used_bytes),
+            max_bytes: s.max_bytes,
+            project_snapshots: s.snapshots,
+            images: s.images,
+            last_gc_unix_ms: at(s.last_gc_unix_ms),
+            last_stored_unix_ms: at(s.last_stored_unix_ms),
+            url: s.url,
+        }
+    }
+
+    fn line(&self, now: u64) -> String {
+        let used = self.used_bytes.map_or("not counted yet".into(), gib);
+        let stored = match self.last_stored_unix_ms {
+            Some(ms) => format!("last stored {} ago", age(now.saturating_sub(ms))),
+            None => "nothing stored since the coordinator started".into(),
+        };
+        format!(
+            "shared store {}: {}, {used} of {}, {} project snapshots, {} images, {stored}",
+            self.url,
+            if self.problem.is_some() {
+                "off"
+            } else {
+                "in use"
+            },
+            gib(self.max_bytes),
+            self.project_snapshots,
+            self.images,
+        )
+    }
+
+    fn problems(&self, now: u64) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let p = |kind, message| Problem::new(Severity::Warning, kind, message);
+        if let Some(why) = &self.problem {
+            let message = format!(
+                "the shared store is not used, so new orbs on another agent than their project \
+                 snapshot's start from their image: {why}"
+            );
+            out.push(p("store_off", message).hint("tried again every minute".into()));
+        }
+        // It runs hourly.
+        let old = |ms: u64| now.saturating_sub(ms) > 3 * 3_600_000;
+        if self.problem.is_none() && self.last_gc_unix_ms.is_some_and(old) {
+            let message = "the shared store was not cleaned up for hours".into();
+            out.push(p("store_not_cleaned", message).hint("see the coordinator's log".into()));
+        }
+        if let Some(used) = self.used_bytes.filter(|u| *u >= self.max_bytes) {
+            let mut full = p(
+                "store_full",
+                format!(
+                    "the shared store is full ({} of {}) and takes nothing more",
+                    gib(used),
+                    gib(self.max_bytes)
+                ),
+            )
+            .hint("snapshots not fetched for longest are deleted soon; or raise `max_gib`, or free space on its disk".into());
+            full.bytes = Some(used);
+            full.severity = Severity::Info;
+            out.push(full);
+        }
+        out
+    }
+}
+
+struct Listed {
+    agents: Vec<AgentJson>,
+    /// When the coordinator's database was found to be from a backup, if agents are still
+    /// to connect since.
+    restored: Option<u64>,
+    store: Option<StoreJson>,
+}
+
+async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
     let r = admin_client(socket)
         .await?
         .list_agents(pb::ListAgentsRequest {})
         .await
         .map_err(|s| CliError::from_status(&s, Some("listing agents")))?
         .into_inner();
-    let agents = r.agents.iter().map(AgentJson::from_pb).collect();
-    Ok((agents, Some(r.restored_unix_ms).filter(|ms| *ms > 0)))
+    Ok(Listed {
+        agents: r.agents.iter().map(AgentJson::from_pb).collect(),
+        restored: Some(r.restored_unix_ms).filter(|ms| *ms > 0),
+        store: r.shared_store.map(StoreJson::from_pb),
+    })
 }
 
 pub async fn agents(socket: &Path) -> Result<Vec<AgentJson>, CliError> {
-    Ok(list_agents(socket).await?.0)
+    Ok(list_agents(socket).await?.agents)
 }
 
 /// `orbd agent list`: one line per agent, or `{"agents": [...]}` with `json`.
@@ -202,10 +295,13 @@ Problem kinds (stable; `kind` in --json), worst first:
   database_restored   the coordinator's database was put back from a backup, and agents have
                       not connected since. A backup from the coordinator's last run is not
                       noticed: after putting any back, connect all agents first
+  store_off           the shared store does not work, or is not the right one
+  store_not_cleaned   nothing was deleted from the shared store for hours, nor anything counted
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
                       pauses the orb of a deleted thread)
+  store_full          the shared store takes nothing more until something is deleted
   thread_checks_failing
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
@@ -776,7 +872,11 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
-    let (agents, restored_at) = list_agents(socket).await?;
+    let Listed {
+        agents,
+        restored: restored_at,
+        store,
+    } = list_agents(socket).await?;
     let listed = fetch(socket).await?;
     let orbs: Vec<OrbJson> = listed
         .orbs
@@ -798,6 +898,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         );
     }
     problems.extend(restored_at.map(|at| restored(&agents, at, now)));
+    problems.extend(store.iter().flat_map(|s| s.problems(now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
     if json {
@@ -808,6 +909,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             healthy: bool,
             thresholds_secs: Thresholds,
             agents: &'a [AgentJson],
+            /// None without `store:` in the coordinator's configuration.
+            shared_store: Option<StoreJson>,
             orb_counts: OrbCounts,
             problems: &'a [Problem],
         }
@@ -816,6 +919,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             healthy,
             thresholds_secs: t,
             agents: &agents,
+            shared_store: store,
             orb_counts: counts(&orbs),
             problems: &problems,
         });
@@ -877,6 +981,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         extra(c.faulted, "faulted"),
         extra(c.other, "other"),
     ));
+    if let Some(s) = &store {
+        out.push_str(&format!("{}\n", s.line(now)));
+    }
     if problems.is_empty() {
         out.push_str("\nno problems\n");
     } else {
@@ -944,6 +1051,40 @@ mod tests {
             queued_requests: 0,
             next_spawn_deletes: None,
         }
+    }
+
+    #[test]
+    fn the_shared_stores_state_is_told() {
+        let state = pb::SharedStoreState {
+            url: "/store".into(),
+            used_bytes: 3 * G,
+            max_bytes: 10 * G,
+            snapshots: 4,
+            last_gc_unix_ms: NOW - 1000,
+            last_stored_unix_ms: NOW - 600_000,
+            ..Default::default()
+        };
+        let kinds = |s: &pb::SharedStoreState| {
+            let p = StoreJson::from_pb(s.clone()).problems(NOW);
+            p.iter().map(|p| p.kind).collect::<Vec<_>>()
+        };
+        assert!(kinds(&state).is_empty());
+        let line = StoreJson::from_pb(state.clone()).line(NOW);
+        assert!(
+            line.contains("in use, 3.0 GiB of 10.0 GiB, 4 project"),
+            "{line}"
+        );
+        let with = |f: fn(&mut pb::SharedStoreState)| {
+            let mut s = state.clone();
+            f(&mut s);
+            s
+        };
+        assert_eq!(kinds(&with(|s| s.problem = "gone".into())), ["store_off"]);
+        assert_eq!(kinds(&with(|s| s.used_bytes = 10 * G)), ["store_full"]);
+        let late = with(|s| s.last_gc_unix_ms -= DAY);
+        assert_eq!(kinds(&late), ["store_not_cleaned"]);
+        let new = StoreJson::from_pb(with(|s| s.last_gc_unix_ms = 0));
+        assert!(new.line(NOW).contains("not counted yet"));
     }
 
     fn agent(id: &str, state: &str, free: u64, reserve: u64, overflow: bool) -> AgentJson {

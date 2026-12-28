@@ -3,12 +3,12 @@
 
 use crate::crypto::ScopeKeys;
 use crate::manifest::{Loc, Manifest, Pack, Src};
-use crate::{CHUNK, Cancel, Object, Store, blocking};
+use crate::{CHUNK, Cancel, Damage, Object, Store, blocking};
 use anyhow::{Context, Result, bail, ensure};
 use futures::TryStreamExt;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Unwanted bytes read rather than starting another request.
 const GAP: u64 = 256 << 10;
@@ -32,10 +32,11 @@ struct Span {
 
 /// Resolves entries of `m` to the scope that holds them, one [`Want`] per stored chunk.
 pub fn wants(m: &Manifest, indexes: impl Fn(u32) -> bool) -> Vec<Want> {
-    let mut by: BTreeMap<(u32, u32), Want> = BTreeMap::new();
+    // By the id too: each reader gets what its entry names, or an error.
+    let mut by: BTreeMap<(u32, u32, [u8; 32]), Want> = BTreeMap::new();
     for e in m.entries.iter().filter(|e| indexes(e.index)) {
         if let Src::Own { id, loc } = e.src {
-            by.entry((loc.pack, loc.slot))
+            by.entry((loc.pack, loc.slot, id))
                 .or_insert(Want {
                     loc,
                     id,
@@ -101,10 +102,6 @@ pub async fn fetch(
                     id: s.pack.id,
                 };
                 let b = store.get_range(&path, s.range.clone()).await?;
-                ensure!(
-                    b.len() as u64 == s.range.end - s.range.start,
-                    "{path} is cut short"
-                );
                 total.fetch_add(b.len() as u64, Ordering::Relaxed);
                 blocking(move || {
                     let mut b = Vec::from(b);
@@ -120,6 +117,7 @@ pub async fn fetch(
                                 ensure!(keys.chunk_id(&p) == w.id, "other content than its id");
                                 Ok(p)
                             })
+                            .context(Damage)
                             .with_context(|| {
                                 format!("chunk {} of {}", w.loc.slot, hex::encode(s.pack.id))
                             })?;
@@ -134,6 +132,18 @@ pub async fn fetch(
     Ok(total.into_inner())
 }
 
+/// Its length fits the places in the disk that hold it.
+pub fn check_len(disk_size: u64, w: &Want, len: usize) -> Result<()> {
+    for i in &w.indexes {
+        let fits = len == crate::disk::chunk_len(disk_size, *i);
+        ensure!(
+            fits,
+            anyhow::anyhow!("chunk {i} has another length").context(Damage)
+        );
+    }
+    Ok(())
+}
+
 fn unpack(b: &[u8]) -> Result<Vec<u8>> {
     match b.split_first() {
         Some((0, d)) => Ok(d.to_vec()),
@@ -142,25 +152,42 @@ fn unpack(b: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Reads and checks every chunk of a version.
+/// Stored chunks found whole: pack, place (of its pack 0), id; and how long they are.
+pub type Checked = Arc<Mutex<HashMap<([u8; 16], Loc, [u8; 32]), usize>>>;
+
+/// Reads and checks every chunk of a version that is not in `checked` yet.
 pub async fn verify(
     store: &Store,
     scope: &str,
     keys: &ScopeKeys,
     m: &Manifest,
     parallel: usize,
+    checked: &Checked,
 ) -> Result<u64> {
-    let size = m.disk_size;
+    let place = |packs: &[Pack], w: &Want| {
+        let loc = Loc { pack: 0, ..w.loc };
+        (packs[w.loc.pack as usize].id, loc, w.id)
+    };
+    let mut all = wants(m, |_| true);
+    {
+        let known = checked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fits = Ok(());
+        all.retain(|w| match known.get(&place(&m.packs, w)) {
+            Some(len) => {
+                fits = std::mem::replace(&mut fits, Ok(())).and(check_len(m.disk_size, w, *len));
+                false
+            }
+            None => true,
+        });
+        fits?;
+    }
+    let (size, packs, checked) = (m.disk_size, m.packs.clone(), checked.clone());
     let check = move |w: &Want, d: &[u8]| {
-        for i in &w.indexes {
-            ensure!(
-                d.len() == crate::disk::chunk_len(size, *i),
-                "chunk {i} has another length"
-            );
-        }
+        check_len(size, w, d.len())?;
+        let mut c = checked.lock().unwrap_or_else(|e| e.into_inner());
+        c.insert(place(&packs, w), d.len());
         Ok(())
     };
-    let all = wants(m, |_| true);
     let c = Cancel::default();
     fetch(
         store,
@@ -173,4 +200,33 @@ pub async fn verify(
         Arc::new(check),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::Entry;
+
+    /// A place that two entries give different ids is read for both, so that the one
+    /// that lies is noticed.
+    #[test]
+    fn every_id_is_checked() {
+        let loc = Loc {
+            pack: 0,
+            slot: 0,
+            off: 24,
+            len: 99,
+        };
+        let e = |index, id| Entry {
+            index,
+            src: Src::Own { id: [id; 32], loc },
+        };
+        let m = Manifest {
+            entries: vec![e(0, 1), e(1, 2), e(2, 1)],
+            ..Default::default()
+        };
+        let w = wants(&m, |_| true);
+        let w: Vec<_> = w.iter().map(|w| (w.id[0], w.indexes.clone())).collect();
+        assert_eq!(w, [(1, vec![0, 2]), (2, vec![1])]);
+    }
 }

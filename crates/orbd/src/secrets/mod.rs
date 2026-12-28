@@ -41,10 +41,20 @@ pub fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, SecretError> {
         path: path.display().to_string(),
         source,
     })?;
+    if let Some(mode) = open_to_others(path) {
+        tracing::warn!(path = %path.display(), mode = format!("{mode:o}"), "others on this host may read this key: chmod 600 it");
+    }
     let mut bytes = Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(Zeroizing::new(raw).trim(), &mut bytes[..])
         .map_err(|_| SecretError::KeyFormat(path.display().to_string()))?;
     Ok(bytes)
+}
+
+/// The file's mode, if it lets others than its owner at it.
+fn open_to_others(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then_some(mode)
 }
 
 /// Writes a new random key to `path` (mode 0600, fsynced). The temporary file keeps a
@@ -279,6 +289,18 @@ pub fn redact(text: &str, env: &PermittedGuestEnv) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_others_can_read_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        create_key(&key).unwrap();
+        assert_eq!(open_to_others(&key), None);
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(open_to_others(&key), Some(0o640));
+        read_key(&key).unwrap();
+    }
 
     fn env(vars: &[(&str, &str)]) -> PermittedGuestEnv {
         PermittedGuestEnv(

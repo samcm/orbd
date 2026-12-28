@@ -52,8 +52,9 @@ impl Default for PutOptions {
 pub struct Task {
     pub scope: String,
     pub keys: ScopeKeys,
-    /// The new version's number. A number is used for one put only.
+    /// The new version's number and id. They are used for one put only.
     pub seq: u64,
+    pub id: [u8; 16],
     /// The version whose chunks are used again, of the same scope.
     pub last: Option<VersionRef>,
     /// A version of another scope, itself without a base, whose chunks may be referred to.
@@ -406,8 +407,7 @@ pub async fn put(
     rep.packs_total = m.packs.len();
     rep.pack_bytes = packer.bytes;
 
-    let seq = t.seq;
-    let id = crypto::random()?;
+    let (seq, id) = (t.seq, t.id);
     let obj = m.seal(keys, seq, &id)?;
     let v = VersionRef {
         scope: scope.clone(),

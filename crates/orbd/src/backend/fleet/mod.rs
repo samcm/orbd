@@ -23,6 +23,7 @@ pub(crate) mod capabilities;
 mod registry;
 mod server;
 mod shared_store;
+pub(crate) use shared_store::{DOWN as STORE_DOWN, published};
 mod transfer;
 
 use super::{

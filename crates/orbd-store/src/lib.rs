@@ -25,6 +25,7 @@ macro_rules! crash_point {
 pub mod bucket;
 pub mod crypto;
 pub mod disk;
+mod folder;
 pub mod gc;
 pub mod get;
 pub mod manifest;
@@ -194,12 +195,13 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .context("a worker panicked")?
 }
 
-/// Whether `e` says something of what is stored (missing, altered), not of the way to it.
+/// In errors about what is stored (missing, cut short, altered), not about the way to it.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("not as it was stored")]
+pub struct Damage;
+
 pub fn is_damage(e: &anyhow::Error) -> bool {
-    !e.chain().any(|c| {
-        let store = c.downcast_ref::<object_store::Error>();
-        store.is_some_and(|e| !matches!(e, object_store::Error::NotFound { .. }))
-    })
+    e.is::<Damage>()
 }
 
 pub fn now_ms() -> u64 {

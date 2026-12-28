@@ -269,6 +269,57 @@ fn a_slow_store_holds_nothing_up() {
     starts_from_it(&c, "amp-3");
 }
 
+/// How long an orb waits is up to the operator, whatever time its spawn has.
+#[test]
+fn an_orb_waits_no_longer_than_it_is_told() {
+    let mut c = cluster();
+    c.agent_env
+        .push(("ORBD_STORE_WAIT_SECS".into(), "3".into()));
+    let mut c = publish(c, "store::get_ms=return(4000)", "", 8);
+    wait_stored(&c, 1);
+    only_b(&mut c, "");
+    let t = Instant::now();
+    starts_from_image(&c, B, "amp-2", K1);
+    assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+    wait_until(LONG, "the snapshot on agent-b", || {
+        snapshot(&c, B, "project-1").exists()
+    });
+    starts_from_it(&c, "amp-3");
+}
+
+/// The store is away for a while in the middle of a long upload, which goes on when it is
+/// back, with what it had stored. Meanwhile `orbd status` says so.
+#[test]
+fn storing_goes_on_after_the_store_was_away() {
+    let mut c = cluster();
+    c.agent_env.push(("ORBD_MOVE_MIB_S".into(), "8".into()));
+    let mut c = publish(c, "store::down_ms=return(3000)", "", 42);
+    let packs = |c: &Cluster| {
+        let scopes = std::fs::read_dir(store_dir(c).join("packs"));
+        let scopes = scopes.into_iter().flatten().flatten();
+        let n = scopes.map(|s| std::fs::read_dir(s.path()).unwrap().count());
+        n.sum::<usize>()
+    };
+    wait_until(LONG, "a first pack", || packs(&c) > 0);
+    let away = c.root().join("away");
+    std::fs::rename(store_dir(&c), &away).unwrap();
+    wait_until(LONG, "the store's loss told", || {
+        c.admin(&["status"])
+            .stdout
+            .contains("shared store is not used")
+    });
+    std::fs::rename(&away, store_dir(&c)).unwrap();
+    wait_stored(&c, 1);
+    assert!(!c.logs().contains("not stored in the shared store"));
+    let status = c.admin(&["status"]).stdout;
+    assert!(
+        status.contains("in use") && status.contains("1 project snapshots"),
+        "{status}"
+    );
+    only_b(&mut c, "");
+    starts_from_it(&c, "amp-2");
+}
+
 /// Processes killed at every step of storing: the next start stores it whole.
 #[test]
 fn storing_survives_crashes() {
@@ -457,7 +508,8 @@ fn agents_are_kept_to_their_own_tasks() {
         let end = pb::StoreEndRequest {
             token: t.token.clone(),
             version: t.version.clone(),
-            damaged: false,
+            fetched: true,
+            ..Default::default()
         };
         assert!(b.store_end(end.clone()).await.is_err());
         assert!(a.store_end(end.clone()).await.is_ok());

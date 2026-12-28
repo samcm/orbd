@@ -257,13 +257,13 @@ pub struct WakeConfig {
 #[serde(deny_unknown_fields)]
 pub struct StoreConfig {
     /// A folder that exists, or `s3://bucket` (the coordinator's environment has
-    /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for other servers than Amazon's,
+    /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and, for other servers than Amazon's,
     /// `AWS_ENDPOINT`).
     pub url: String,
     /// The key everything stored is encrypted under; made when the store is first used.
     /// Default `store.key` in `state_dir`. Never put it in the store.
     pub key_file: Option<PathBuf>,
-    /// Nothing more is stored once it holds this much.
+    /// Once it holds this much, the snapshots go that were not fetched for longest.
     #[serde(default = "default_store_max_gib")]
     pub max_gib: u64,
     /// Agents whose prepared images the others use instead of preparing their own. All

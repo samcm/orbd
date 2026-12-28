@@ -194,6 +194,7 @@ impl State {
                 scope: scope.into(),
                 keys: ScopeKeys::new(scope, &row.key),
                 seq: row.next_seq,
+                id: orbd_store::crypto::random().unwrap(),
                 last,
                 base: base.map(|v| (v.clone(), self.keys(&v.scope))),
                 packs: b.packs(scope).await?,
@@ -254,6 +255,9 @@ impl State {
                 }))
             };
             let r = orbd_store::gc::gc(b, &scope, std::time::Duration::ZERO, live).await?;
+            if let Some(e) = r.unreadable {
+                return Err(e);
+            }
             sum.deleted += r.deleted;
             sum.kept_bytes += r.kept_bytes;
             sum.busy |= r.busy;
@@ -266,9 +270,10 @@ impl State {
         let store: orbd_store::Store = std::sync::Arc::new(b.clone());
         for (scope, r) in self.load().scopes {
             let k = ScopeKeys::new(&scope, &r.key);
+            let checked = Default::default();
             for v in &r.versions {
                 let m = orbd_store::manifest::Manifest::load(&store, &k, v).await?;
-                orbd_store::read::verify(&store, &scope, &k, &m, 4).await?;
+                orbd_store::read::verify(&store, &scope, &k, &m, 4, &checked).await?;
             }
         }
         Ok(())

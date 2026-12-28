@@ -1218,6 +1218,16 @@ pub fn apply_completion(
             reserve_for(&tx, orb.id, &outcome.observed)?;
         }
     }
+    if let (
+        Action::Pause {
+            publish_snapshot: Some(asked),
+        },
+        SnapshotDisposition::Published { snapshot },
+    ) = (&cmd.action, &outcome.snapshot)
+        && snapshot.key == *asked
+    {
+        crate::backend::fleet::published(&tx, &orb, asked, now)?;
+    }
     tx.execute(
         "DELETE FROM secret_payloads WHERE owner = ?1",
         params![key.operation_id.to_string()],

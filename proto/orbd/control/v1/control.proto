@@ -462,6 +462,8 @@ message StoreTask {
   uint32 lease_secs = 10;
   // To fetch: key of the image that `base` is; an agent that has it copies from it.
   string base_image = 11;
+  // To store: the new version's id (hex).
+  string id = 12;
 }
 
 message StorePack {
@@ -492,6 +494,8 @@ message StoreEndRequest {
   string version = 2;
   // What was fetched is not what was stored: the coordinator checks it.
   bool damaged = 3;
+  // The project snapshot is on the agent now: new orbs can start from it there.
+  bool fetched = 4;
 }
 
 message StoreAck {}
@@ -954,6 +958,24 @@ message ListAgentsResponse {
   uint64 restored_unix_ms = 2;
   // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
   bool checks_removal = 3;
+  // Not set without `store` in the configuration.
+  SharedStoreState shared_store = 4;
+}
+
+message SharedStoreState {
+  string url = 1;
+  // Why it is not used now; empty if it is.
+  string problem = 2;
+  // Bytes in it, once `last_gc_unix_ms` is set, and what it may hold: `max_gib`, or less
+  // if the folder's disk is smaller.
+  uint64 used_bytes = 3;
+  uint64 max_bytes = 4;
+  uint32 snapshots = 5;
+  uint32 images = 6;
+  // When it was last cleaned up and counted, and something last stored; 0: not since the
+  // coordinator started.
+  uint64 last_gc_unix_ms = 7;
+  uint64 last_stored_unix_ms = 8;
 }
 
 message TakeOverRequest {}

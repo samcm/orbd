@@ -1,4 +1,4 @@
-//! Rebuilds a disk: from a base image and an older copy on this host as far as their
+//! Rebuilds a disk: from a base image and older copies on this host as far as their
 //! content matches, the rest from the store.
 
 use crate::crypto::ScopeKeys;
@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 pub struct GetOptions {
     /// The raw base image the base version was made from, or one like it.
     pub base_image: Option<PathBuf>,
-    /// Any older copy of this disk.
-    pub old_copy: Option<PathBuf>,
+    /// Older copies of this disk, or images it was made from, the likeliest first.
+    pub old_copies: Vec<PathBuf>,
     pub threads: usize,
     pub downloads: usize,
     /// Disk bytes rebuilt per second.
@@ -29,7 +29,7 @@ impl Default for GetOptions {
     fn default() -> Self {
         Self {
             base_image: None,
-            old_copy: None,
+            old_copies: Vec::new(),
             threads: 4,
             downloads: 8,
             rate: Arc::new(RateLimit::new(0)),
@@ -101,11 +101,8 @@ async fn run(
             Some((k.clone(), Arc::new(bm), b.scope.clone()))
         }
     };
-    for e in &m.entries {
-        if let Src::Base(p) = e.src {
-            let (_, b, _) = base.as_ref().context("no base")?;
-            ensure!((p as usize) < b.entries.len(), "no such chunk in the base");
-        }
+    if let Some((_, b, _)) = &base {
+        m.check_base(b)?;
     }
     let total = m.entries.len() as u64 * CHUNK as u64;
     ensure!(
@@ -128,15 +125,15 @@ async fn run(
 
     // One flag per entry: each is written exactly once, whatever it comes from.
     let done: Arc<Vec<AtomicBool>> = Arc::new(m.entries.iter().map(|_| false.into()).collect());
-    if o.base_image.is_some() || o.old_copy.is_some() {
+    if o.base_image.is_some() || !o.old_copies.is_empty() {
         // Copies that vanished meanwhile, or cannot be read, are done without.
-        let open = |p: &Option<PathBuf>| p.as_deref().and_then(|p| Disk::open(p).ok());
+        let open = |p: &PathBuf| Disk::open(p).ok();
         let l = Local {
             m: m.clone(),
             keys: keys.clone(),
             base: base.as_ref().map(|(k, b, _)| (k.clone(), b.clone())),
-            image: open(&o.base_image),
-            old: open(&o.old_copy),
+            image: o.base_image.as_ref().and_then(open),
+            old: o.old_copies.iter().filter_map(open).collect(),
             sink: sink.clone(),
             done: done.clone(),
             cancel: o.cancel.clone(),
@@ -161,7 +158,9 @@ async fn run(
         // Aligned buffers for writes past the page cache, reused.
         let bufs: Mutex<Vec<Buf>> = Mutex::new(Vec::new());
         let (cancel, rate, progress) = (o.cancel.clone(), o.rate.clone(), o.progress.clone());
+        let size = m.disk_size;
         Arc::new(move |w, data| {
+            read::check_len(size, w, data.len())?;
             let bufs = || bufs.lock().unwrap_or_else(|e| e.into_inner());
             let spare = bufs().pop();
             let mut buf = spare.unwrap_or_else(|| Buf::new(CHUNK));
@@ -228,7 +227,7 @@ struct Local {
     keys: ScopeKeys,
     base: Option<(ScopeKeys, Arc<Manifest>)>,
     image: Option<Disk>,
-    old: Option<Disk>,
+    old: Vec<Disk>,
     sink: Arc<Sink>,
     done: Arc<Vec<AtomicBool>>,
     cancel: Cancel,
@@ -260,14 +259,10 @@ impl Local {
                         (id, k, Some(b.index))
                     }
                 };
-                let tries = [
-                    (self.image.as_ref(), in_image, &image),
-                    (self.old.as_ref(), Some(e.index), &old),
-                ];
-                for (disk, at, n) in tries {
-                    let (Some(d), Some(at)) = (disk, at) else {
-                        continue;
-                    };
+                let in_image = self.image.as_ref().zip(in_image);
+                let tries = in_image.map(|(d, at)| (d, at, &image)).into_iter();
+                let tries = tries.chain(self.old.iter().map(|d| (d, e.index, &old)));
+                for (d, at, n) in tries {
                     let off = at as u64 * CHUNK as u64;
                     let b = &mut buf.get_mut()[..len];
                     if off + len as u64 > d.size {

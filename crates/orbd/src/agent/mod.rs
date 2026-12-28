@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     pub tasks: TaskTracker,
     /// The image pipeline, when VM runtimes use it (for garbage collection).
     pub images: Option<crate::image::ImageStore>,
+    /// The images VMs boot from here, prepared or configured.
+    pub vm_images: Option<Arc<dyn crate::runtime::vm::images::ImageProvider>>,
     /// Orbs being sent to or fetched from other agents.
     pub transfers: moves::Transfers,
     pub shared_store: Arc<shared_store::SharedStore>,
@@ -651,6 +653,7 @@ pub async fn run(
     let shared_store = Arc::new(shared_store::SharedStore::new(
         identity.clone(),
         config.agent.move_rate,
+        config.agent.store_wait,
     ));
     // One image source for every VM runtime (one build lock, one cache).
     let mut image_store = None;
@@ -734,6 +737,7 @@ pub async fn run(
         logs: Arc::new(logs::LogQueue::new(256)),
         tasks: TaskTracker::new(),
         images: image_store,
+        vm_images,
         transfers: Default::default(),
         shared_store,
         orb_deleted: tokio::sync::Notify::new(),

@@ -1374,6 +1374,22 @@ fn spawn_boots_from_a_snapshot_in_the_shared_store() {
         }
     }
     assert_eq!(b.metadata().unwrap().len(), a.metadata().unwrap().len());
+    // Most of it is in the image here, though the store has no image.
+    let metrics = c.metrics().unwrap();
+    let bytes = |direction: &str| -> f64 {
+        let line = metrics
+            .lines()
+            .find(|l| l.starts_with("orbd_shared_store_bytes_total") && l.contains(direction));
+        line.unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (stored, fetched) = (bytes("\"in\""), bytes("\"out\""));
+    eprintln!("stored {stored} bytes, fetched {fetched}");
+    assert!(fetched < stored / 4.0, "{fetched} of {stored}");
 
     let snap2 = [("ORB_SNAPSHOT_ID", "snap-2")];
     assert_ok(&c.dispatch("pause", "amp-2", &snap2), "pause 2");

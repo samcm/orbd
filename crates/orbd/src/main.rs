@@ -347,6 +347,10 @@ struct AgentArgs {
     /// limit [default: 80, two thirds of a 1 Gb/s link].
     #[arg(long, env = "ORBD_MOVE_MIB_S")]
     move_mib_s: Option<u32>,
+    /// Seconds a new orb waits at most for its project snapshot from the shared store, before
+    /// it starts from its image. 0: it does not wait [default: 60].
+    #[arg(long, env = "ORBD_STORE_WAIT_SECS")]
+    store_wait_secs: Option<u64>,
     /// Memory of orbs moved here asleep: `accept` or `refuse` it. An orb whose memory is
     /// refused moves only with --lose-processes.
     #[arg(long, env = "ORBD_MOVE_MEMORY", value_enum, default_value_t)]
@@ -714,6 +718,7 @@ fn main() -> anyhow::Result<()> {
             s.archive_after =
                 orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
             s.move_rate = orbd::config::agent::AgentSection::move_rate_mib(a.move_mib_s);
+            s.store_wait = orbd::config::agent::AgentSection::store_wait_secs(a.store_wait_secs);
             s.move_memory = a.move_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,

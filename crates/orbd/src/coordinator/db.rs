@@ -68,8 +68,19 @@ CREATE TABLE IF NOT EXISTS shared_versions (
     -- Who stored it.
     agent_id TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
+    -- Last fetched, or made; and last offered by an agent that has it.
     used_ms INTEGER NOT NULL,
+    offered_ms INTEGER NOT NULL,
     PRIMARY KEY (kind, key, arch)
+);
+-- Which agent has which project snapshot from a pause of its own. Written with or without
+-- a store, and kept for as long as one may be stored.
+CREATE TABLE IF NOT EXISTS shared_published (
+    key TEXT NOT NULL,
+    location_json TEXT NOT NULL,
+    orb_id TEXT NOT NULL,
+    published_ms INTEGER NOT NULL,
+    PRIMARY KEY (key, location_json)
 );
 CREATE TABLE IF NOT EXISTS shared_leases (
     token TEXT PRIMARY KEY,

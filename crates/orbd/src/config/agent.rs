@@ -169,6 +169,9 @@ pub struct AgentSection {
     /// Bytes a second that moves of orbs to and from this agent take of its network
     /// together (`ORBD_MOVE_MIB_S`; 0: no limit).
     pub move_rate: u64,
+    /// The longest a new orb waits for its project snapshot from the shared store
+    /// (`ORBD_STORE_WAIT_SECS`; 0: it does not).
+    pub store_wait: std::time::Duration,
     /// Which orbs' memory it takes from other agents (`ORBD_MOVE_MEMORY`).
     pub move_memory: MoveMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
@@ -646,6 +649,7 @@ impl AgentSection {
             archive_after: Self::archive_after_hours(None),
             orb_limits: OrbLimits::default(),
             move_rate: Self::move_rate_mib(None),
+            store_wait: Self::store_wait_secs(None),
             move_memory: MoveMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
@@ -676,6 +680,11 @@ impl AgentSection {
         u64::from(mib_s.unwrap_or(DEFAULT_MOVE_MIB_S)) << 20
     }
 
+    /// `ORBD_STORE_WAIT_SECS`: unset is [`DEFAULT_STORE_WAIT_SECS`].
+    pub fn store_wait_secs(secs: Option<u64>) -> std::time::Duration {
+        std::time::Duration::from_secs(secs.unwrap_or(DEFAULT_STORE_WAIT_SECS))
+    }
+
     /// `ORBD_ARCHIVE_AFTER_HOURS`: unset is [`DEFAULT_ARCHIVE_AFTER_HOURS`], 0 off.
     pub fn archive_after_hours(hours: Option<u64>) -> Option<std::time::Duration> {
         Some(hours.unwrap_or(DEFAULT_ARCHIVE_AFTER_HOURS))
@@ -686,6 +695,9 @@ impl AgentSection {
 
 /// Two thirds of a 1 Gb/s link, which a move fills otherwise: the rest is for the orbs.
 pub const DEFAULT_MOVE_MIB_S: u32 = 80;
+
+/// Longer than most take, and short of what an orb without its snapshot costs.
+pub const DEFAULT_STORE_WAIT_SECS: u64 = 60;
 
 /// What this agent takes of the memory of orbs asleep on other agents. A saved memory is
 /// also the guest's CPU state, which runs here as it was saved: one from an agent that was

@@ -17,13 +17,16 @@ struct Env {
     bucket: Bucket,
 }
 impl Env {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = State::new(dir.path().join("state.json"));
         let folder = dir.path().join("store");
-        assert!(Bucket::open(folder.to_str().unwrap()).is_err(), "not made");
+        assert!(
+            Bucket::open(folder.to_str().unwrap()).await.is_err(),
+            "not made"
+        );
         std::fs::create_dir(&folder).unwrap();
-        let bucket = Bucket::open(folder.to_str().unwrap()).unwrap();
+        let bucket = Bucket::open(folder.to_str().unwrap()).await.unwrap();
         Self { dir, state, bucket }
     }
     fn store(&self) -> Store {
@@ -106,7 +109,7 @@ fn full(e: &Env, name: &str, chunks: u64) -> (PathBuf, Model) {
 /// The test that matters: whatever a guest does to a disk, every version comes back byte
 /// for byte, from the store and from any mix of local copies, with gc running in between.
 async fn cycles(seed: u64, rounds: usize) {
-    let e = Env::new();
+    let e = Env::new().await;
     let (base, _) = disk(&e, "base", 30, seed ^ 0xba5e);
     e.put("base", &base, None).await.unwrap();
     let orb = e.p("orb");
@@ -135,7 +138,7 @@ async fn cycles(seed: u64, rounds: usize) {
         let old = &kept[m.rng.random_range(0..kept.len())].1;
         let o = GetOptions {
             base_image: m.rng.random_bool(0.5).then(|| base.clone()),
-            old_copy: m.rng.random_bool(0.5).then(|| old.clone()),
+            old_copies: Vec::from_iter(m.rng.random_bool(0.5).then(|| old.clone())),
             ..Default::default()
         };
         let g = e
@@ -185,7 +188,7 @@ async fn random_cycles_return_every_byte() {
 
 #[tokio::test]
 async fn only_changes_are_stored() {
-    let e = Env::new();
+    let e = Env::new().await;
     let base = e.p("base");
     let mut m = Model::new(&base, 40 * CHUNK as u64, 1);
     for i in 0..30 {
@@ -218,7 +221,7 @@ async fn only_changes_are_stored() {
 /// Packs left mostly unused are given up, so the store does not keep growing.
 #[tokio::test]
 async fn space_is_reclaimed() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, mut m) = full(&e, "a", 40);
     e.put("a", &a, None).await.unwrap();
     let mut most = 0;
@@ -242,7 +245,7 @@ async fn space_is_reclaimed() {
 
 #[tokio::test]
 async fn empty_and_tiny_disks() {
-    let e = Env::new();
+    let e = Env::new().await;
     for (i, size) in [0u64, 1, 4095, CHUNK as u64, CHUNK as u64 + 1]
         .into_iter()
         .enumerate()
@@ -264,7 +267,7 @@ async fn empty_and_tiny_disks() {
 /// The result may only be an error or the right bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_store_is_noticed() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (base, _) = disk(&e, "base", 12, 5);
     e.put("base", &base, None).await.unwrap();
     let (a, mut m) = disk(&e, "a", 16, 6);
@@ -333,7 +336,7 @@ async fn a_hostile_store_is_noticed() {
 /// The store replays an older, once valid version under the current one's name.
 #[tokio::test]
 async fn an_older_version_is_not_the_current_one() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, m) = disk(&e, "a", 8, 1);
     e.put("a", &a, None).await.unwrap();
     m.file.write_all_at(b"newer", 0).unwrap();
@@ -341,15 +344,12 @@ async fn an_older_version_is_not_the_current_one() {
     let f = e.files("manifests/a");
     std::fs::copy(&f[0], &f[1]).unwrap();
     let err = e.get("a", "out", GetOptions::default()).await.unwrap_err();
-    assert!(
-        format!("{err:#}").contains("not the recorded version"),
-        "{err:#}"
-    );
+    assert!(orbd_store::is_damage(&err), "{err:#}");
 }
 
 #[tokio::test]
 async fn damage_is_repaired_by_the_next_put() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, _) = full(&e, "a", 16);
     e.put("a", &a, None).await.unwrap();
     // A pack lost, one cut short: the scan finds the content missing and stores it again.
@@ -386,7 +386,7 @@ async fn damage_is_repaired_by_the_next_put() {
 
 #[tokio::test]
 async fn a_lost_base_is_stored_with_the_orb() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (base, _) = disk(&e, "base", 12, 3);
     e.put("base", &base, None).await.unwrap();
     let orb = e.p("orb");
@@ -406,7 +406,7 @@ async fn a_lost_base_is_stored_with_the_orb() {
 /// leaves the other whole.
 #[tokio::test]
 async fn orbs_share_the_base_only() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (base, _) = disk(&e, "base", 12, 8);
     e.put("base", &base, None).await.unwrap();
     let (a, b) = (e.p("a"), e.p("b"));
@@ -446,7 +446,7 @@ async fn orbs_share_the_base_only() {
 /// A base replaced by a newer one stays while an orb uses it.
 #[tokio::test]
 async fn gc_keeps_a_base_in_use() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (base, m) = disk(&e, "base", 12, 9);
     e.put("base", &base, None).await.unwrap();
     let orb = e.p("orb");
@@ -473,7 +473,7 @@ async fn gc_keeps_a_base_in_use() {
 /// gc in a loop, without grace, against puts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_races_with_puts() {
-    let e = Arc::new(Env::new());
+    let e = Arc::new(Env::new().await);
     let (a, mut m) = disk(&e, "a", 60, 10);
     e.put("a", &a, None).await.unwrap();
     let stop = Cancel::default();
@@ -503,7 +503,7 @@ async fn gc_races_with_puts() {
 
 #[tokio::test]
 async fn gc_deletes_nothing_when_a_version_cannot_be_read() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, m) = disk(&e, "a", 8, 12);
     e.put("a", &a, None).await.unwrap();
     m.file.write_all_at(b"more", 0).unwrap();
@@ -527,7 +527,7 @@ async fn gc_deletes_nothing_when_a_version_cannot_be_read() {
 /// An object is written once: again with the same bytes is fine, with others is not.
 #[tokio::test]
 async fn objects_are_never_replaced() {
-    let e = Env::new();
+    let e = Env::new().await;
     let o = Object::Pack {
         scope: "a".into(),
         id: [7; 16],
@@ -543,7 +543,7 @@ async fn objects_are_never_replaced() {
 /// was there before stays.
 #[tokio::test]
 async fn a_disk_too_large_for_the_host_is_refused() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, _) = full(&e, "a", 16);
     e.put("a", &a, None).await.unwrap();
     let o = GetOptions {
@@ -567,7 +567,7 @@ async fn a_disk_too_large_for_the_host_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_stops_quickly_and_changes_nothing() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, m) = disk(&e, "a", 60, 13);
     e.put("a", &a, None).await.unwrap();
     for i in 0..60 {
@@ -599,7 +599,7 @@ async fn cancelling_stops_quickly_and_changes_nothing() {
 /// A disk written to during its scan is refused, not stored torn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_in_use_is_refused() {
-    let e = Env::new();
+    let e = Env::new().await;
     let (a, m) = full(&e, "a", 60);
     let w = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
@@ -618,7 +618,7 @@ async fn a_disk_in_use_is_refused() {
 /// Nothing readable in the store: no plaintext, no key.
 #[tokio::test]
 async fn the_store_sees_only_ciphertext() {
-    let e = Env::new();
+    let e = Env::new().await;
     let p = e.p("a");
     let f = std::fs::File::create(&p).unwrap();
     f.set_len(4 * CHUNK as u64).unwrap();
@@ -665,7 +665,26 @@ fn object_names_have_one_spelling() {
 }
 
 /// The HTTP client panics where the process has not chosen its cryptography yet.
-#[test]
-fn a_bucket_opens_in_a_process_without_tls() {
-    orbd_store::bucket::Bucket::open("s3://orbs").unwrap();
+#[tokio::test]
+async fn a_bucket_opens_in_a_process_without_tls() {
+    orbd_store::bucket::Bucket::open("s3://orbs").await.unwrap();
+}
+
+/// Checking all versions of a scope reads what they share once.
+#[tokio::test]
+async fn shared_chunks_are_checked_once() {
+    let e = Env::new().await;
+    let (p, m) = full(&e, "disk", 40);
+    let mut checked = Vec::new();
+    let once = Default::default();
+    for n in 1..4u8 {
+        m.file.write_all_at(&[n; 100], 5 * CHUNK as u64).unwrap();
+        e.put("orb", &p, None).await.unwrap();
+        let (v, k) = (e.state.current("orb"), e.state.keys("orb"));
+        let m = Manifest::load(&e.store(), &k, &v).await.unwrap();
+        let read = orbd_store::read::verify(&e.store(), "orb", &k, &m, 2, &once).await;
+        checked.push(read.unwrap());
+    }
+    assert!(checked[0] > 40 * CHUNK as u64);
+    assert!(checked[1] < 2 * CHUNK as u64 && checked[2] < 2 * CHUNK as u64);
 }

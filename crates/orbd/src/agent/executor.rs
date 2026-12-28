@@ -996,10 +996,18 @@ impl Run {
         else {
             return;
         };
+        // QEMU's disks are overlays.
+        let copies = matches!(
+            self.orb().spec.template.target,
+            ExecutionTarget::Fleet {
+                runtime: crate::model::RuntimeKind::Firecracker
+            }
+        ) && !crate::runtime::vm::reflink::expected();
         super::shared_store::fetch_for_spawn(
             &self.sh,
             &snapshot.key,
             image_ref,
+            copies,
             &self.ctx,
             |line| self.log(line),
         )
