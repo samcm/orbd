@@ -2133,20 +2133,21 @@ fn memory_does_not_move_to_a_different_host() {
     let on_a = orb_dir(&c);
     let (_, id) = wait_marker(&on_a);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    // No real one has these values; `cpu MHz` differs from one read to the next.
     let edited = |sed: &str| {
         format!(
-            "sed -E '{sed}' /proc/cpuinfo >/run/netns/cpuinfo; \
-             ! cmp -s /proc/cpuinfo /run/netns/cpuinfo || exit 9; \
+            "grep -v MHz /proc/cpuinfo >/run/netns/is; sed -E '{sed}' /run/netns/is >/run/netns/cpuinfo; \
+             ! cmp -s /run/netns/is /run/netns/cpuinfo || exit 9; \
              mount --bind /run/netns/cpuinfo /proc/cpuinfo;"
         )
     };
     let hosts = [
         (
             "microcode",
-            edited(r"s/^(microcode\s*:).*/\1 0x1/"),
+            edited(r"s/^(microcode\s*:).*/\1 0xbad/"),
             &[][..],
         ),
-        ("CPU model", edited(r"s/^(model\s*:).*/\1 1/"), &[]),
+        ("CPU model", edited(r"s/^(model\s*:).*/\1 9999/"), &[]),
         (
             "CPU name",
             edited(r"s/^(model name\s*:).*/\1 Another CPU/"),
