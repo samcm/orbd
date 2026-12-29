@@ -865,6 +865,69 @@ away. If another one is away, the wake command runs, and the orb is refused only
 `orbd status` shows closed agents (metric: `orbd_fleet_closed_agents`). A coordinator database
 restored from before the close has the agent open again: close it once more.
 
+### Backups
+
+orbd can keep a copy of every orb's disk in one S3-compatible object store, for the day a
+host is lost. Tested with SeaweedFS and Garage. In the coordinator's config:
+
+```yaml
+backup:
+  endpoint: https://s3.example   # as the coordinator and every agent's host reach it
+  bucket: orbs                   # exists already; nothing else uses it
+  region: us-east-1              # default
+  access_key_id: ...             # may read, write and list; need not delete
+  secret_access_key_file: /etc/orbd/s3-secret
+  key_file: ...                  # default <state_dir>/backup.key
+  upload_mbit: 100               # default: no limit
+  after_secs: 120                # default: how long an orb is at rest first
+```
+
+Agents need no settings and never get the store's credentials: the coordinator signs each of
+their requests, for one object. One coordinator per bucket. At the start it checks that the
+store refuses an upload that is not what was signed for; if not, or if the store cannot be
+used otherwise, there are no backups and `orbd status` says why.
+
+**Keep a copy of the key file somewhere else.** It is made at the first start. Everything in
+the bucket is encrypted with it, and without it nothing there can be read.
+
+**What is covered.** The disk of an orb that is asleep or stopped, soon after it went to
+rest; after the first time only what changed is sent. Orbs are backed up one at a time, and one
+that is used meanwhile wakes at once. Not covered:
+
+- running orbs, until they rest: what one did since its last backup is only on its host;
+- memory: a restored orb boots from its disk, without its processes;
+- QEMU orbs, and so all orbs on a Mac, and Docker orbs;
+- an archived disk, until the orb was used again;
+- project snapshots, and orbd's own databases.
+
+`orbd status` names the orbs without a backup and why, `orbd orb list --json` has it for each.
+
+**Size.** This version deletes nothing from the store: not what later backups replaced, not
+deleted orbs. Each backup adds what changed on the disk, compressed, so a busy fleet can add
+terabytes a month. Watch the bucket. To start over, point `backup:` at an empty bucket (with
+the same key or another), and delete the old one once the new one has every orb.
+
+**Restoring an orb** whose host is lost:
+
+1. Make sure that the host is off for good. Two hosts must never run one orb.
+2. `orbd agent remove <agent> --force`. Without `--force` it lists the agent's orbs and from
+   when their backups are.
+3. `orbd orb restore <orb> --to <another agent>`. If the orb was used after its backup, this is
+   refused and says from when both are; `--lose-changes` restores it all the same. `--deleted`
+   brings back an orb that was deleted.
+
+A restore is refused while any agent still has the orb, and while the orb's own agent is only
+disconnected, not removed.
+
+**A new coordinator**, when the old one's state is lost too: set it up with the same `backup:`,
+put the key file in place before its first start, and connect the agents that are left (hosts that
+ran the old one's agents join anew). Leave `providers:` out until you have restored what you
+want: Amp's next message to a thread whose orb is not known starts a new, empty one, which you would
+have to delete first. `orbd orb backups` lists what can be restored. It does not
+know the old hosts, so `restore` wants `--old-host-off`: every host that could have the orb and
+is not connected is off. It wants `--lose-changes` too. The store says when an orb was used
+after its backup, but if it says nothing, that may only not have got there.
+
 ### Swapping an orb
 
 A thread's owner can move it to another orb type, or to another provider or Amp's own
