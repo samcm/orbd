@@ -440,6 +440,7 @@ fn an_orb_on_its_way_back_is_not_deleted() {
     assert_ok(&move_to(&c, B, &[]), "move");
     settle(&c, "moved");
     c.kill_agent(B);
+    c.wait_connected(1);
     c.start_agent(B, "agent::move::part_ms=return(1000)");
     c.wait_connected(2);
     let job = move_bg(&c, A);

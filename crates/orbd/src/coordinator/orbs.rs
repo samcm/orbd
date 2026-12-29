@@ -14,7 +14,7 @@ use crate::backend::{
 };
 use crate::model::{
     ActionResult, AmpOrbId, BackendId, CommandFailure, ExecutionTarget, FailureCode, Location,
-    OrbId, OrbRecord, OrbState, Resources, StableOrbState,
+    OrbId, OrbRecord, OrbState, StableOrbState,
 };
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::dispatch_event::Event;
@@ -60,9 +60,8 @@ struct Snapshot {
     activity: HashMap<OrbId, (Vec<CmdHistory>, Option<u64>)>,
     requests: Vec<Req>,
     pools: HashMap<(String, String), store::PoolUse>,
-    /// What each orb's own running reservation holds, left out of its wake check as
-    /// admission leaves it out.
-    own: HashMap<OrbId, Resources>,
+    /// What each orb holds itself, left out of its wake check as admission leaves it out.
+    own: HashMap<OrbId, store::PoolUse>,
     /// What is left of each orb whose delete failed.
     failed_deletes: HashMap<OrbId, DeleteLeft>,
     /// Where orbs being moved are going.
@@ -448,7 +447,7 @@ impl OrbsService {
                     activity,
                     requests: store::all_requests(c)?,
                     pools,
-                    own: store::running_reservations(c)?,
+                    own: store::own_room(c)?,
                     failed_deletes,
                     moving_to: super::moves::moving_to(c)?,
                 })
@@ -511,14 +510,14 @@ impl OrbsService {
                             cand.capacity_pool.clone(),
                         );
                         let mut used = snap.pools.get(&key).copied().unwrap_or_default();
-                        // As admission does: the orb's own reservation is not in its way.
+                        // As admission does: the orb's own room is not in its way.
                         if let Some(own) = snap.own.get(&orb.id) {
-                            used.held.vcpus = used.held.vcpus.saturating_sub(own.vcpus);
-                            used.held.memory_bytes =
-                                used.held.memory_bytes.saturating_sub(own.memory_bytes);
-                            used.held.disk_bytes =
-                                used.held.disk_bytes.saturating_sub(own.disk_bytes);
-                            used.running = used.running.saturating_sub(1);
+                            let (held, own_held) = (&mut used.held, own.held);
+                            held.vcpus = held.vcpus.saturating_sub(own_held.vcpus);
+                            held.memory_bytes =
+                                held.memory_bytes.saturating_sub(own_held.memory_bytes);
+                            held.disk_bytes = held.disk_bytes.saturating_sub(own_held.disk_bytes);
+                            used.running = used.running.saturating_sub(own.running);
                         }
                         // Net of what its wake frees, as admission does.
                         let release = releases

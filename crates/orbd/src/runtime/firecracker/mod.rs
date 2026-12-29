@@ -60,7 +60,7 @@ mod archive;
 mod guest;
 mod hold;
 mod moves;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod stub;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};

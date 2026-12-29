@@ -2268,12 +2268,13 @@ impl Core {
                 ))
             })
             .await?;
+        let moving = self.waker.is_some() && self.running_waits().await?;
         if let Some(w) = &mut self.waker {
             let fleet = format!("{FLEET_BACKEND}/");
             let running = pools
                 .iter()
                 .any(|(pool, u)| pool.starts_with(&fleet) && u.running > 0);
-            w.tick(fleet_jobs || running || !self.running.is_empty());
+            w.tick(fleet_jobs || running || moving);
         }
         metrics::gauge!("orbd_queue_depth").set(queued as f64);
         metrics::gauge!("orbd_active_commands").set(active as f64);

@@ -547,9 +547,12 @@ says whether it `moved`, and `running` is `false`.
   It does not if an orbd without `--running` ran in between, or if the orb's agent says that the
   orb had other commands since (a restored database): Amp may have paused it.
 - A wake that fails is tried again for 30 minutes, not counting time in which the coordinator was
-  down, and at least once with the orb's agent connected. After that the orb stays asleep until its
-  next message. `--cancel` ends it sooner; the orb can be moved again then. The log says so
-  (`orbd_running_moves_total{result="not_woken"}`).
+  down, and at least once with the orb's agent connected. An agent that is away is waited for a
+  day, and one that is removed is not waited for. Meanwhile it keeps no other hosts awake
+  (`wake.sleep_command`), unless it went away during such a wake: that may have worked, so it
+  counts like any unfinished job until the agent is back or removed. Afterwards the orb stays
+  asleep until its next message. `--cancel` ends the wait sooner; the orb can be moved again then.
+  The log says so (`orbd_running_moves_total{result="not_woken"}`).
 - If the agent finds that it cannot restore the memory, the orb stays asleep there with it, and its
   messages fail too. Move it to an agent that can, such as the one it came from.
 - Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for

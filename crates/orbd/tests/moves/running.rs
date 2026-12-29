@@ -215,7 +215,11 @@ fn a_host_without_room_for_the_memory_is_told_apart() {
 
 /// The orb is asleep on `A` and its row says that it is to be woken.
 fn to_be_woken(a: &str) -> Cluster {
-    let mut c = runs_on_a(a, "");
+    to_be_woken_in(Cluster::new(&[A, B], 4), a)
+}
+
+fn to_be_woken_in(c: Cluster, a: &str) -> Cluster {
+    let mut c = runs_on_a_with(c, a, "");
     c.kill_coordinator();
     c.start_coordinator("coordinator::running::paused=return");
     c.wait_connected(2);
@@ -283,6 +287,156 @@ fn a_wake_is_tried_before_it_is_given_up() {
     c.wait_connected(2);
     wait_until(CRASH, "it to be given up", || unfinished(&c) == 0);
     assert!(running(&c, c.orb_id("amp-1")).is_empty());
+}
+
+/// Nor is a host waited for that is gone: not at all once it was removed, else for long.
+#[test]
+fn a_host_that_is_gone_is_not_waited_for() {
+    let away = |points: &str| {
+        let mut c = to_be_woken("");
+        c.kill_agent(A);
+        c.start_coordinator(points);
+        c.wait_connected(1);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(unfinished(&c), 1, "it may come back");
+        c
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let c = away("");
+            assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "remove");
+            wait_until(CRASH, "the row to go", || unfinished(&c) == 0);
+        });
+        s.spawn(|| {
+            let mut c = away("");
+            c.kill_coordinator();
+            // As if that was a day ago: also over a restart, though not at once.
+            c.start_coordinator(
+                "coordinator::running::absent=return(1);coordinator::running::give_up=return(6000)",
+            );
+            c.wait_connected(1);
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(unfinished(&c), 1, "it had no time to connect");
+            wait_until(CRASH, "it to be given up", || unfinished(&c) == 0);
+            c.start_agent(A, "");
+            c.wait_connected(2);
+            std::thread::sleep(Duration::from_secs(3));
+            assert!(running(&c, c.orb_id("amp-1")).is_empty());
+            assert_ok(&c.dispatch("spawn", "amp-1", &[]), "its next message");
+            assert_eq!(c.fake_orb(A, "amp-1").counters.restores, 1);
+        });
+        // Its host goes away while it is still copied from there, and is removed.
+        s.spawn(|| {
+            let mut c = runs_on_a("agent::move::part_ms=return(300)", "");
+            payload(&c, 40);
+            let job = move_running_bg(&c, B);
+            wait_phase(&c, "copying");
+            c.kill_agent(A);
+            c.wait_connected(1);
+            assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "remove");
+            wait_until(Duration::from_secs(45), "the row to go", || {
+                unfinished(&c) == 0
+            });
+            assert_eq!(job.join().unwrap().code, 1);
+        });
+    });
+}
+
+/// One that was tried, and then went away for longer than is tried, is tried again.
+#[test]
+fn a_host_that_comes_back_is_tried_again() {
+    let mut c = to_be_woken("");
+    c.kill_agent(A);
+    c.start_coordinator("coordinator::running::give_up=return(8000)");
+    c.start_agent(A, "agent::admit=return");
+    c.wait_connected(2);
+    std::thread::sleep(Duration::from_secs(2));
+    c.kill_agent(A);
+    assert_eq!(unfinished(&c), 1);
+    std::thread::sleep(Duration::from_secs(10));
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    assert_runs_on(&c, A, None, "back");
+}
+
+/// The coordinator restarts after the commit: the orb may still go back, so its room on the old
+/// host is not given to another, nor that on the new one.
+#[test]
+fn a_committed_move_keeps_its_room_over_a_restart() {
+    let mut c = Cluster::new(&[A, B], 4);
+    let memory = ("ORBD_CAPACITY_MEMORY_MIB".into(), "2048".into());
+    c.agent_env.push(memory);
+    let mut c = runs_on_a_with(c, "", "fake::publish_import=return(broken)");
+    let _job = move_running_bg(&c, B);
+    wait_phase(&c, "committed");
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(2);
+    let j = c.dispatch("spawn", "amp-2", &[]);
+    assert_ne!(j.code, 0, "took the room of the orb on its way");
+    assert!(j.stderr.contains("memory"), "{}", j.stderr);
+    assert_ok(&c.admin(&["orb", "move", "amp-1", "--cancel"]), "cancel");
+    assert_runs_on(&c, A, None, "it went back");
+}
+
+/// The coordinator's own checks hold for waking an orb after a move as for any other start.
+#[test]
+fn a_wake_is_refused_like_any_start() {
+    let error = |c: &Cluster| {
+        let j = c.admin(&["orb", "show", "amp-1", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&j.stdout).expect(&j.stderr);
+        let blockers = v["wake_blockers"].to_string();
+        (v["move"]["last_error"].to_string(), blockers)
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut c = to_be_woken("");
+            c.kill_agent(A);
+            c.start_coordinator("");
+            let small = ("ORBD_CAPACITY_MEMORY_MIB".into(), "1024".into());
+            c.agent_env.push(small);
+            c.start_agent(A, "");
+            c.agent_env.pop();
+            c.wait_connected(2);
+            wait_until(CRASH, "it to be refused", || {
+                error(&c).0.contains("the orb's host lacks capacity")
+            });
+            let (_, blockers) = error(&c);
+            assert!(blockers.contains("1.0 GiB free of 1.0 GiB"), "{blockers}");
+            c.kill_agent(A);
+            c.start_agent(A, "");
+            c.wait_connected(2);
+            assert_runs_on(&c, A, None, "room again");
+        });
+        s.spawn(|| {
+            let yaml = |enforces: bool| {
+                format!(
+                    "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+                     egress_policy: {enforces}\n    disk: {{ free_gib: 1000, total_gib: 2000 }}\n"
+                )
+            };
+            let mut c = Cluster::new(&[A, B], 4);
+            let path = c.root().join("coordinator.yaml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            let open = "    runtime: fake\n";
+            assert_eq!(config.matches(open).count(), 1, "{config}");
+            let limited = format!("{open}    egress: {{ domains: [ampcode.com] }}\n");
+            std::fs::write(&path, config.replace(open, &limited)).unwrap();
+            c.set_agent_yaml(A, &yaml(true));
+            c.set_agent_yaml(B, &yaml(true));
+            let mut c = to_be_woken_in(c, "");
+            c.kill_agent(A);
+            c.set_agent_yaml(A, &yaml(false));
+            c.start_coordinator("");
+            c.start_agent(A, "");
+            c.wait_connected(2);
+            // It is hopeless there, and given up at once.
+            wait_until(CRASH, "it to be refused", || unfinished(&c) == 0);
+            let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+            assert!(log.contains("the orb's host does not enforce restricted egress"));
+            assert!(running(&c, c.orb_id("amp-1")).is_empty());
+        });
+    });
 }
 
 /// A host that says it cannot restore the memory is not asked again.
@@ -419,9 +573,16 @@ fn a_move_that_waits_for_its_target_ends_as_it_ends() {
             let mut c = runs_on_a("fake::delete=return(busy)", "agent::admit=return");
             let job = move_running_bg(&c, B);
             wait_phase(&c, "releasing");
+            // Before its first job there, it would go back by itself.
+            wait_until(CRASH, "a refused wake", || {
+                let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+                shown.contains("injected")
+            });
             c.kill_agent(B);
             c.wait_connected(1);
             assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "remove");
+            // It is waited for as long as it may come back.
+            std::thread::sleep(Duration::from_secs(3));
             let back = ["orb", "move", "amp-1", "--cancel", "--old-copy"];
             assert_ok(&c.admin(&back), "the old copy");
             let j = job.join().unwrap();

@@ -50,6 +50,16 @@ fn give_up() -> Duration {
     ));
     GIVE_UP
 }
+/// A host that is away for this long is not waited for any more. The orb's next message wakes
+/// it, should the host come back.
+const ABSENT: Duration = Duration::from_secs(24 * 3600);
+/// Feature `failpoints`: `coordinator::running::absent=return(MS)`, as above.
+fn absent() -> Duration {
+    fail::fail_point!("coordinator::running::absent", |ms| Duration::from_millis(
+        ms.and_then(|v| v.parse().ok()).unwrap_or(0)
+    ));
+    ABSENT
+}
 /// Whoever asked hears how the move went this long after it, though the orb does not run yet.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
@@ -315,6 +325,18 @@ impl Core {
         Ok(())
     }
 
+    /// Whether an orb that ran is still to run on a host that is there: the hosts stay awake
+    /// for it.
+    pub(super) async fn running_waits(&self) -> Result<bool> {
+        for id in self.running.keys().copied() {
+            let orb = self.db.call(move |c| store::get_orb(c, id)).await?;
+            if orb.is_some_and(|o| self.move_host(&o.location, &o).connected) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every second.
     pub(super) async fn tick_running(&mut self) {
         for id in self.running.keys().copied().collect::<Vec<_>>() {
@@ -502,7 +524,20 @@ impl Core {
         failed: Option<StoredResult>,
     ) -> Result<bool> {
         let (at, host) = (name(&orb.location), self.move_host(&orb.location, orb));
-        let held = self.hosts_held();
+        let (id, held) = (orb.id, self.hosts_held());
+        // Unless a move is left by which it may go back to where it was.
+        if host.removed
+            && self
+                .db
+                .call(move |c| Ok(super::moves::moves_of(c, id)?.is_empty()))
+                .await?
+        {
+            tracing::error!(orb = %id, host = %at, "an orb that ran before it was to be moved was on a host that was removed");
+            metrics::counter!("orbd_running_moves_total", "result" => "not_woken").increment(1);
+            let then =
+                format!(". It was asleep on {at}, which was removed: no job for it works any more");
+            return self.end_running(row, &then, false).await;
+        }
         let Some(live) = self.running.get_mut(&orb.id) else {
             return Ok(false);
         };
@@ -529,7 +564,9 @@ impl Core {
         let waited = Duration::from_millis(unix_ms_now().saturating_sub(row.phase_ms));
         let tried = host.connected && !held && (live.tried.is_some() || !able);
         let late = tried && waited.min(live.began.elapsed()) > give_up();
-        if hopeless || late {
+        // Over restarts, but each gives the host time to connect.
+        let gone = !host.connected && waited > absent() && live.began.elapsed() > give_up();
+        if hopeless || late || gone {
             let why = live.error.clone().unwrap_or_default();
             tracing::error!(orb = %orb.id, host = %at, error = %why, "an orb that ran before it was to be moved could not be woken");
             metrics::counter!("orbd_running_moves_total", "result" => "not_woken").increment(1);
@@ -551,7 +588,7 @@ impl Core {
         if live.tried.replace(Instant::now()).is_some() {
             live.wait = (live.wait * 2).min(RETRY_MAX);
         }
-        let (id, job) = (orb.id, InvocationId::generate());
+        let job = InvocationId::generate();
         self.db.call(move |c| set_job(c, id, job)).await?;
         let by = store::by_operator(id);
         self.queue_job(job, orb, ReqAction::Resume, by, unix_ms_now(), None)

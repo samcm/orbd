@@ -1363,20 +1363,30 @@ pub fn last_active(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
     .flatten())
 }
 
-/// What each orb's running reservation holds (an orb admitted to start, or running).
-pub fn running_reservations(c: &Connection) -> Result<std::collections::HashMap<OrbId, Resources>> {
+/// What each orb holds to run where it is: its running reservation (an orb admitted to
+/// start, or running), or else the room kept for it while it is moved.
+pub fn own_room(c: &Connection) -> Result<std::collections::HashMap<OrbId, PoolUse>> {
     let mut st = c.prepare(
-        "SELECT orb_id, vcpus, memory_bytes, disk_bytes FROM reservations WHERE kind = 'running'",
+        "SELECT orb_id, vcpus, memory_bytes, disk_bytes, 1 FROM reservations
+            WHERE kind = 'running'
+         UNION ALL
+         SELECT orb_id, vcpus, memory_bytes, disk_bytes, 0 FROM running_moves k
+            WHERE NOT EXISTS (SELECT 1 FROM reservations r
+                WHERE r.orb_id = k.orb_id AND r.kind = 'running')",
     )?;
     let rows = st.query_map([], |r| {
-        Ok((
-            uuid_col(r, 0, OrbId::parse)?,
-            Resources {
-                vcpus: u(r, 1)?.min(u32::MAX as u64) as u32,
-                memory_bytes: u(r, 2)?,
-                disk_bytes: u(r, 3)?,
-            },
-        ))
+        let held = Resources {
+            vcpus: u(r, 1)?.min(u32::MAX as u64) as u32,
+            memory_bytes: u(r, 2)?,
+            disk_bytes: u(r, 3)?,
+        };
+        let running = u(r, 4)? as u32;
+        let own = PoolUse {
+            held,
+            running,
+            ..Default::default()
+        };
+        Ok((uuid_col(r, 0, OrbId::parse)?, own))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

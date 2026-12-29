@@ -94,6 +94,35 @@ fn hosts_stay_awake_for_a_running_orbs_move() {
     assert_eq!(hooks(&log), "");
 }
 
+/// But not for one whose host is away.
+#[test]
+fn a_host_that_is_away_keeps_no_others_awake() {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    let sleep = format!(
+        "  sleep_command: [sh, -c, \"echo sleep >> {}\"]\n  sleep_after_idle_secs: 2\n",
+        c.root().join("hooks.log").display()
+    );
+    let log = with_wake(&c, &sleep, false);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.start_agent("agent-b", "agent::admit=return");
+    c.wait_connected(2);
+    let j = c.admin(&["orb", "move", "amp-1", "--to", "agent-b", "--running"]);
+    assert_eq!(j.code, 1, "it finds no room there: {}", j.stdout);
+    assert_eq!(hooks(&log), "", "the orb is still to be woken");
+    // Between two wakes: one that is under way may have worked, and counts like any job.
+    wait_until(Duration::from_secs(30), "a third refusal", || {
+        let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
+        shown.contains("\"failures_since_success\": 3")
+    });
+    c.kill_agent("agent-b");
+    wait_until(Duration::from_secs(30), "the sleep hook", || {
+        hooks(&log) == "sleep\n"
+    });
+}
+
 #[test]
 fn spawn_fails_when_no_agent_connects_after_the_wake() {
     let mut c = Cluster::new(&["agent-a"], 2);
