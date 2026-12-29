@@ -24,7 +24,9 @@
 //! As with a move, no orb goes to a closed agent, nor to another pool unless told to
 //! (`--change-pool`).
 //!
-//! Until the commit a failure leaves everything as it was. The target goes on through a
+//! Before the target gets anything, the store says that the orb is restored there
+//! (`backend::fleet::backup`). But for that, until the commit a failure leaves everything as it
+//! was. The target goes on through a
 //! lost session; a restore that a restart of the coordinator interrupts is given up.
 
 use super::core::Core;
@@ -610,14 +612,18 @@ fn insert(
     Ok(())
 }
 
-/// The orb that the restore `id` brings to `to`, while it does.
-pub(crate) fn restoring(c: &Connection, id: MoveId, to: &Location) -> Result<Option<OrbId>> {
-    let sql = "SELECT 1 FROM restores WHERE move_id = ?1";
-    let found: Option<i64> = c
+/// The orb that the restore `id` brings to `to`, while it does, and its backup's manifest.
+pub(crate) fn restoring(
+    c: &Connection,
+    id: MoveId,
+    to: &Location,
+) -> Result<Option<(OrbId, String)>> {
+    let sql = "SELECT manifest FROM restores WHERE move_id = ?1";
+    let found: Option<String> = c
         .query_row(sql, [id.to_string()], |r| r.get(0))
         .optional()?;
-    let m = moves::get_move(c, id)?.filter(|m| found.is_some() && m.phase == Phase::Copying);
-    Ok(m.filter(|m| m.target == *to).map(|m| m.orb))
+    let m = moves::get_move(c, id)?.filter(|m| m.phase == Phase::Copying && m.target == *to);
+    Ok(m.map(|m| m.orb).zip(found))
 }
 
 /// Makes the target the orb's location, and the orb stopped there. False, changing nothing,

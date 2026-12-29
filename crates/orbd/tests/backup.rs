@@ -1406,7 +1406,8 @@ fn runs(c: &Cluster, agent: &str, id: OrbId) -> bool {
 
 /// agent-a was off, its orb was restored on agent-b and used there. Then the coordinator is
 /// lost, and agent-a is back first. `used`: the orb was also used on agent-a after its backup.
-fn a_stale_host_is_back(used: bool) {
+/// `at_once`: the coordinator is lost before anything else happens.
+fn a_stale_host_is_back(used: bool, at_once: bool) {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
@@ -1416,13 +1417,12 @@ fn a_stale_host_is_back(used: bool) {
     }
     lose(&mut c, A);
     assert_ok(&restore(&c, &["--lose-changes"]), "restore");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
-    wait_until(LONG, "both marks in the store", || {
-        let names = store.check(&c);
-        let any = |end: &str| names.iter().any(|n| n.ends_with(end));
-        any("-used") && any("-restored")
-    });
-
+    if !at_once {
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+        wait_until(LONG, "that it is used, in the store", || {
+            store.check(&c).iter().any(|n| n.ends_with("-used"))
+        });
+    }
     new_state(&mut c, true); // agent-b does not get in with its old identity
     store_open(&c);
     rejoin(&mut c, A);
@@ -1434,7 +1434,7 @@ fn a_stale_host_is_back(used: bool) {
     let old = "restored on agent-b after it was there";
     refused(&c.dispatch("spawn", "amp-1", &[]), old);
     refused(&c.admin(&["orb", "locate", "amp-1", "--on", A]), old);
-    assert!(c.orb_rows().is_empty() && runs(&c, B, id));
+    assert!(c.orb_rows().is_empty() && runs(&c, B, id) != at_once);
 
     rejoin(&mut c, B);
     c.wait_connected(2);
@@ -1448,12 +1448,76 @@ fn a_stale_host_is_back(used: bool) {
 
 #[test]
 fn a_stale_host_is_back_before_the_orbs_own() {
-    a_stale_host_is_back(false);
+    a_stale_host_is_back(false, false);
 }
 
 #[test]
 fn a_stale_host_that_used_the_orb_is_back_first() {
-    a_stale_host_is_back(true);
+    a_stale_host_is_back(true, false);
+}
+
+#[test]
+fn a_coordinator_lost_right_after_a_restore() {
+    a_stale_host_is_back(false, true);
+}
+
+/// A restore that cannot be noted in the store fails and says so. One that comes to nothing
+/// after that is in nobody's way, and what counts is the last one.
+#[test]
+fn restores_that_come_to_nothing() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B, C], 3);
+    wait_backup(&c);
+    let was = std::fs::read(disk(&c, A)).unwrap();
+    lose(&mut c, A);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_marks = true);
+    refused(
+        &restore(&c, &[]),
+        "written to the store that the orb is restored",
+    );
+    // It is noted, and then the data is no good.
+    let good = s.with(|s| {
+        s.fail_marks = false;
+        let good = s.objects.clone();
+        for (_, v) in s.objects.iter_mut().filter(|(n, _)| n.starts_with("data/")) {
+            *v = vec![0xAA; v.len()].into();
+        }
+        good
+    });
+    assert_ne!(restore(&c, &[]).code, 0);
+    let marks = |c: &Cluster| {
+        let names = store.check(c).into_iter();
+        names.filter(|n| n.ends_with("-restored")).count()
+    };
+    s.with(|s| {
+        let data = good.into_iter().filter(|(n, _)| n.starts_with("data/"));
+        s.objects.extend(data);
+    });
+    assert_eq!(marks(&c), 1);
+    let to_c = c.admin(&["orb", "restore", "amp-1", "--to", C]);
+    assert_ok(&to_c, "restore on another agent");
+    assert!(std::fs::read(disk(&c, C)).unwrap() == was, "the same disk");
+    let id = c.orb_id("amp-1");
+
+    // The mark names agent-c by now. Its next backup has none.
+    for backed_up in [false, true] {
+        if backed_up {
+            use_it(&c, 1);
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            wait_backup(&c);
+        }
+        new_state(&mut c, true);
+        store_open(&c);
+        rejoin(&mut c, C);
+        c.wait_connected(1);
+        wait_until(LONG, "agent-c's taken over", || c.orb_rows().len() == 1);
+        assert_eq!(
+            (c.orb_id("amp-1"), info(&c)["agent_id"].as_str()),
+            (id, Some(C))
+        );
+    }
 }
 
 /// The key is not there yet and one orb is taken over: other threads still get no new orbs, nor

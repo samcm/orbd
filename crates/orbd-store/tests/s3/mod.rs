@@ -22,6 +22,8 @@ pub struct State {
     pub fail: Option<u16>,
     /// Takes no data (nothing under `data/`).
     pub fail_data: bool,
+    /// Takes no word of a restore (`records/...-restored`).
+    pub fail_marks: bool,
     /// Closes connections without an answer.
     pub cut: bool,
     /// Before the answer to each PUT, also to those that wait already.
@@ -153,7 +155,9 @@ fn answer(
     if let Some(f) = s.fail {
         return error(f, "Broken");
     }
-    if s.fail_data && method == "PUT" && name.starts_with("data/") {
+    let refused =
+        s.fail_data && name.starts_with("data/") || s.fail_marks && name.ends_with("-restored");
+    if refused && method == "PUT" {
         return error(507, "InsufficientStorage");
     }
     let signed = query.contains_key("X-Amz-Signature") || headers.contains_key("authorization");

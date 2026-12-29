@@ -22,6 +22,10 @@
 //! * That an orb was used after its backup, or deleted, is written to the store within
 //!   seconds, for a coordinator that has nothing else to know it by. No wake waits for it, so
 //!   that nothing of it is there does not mean that the orb was not used.
+//! * That an orb is restored, and where, is there before the agent gets any of it, so no new
+//!   coordinator takes an older copy elsewhere for the orb. If nothing came of the restore,
+//!   that one only asks an operator. The next restore writes it anew, and the next backup has
+//!   none.
 //! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
 //!   longest first.
 //! * Nothing is ever deleted from the store.
@@ -30,7 +34,7 @@
 //! orbd.json                      which key the records need
 //! owners/...                     which coordinator writes here
 //! records/<scope>/<seq>-<id>-full|part
-//! records/<scope>/<seq>-<id>-used|deleted    of the orb, after that full one
+//! records/<scope>/<seq>-<id>-used|deleted|restored    of the orb, after that full one
 //! data/<scope>/<task>/<id>       see `orbd_store`
 //! ```
 //!
@@ -135,7 +139,7 @@ pub struct Record {
 struct Mark {
     version: u32,
     at_ms: u64,
-    /// The one that restored the orb from it.
+    /// The one that restores the orb from it.
     agent: Option<String>,
 }
 
@@ -249,9 +253,8 @@ pub struct Row {
     pub damaged_ms: Option<u64>,
     /// When all of it was last read and found right.
     pub checked_ms: Option<u64>,
-    /// The agent that restored the orb from it, and when the store came to say so.
-    restored_on: Option<String>,
-    restored_ms: Option<u64>,
+    /// The agent that restored the orb from it or was to, as the store has it.
+    restored_to: Option<String>,
 }
 
 impl Row {
@@ -267,7 +270,7 @@ impl Row {
 }
 
 const ROW: &str = "name, orb_id, amp_orb_id, agent, generation, rest_ms, used_bytes, used_ms, \
-     deleted_ms, damaged_ms, checked_ms, restored_on, restored_ms";
+     deleted_ms, damaged_ms, checked_ms, restored_to";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
@@ -287,8 +290,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         deleted_ms: when(8)?,
         damaged_ms: when(9)?,
         checked_ms: when(10)?,
-        restored_on: r.get(11)?,
-        restored_ms: when(12)?,
+        restored_to: r.get(11)?,
     })
 }
 
@@ -351,8 +353,8 @@ pub(crate) struct Known {
 pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId, Known>> {
     let mut st = c.prepare_cached(
         // What became of the orb is said of its last whole one.
-        "SELECT b.orb_json, b.rest_ms, w.deleted_ms IS NOT NULL, coalesce(w.restored_on, b.agent),
-            w.restored_on IS NOT NULL, iif(w.used_ms IS NULL, NULL, w.generation)
+        "SELECT b.orb_json, b.rest_ms, w.deleted_ms IS NOT NULL, coalesce(w.restored_to, b.agent),
+            w.restored_to IS NOT NULL, iif(w.used_ms IS NULL, NULL, w.generation)
          FROM backups b JOIN backups w ON w.name = (SELECT name FROM backups d
              WHERE d.orb_id = b.orb_id ORDER BY complete DESC, seq DESC LIMIT 1)
          WHERE (?1 IS NULL OR b.amp_orb_id = ?1)
@@ -496,10 +498,10 @@ fn mark_name(full: &str, kind: Kind) -> String {
 /// What the store does not say yet of orbs that have a backup: its name and what became of the
 /// orb.
 fn unmarked(c: &Connection) -> Result<Vec<(String, Kind, Mark)>> {
-    let mark = |at_ms, agent| Mark {
+    let mark = |at_ms| Mark {
         version: RECORD,
         at_ms,
-        agent,
+        agent: None,
     };
     let mut out = Vec::new();
     for (id, row) in last_backups(c)? {
@@ -510,17 +512,13 @@ fn unmarked(c: &Connection) -> Result<Vec<(String, Kind, Mark)>> {
             continue;
         };
         let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
-        if row.restored_on.is_some() && row.restored_ms.is_none() {
-            let m = mark(unix_ms_now(), row.restored_on);
-            out.push((row.name.clone(), Kind::Restored, m));
-        }
         if row.used_ms.is_none()
             && let Some(at) = store::used_since(c, id, row.generation)?
         {
-            out.push((row.name.clone(), Kind::Used, mark(at, None)));
+            out.push((row.name.clone(), Kind::Used, mark(at)));
         }
         if deleted {
-            let m = mark(orb.observation.observed_at_unix_ms, None);
+            let m = mark(orb.observation.observed_at_unix_ms);
             out.push((row.name, Kind::Deleted, m));
         }
     }
@@ -528,15 +526,21 @@ fn unmarked(c: &Connection) -> Result<Vec<(String, Kind, Mark)>> {
 }
 
 fn remember_mark(c: &Connection, full: &str, kind: Kind, m: &Mark) -> Result<()> {
-    let column = match kind {
-        Kind::Deleted => "deleted_ms",
-        Kind::Restored => "restored_ms",
-        _ => "used_ms",
-    };
-    let sql = format!(
-        "UPDATE backups SET {column} = ?2, restored_on = coalesce(?3, restored_on) WHERE name = ?1"
-    );
-    c.execute(&sql, params![full, m.at_ms as i64, m.agent])?;
+    let at = m.at_ms as i64;
+    match kind {
+        Kind::Restored => c.execute(
+            "UPDATE backups SET restored_to = ?2 WHERE name = ?1",
+            params![full, m.agent],
+        ),
+        Kind::Deleted => c.execute(
+            "UPDATE backups SET deleted_ms = ?2 WHERE name = ?1",
+            params![full, at],
+        ),
+        _ => c.execute(
+            "UPDATE backups SET used_ms = ?2 WHERE name = ?1",
+            params![full, at],
+        ),
+    }?;
     Ok(())
 }
 
@@ -772,12 +776,12 @@ impl Backups {
         let rows = db.call(|c| last_backups(c)).await?;
         for (orb, row) in rows {
             for (kind, known) in [
-                (Kind::Used, row.used_ms),
-                (Kind::Deleted, row.deleted_ms),
-                (Kind::Restored, row.restored_ms),
+                (Kind::Used, row.used_ms.is_some()),
+                (Kind::Deleted, row.deleted_ms.is_some()),
+                (Kind::Restored, row.restored_to.is_some()),
             ] {
                 let name = mark_name(&row.name, kind);
-                if known.is_some() || !listed.iter().any(|(n, _)| *n == name) {
+                if known || !listed.iter().any(|(n, _)| *n == name) {
                     continue;
                 }
                 let sealed = self.remote.read(&name, 1 << 16).await?;
@@ -827,14 +831,44 @@ impl Backups {
             self.owns().await?;
         }
         for (full, kind, mark) in todo {
-            let name = mark_name(&full, kind);
-            let plain = serde_json::to_vec(&mark)?;
-            let sealed = crypto::seal_record(self.master()?, &name, &plain)?;
-            self.remote.put(&name, sealed.into()).await?;
-            db.call(move |c| remember_mark(c, &full, kind, &mark))
-                .await?;
+            self.put_mark(db, full, kind, mark).await?;
         }
         Ok(())
+    }
+
+    async fn put_mark(&self, db: &Db, full: String, kind: Kind, mark: Mark) -> Result<()> {
+        let name = mark_name(&full, kind);
+        let plain = serde_json::to_vec(&mark)?;
+        let sealed = crypto::seal_record(self.master()?, &name, &plain)?;
+        self.remote.put(&name, sealed.into()).await?;
+        db.call(move |c| remember_mark(c, &full, kind, &mark)).await
+    }
+
+    /// Writes to the store that `agent` is about to restore `orb` from the backup with this
+    /// manifest (JSON), whatever it said of an earlier restore.
+    async fn mark_restore(
+        &self,
+        db: &Db,
+        orb: OrbId,
+        manifest: &str,
+        agent: &AgentId,
+    ) -> Result<()> {
+        self.still_owns().await?;
+        let m: Ref = serde_json::from_str(manifest)?;
+        let find = "SELECT name FROM backups WHERE orb_id = ?1 AND name LIKE '%-' || ?2 || '-full'";
+        let full: Option<String> = db
+            .call(move |c| {
+                let of = params![orb.to_string(), hex::encode(m.id)];
+                Ok(c.query_row(find, of, |r| r.get(0)).optional()?)
+            })
+            .await?;
+        let mark = Mark {
+            version: RECORD,
+            at_ms: unix_ms_now(),
+            agent: Some(agent.to_string()),
+        };
+        let full = full.context("the backup is not there any more")?;
+        self.put_mark(db, full, Kind::Restored, mark).await
     }
 
     fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
@@ -1336,16 +1370,31 @@ impl Inner {
     /// The orb that `agent` is restoring by the move `id`.
     async fn restoring(&self, agent: &AgentId, id: &str) -> Result<OrbId, Status> {
         let over = || Status::failed_precondition("no such restore is under way");
-        let (at, id) = (self.location(agent), MoveId::parse(id).map_err(|_| over())?);
-        let orb = self
+        let (b, id) = (self.store_open()?, MoveId::parse(id).map_err(|_| over())?);
+        let first = || b.restore_progress(id) == 0;
+        // One at a time: none that was given up writes its mark after that of the next.
+        let _one = match first() {
+            true => Some(b.saving.lock().await),
+            false => None,
+        };
+        let at = self.location(agent);
+        let found = self
             .db
             .call(move |c| crate::coordinator::restoring(c, id, &at))
             .await
             .map_err(fine)?;
-        if orb.is_some() {
-            *self.store_open()?.now().restores.entry(id).or_default() += 1;
+        let (orb, manifest) = found.ok_or_else(over)?;
+        if first() {
+            // Without it the agent gets nothing, so there is no commit either.
+            let marked = b.mark_restore(&self.db, orb, &manifest, agent).await;
+            marked.map_err(|e| {
+                Status::failed_precondition(format!(
+                    "it cannot be written to the store that the orb is restored: {e:#}"
+                ))
+            })?;
         }
-        orb.ok_or_else(over)
+        *b.now().restores.entry(id).or_default() += 1;
+        Ok(orb)
     }
 
     /// Signs one request of `agent`, for its backup, its restore or its check of a backup.
