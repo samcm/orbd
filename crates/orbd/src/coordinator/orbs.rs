@@ -102,6 +102,7 @@ impl Orbs for OrbsService {
                 .values()
                 .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
                 .collect(),
+            places: self.places(&live, &snap),
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
@@ -842,12 +843,57 @@ impl OrbsService {
     fn must_leave(&self, orb: &OrbRecord) -> Option<String> {
         let at = &orb.location;
         let backend = self.backends.get(at.backend_id());
-        let host = backend.and_then(|b| b.move_host(at, &orb.spec.template.target));
         let offering = self.offerings.get(&orb.offering_id);
-        let pool = host.and_then(|h| h.pool);
-        let outside = offering.and_then(|o| outside_pool(&self.offerings, o, at, pool));
+        let pool = backend.and_then(|b| b.pool(at));
+        let outside = offering.and_then(|o| outside_pool(o, pool));
         let closed = || backend?.closed(at).map(|c| format!("its agent is {c}"));
         outside.or_else(closed)
+    }
+
+    /// The backends that are places themselves, and the orb types that go there last.
+    fn places(&self, live: &[Live], snap: &Snapshot) -> Vec<pb::BackendPlace> {
+        let mut types: Vec<&Offering> = self.offerings.values().collect();
+        // The other places of an orb type are offerings `<type>@...`.
+        types.retain(|o| {
+            let base =
+                o.id.as_str()
+                    .split_once('@')
+                    .map(|(b, _)| OfferingId::new(b));
+            base.is_none_or(|b| !self.offerings.contains_key(&b))
+        });
+        types.sort_by_key(|o| o.id.to_string());
+        let mut out = Vec::new();
+        for (id, backend) in &self.backends {
+            let Some(p) = backend.place() else {
+                continue;
+            };
+            let goes = |o: &Offering| {
+                let mut places = std::iter::once(o)
+                    .chain(o.spill_to.iter().filter_map(|s| self.offerings.get(s)));
+                places.any(|s| s.backend_id == *id && s.pool == p.pool)
+            };
+            let of = |there: bool| {
+                let these = types.iter().filter(|o| goes(o) == there);
+                let these = these.filter(|o| there || o.pool == p.pool);
+                these.map(|o| o.id.to_string()).collect()
+            };
+            let (orb_types, other_types) = (of(true), of(false));
+            let key = (id.to_string(), p.capacity_pool);
+            let used = snap.pools.get(&key).copied().unwrap_or_default();
+            let on = live.iter().filter(|(o, ..)| o.location.backend_id() == id);
+            out.push(pb::BackendPlace {
+                backend_id: id.to_string(),
+                pool: p.pool.to_string(),
+                capacity: Some(p.capacity_ceiling.into()),
+                reserved: Some(used.held.into()),
+                orbs: on.count() as u32,
+                running_orbs: used.running,
+                refuses: p.refuses,
+                orb_types,
+                other_types,
+            });
+        }
+        out
     }
 
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
@@ -873,7 +919,7 @@ impl OrbsService {
             };
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
             for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
-                if cand.pool == o.pool
+                if cand.pool.as_ref() == Some(&o.pool)
                     && backend.closed(&cand.location).is_none()
                     && cand.availability == Availability::Available
                     && self.policy.keeps_wake_room(&cand.location, cand.overflow)

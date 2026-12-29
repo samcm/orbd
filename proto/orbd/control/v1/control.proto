@@ -1316,6 +1316,8 @@ message ListOrbsResponse {
   // Since when a new coordinator makes no new orbs, as hosts that it does not know may have
   // the threads' orbs (ConfirmHosts); 0: it makes them.
   uint64 hosts_unconfirmed_since_unix_ms = 11;
+  // Backends that are one place for orbs themselves, without agents (`boat`).
+  repeated BackendPlace places = 12;
 }
 message UnknownOrb {
   string agent_id = 1;
@@ -1328,6 +1330,22 @@ message ProviderDown {
   string token_file = 2;
   // The last that it said, or why it did not start.
   string why = 3;
+}
+message BackendPlace {
+  string backend_id = 1;
+  // It is the last place for new orbs of this pool's orb types, after the pool's agents.
+  string pool = 2;
+  Resources capacity = 3;
+  // Held by the orbs that run there.
+  Resources reserved = 4;
+  uint32 orbs = 5;
+  uint32 running_orbs = 6;
+  // Why it takes no new orbs now, or none of some kind.
+  repeated string refuses = 7;
+  // The orb types whose new orbs go there last, and those of its pool whose do not: it cannot
+  // run them.
+  repeated string orb_types = 8;
+  repeated string other_types = 9;
 }
 message AgentWakeRoom {
   string agent_id = 1;

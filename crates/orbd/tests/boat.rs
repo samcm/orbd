@@ -1379,6 +1379,158 @@ fn a_missing_boat_section_is_reported() {
     assert!(fake.lock().unwrap().sandboxes.is_empty());
 }
 
+/// The coordinator's configuration with `from` replaced, after a restart.
+fn change_config(c: &mut Cluster, from: &str, to: &str) {
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    assert!(yaml.contains(from), "{yaml}");
+    std::fs::write(&path, yaml.replace(from, to)).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+}
+
+fn status_of(c: &Cluster) -> Value {
+    serde_json::from_str(&c.admin(&["status", "--json"]).stdout).unwrap()
+}
+
+fn problem<'a>(status: &'a Value, kind: &str) -> Option<&'a Value> {
+    let all = status["problems"].as_array().unwrap();
+    all.iter().find(|p| p["kind"] == kind)
+}
+
+/// A v2 file whose orb types `on` and `off` differ only in their pool, with Boat in the pool
+/// `cloud`, where no agent is.
+fn cloud(url: &str) -> Cluster {
+    let mut c = Cluster::new(&[], 0);
+    let (key, token) = (c.root().join("boat-key"), c.root().join("token"));
+    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
+    std::fs::write(&token, "aop_test\n").unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let head = yaml.split("offerings:").next().unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "config_version: v2\namp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n\
+             {head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
+             auto_stop_secs: 7200\n  api_url: {url}\n  pool: cloud\n\
+             provider: {{ token_file: {} }}\norb_types:\n  \
+             - {{ id: on, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: cloud }}\n  \
+             - {{ id: off, vcpus: 2, memory_mib: 4096, disk_gib: 20 }}\n  \
+             - {{ id: nested, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: cloud, kvm: true }}\n",
+            key.display(),
+            token.display()
+        ),
+    )
+    .unwrap();
+    c.offering = "on".into();
+    c
+}
+
+/// Only the orb types of Boat's pool go there, of those only what it can run, and a pool with
+/// nothing but Boat in it needs no agent. Then Boat is retired: its pool gets no new orbs,
+/// the orb there still wakes and is deleted, and `boat:` can go.
+#[test]
+fn boat_takes_the_orbs_of_its_pool_until_it_is_retired() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "in Boat's pool");
+    for (offering, orb) in [("off", "amp-2"), ("nested", "amp-3")] {
+        c.offering = offering.into();
+        assert_ne!(c.dispatch("spawn", orb, &[]).code, 0, "{offering}");
+    }
+    assert_eq!(fake.lock().unwrap().creates(), 1);
+    let status = status_of(&c);
+    let place = &status["places"][0];
+    for (key, want) in [
+        ("id", json!("boat")),
+        ("pool", json!("cloud")),
+        ("running_orbs", json!(1)),
+        ("vcpus_booked", json!(2)),
+        ("orb_types", json!(["on"])),
+        ("other_types", json!(["nested"])),
+    ] {
+        assert_eq!(place[key], want, "{key} in {place}");
+    }
+    assert!(problem(&status, "pool_unused").is_none());
+    let lacks = problem(&status, "no_agent_for_type").unwrap()["message"].to_string();
+    assert!(!lacks.contains("type on"), "{lacks}");
+    let text = c.admin(&["status"]).stdout;
+    let line = "boat (pool cloud): 1 of 1 orbs run, with 2 of 4 vCPUs";
+    assert!(text.contains(line), "{text}");
+
+    change_config(
+        &mut c,
+        "  pool: cloud\nprovider",
+        "  pool: retired\nprovider",
+    );
+    c.offering = "on".into();
+    let new = c.dispatch("spawn", "amp-4", &[]);
+    assert_ne!(new.code, 0);
+    assert!(output(&new).contains("pool cloud"), "{}", output(&new));
+    let status = status_of(&c);
+    let unused = problem(&status, "pool_unused").expect("status does not say it");
+    assert!(unused["message"].to_string().contains("1 live there"));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert_eq!(fake.lock().unwrap().creates(), 1);
+
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let from = yaml.find("boat:\n").unwrap();
+    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
+    change_config(&mut c, &boat, "");
+    let status = status_of(&c);
+    assert!(status["places"].is_null());
+    assert!(problem(&status, "backend_not_configured").is_none());
+}
+
+/// An orb whose backend is gone for good can be given up, but only with `--give-up`.
+#[test]
+fn an_orb_on_a_removed_boat_can_be_given_up() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let force = ["orb", "delete", "--force", "--give-up", "amp-1"];
+
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let from = yaml.find("boat:\n").unwrap();
+    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
+    change_config(&mut c, &boat, "");
+    assert!(problem(&status_of(&c), "backend_not_configured").is_some());
+    let given_up = c.admin(&force);
+    assert_ok(&given_up, "give up");
+    assert!(given_up.stdout.contains("yours to delete there"));
+    assert!(problem(&status_of(&c), "backend_not_configured").is_none());
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+/// An orb that never started follows its type out of Boat's pool, and in again.
+#[test]
+fn an_unstarted_orb_leaves_boat_with_its_type() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, _) = boat_first(&url);
+    c.start_all();
+    fake.lock().unwrap().refuse_starts = Some((429, "rate_limited"));
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    assert_eq!(fake.lock().unwrap().creates(), 1);
+
+    // Boat leaves the pool: the type's other place, on the agent, takes the orb.
+    change_config(
+        &mut c,
+        "  auto_stop_secs: 7200\n",
+        "  auto_stop_secs: 7200\n  pool: retired\n",
+    );
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 in its pool");
+    assert!(c.fake_orb("agent-a", "amp-1").running);
+    assert_eq!(fake.lock().unwrap().creates(), 1, "Boat was asked again");
+}
+
 /// `wake_room_orbs` is for agents: Boat's room is only a quota, and its new orbs may use
 /// all of it.
 #[test]

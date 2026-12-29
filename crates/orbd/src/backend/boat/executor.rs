@@ -34,7 +34,7 @@ use crate::model::{
 use crate::secrets::{PermittedGuestEnv, SecretKey, env_file, redact};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -574,7 +574,7 @@ pub struct Executor {
     running: Mutex<HashMap<OperationId, CancellationToken>>,
     orb_locks: Mutex<HashMap<OrbId, Arc<tokio::sync::Mutex<()>>>>,
     /// By Boat size, or for all of them ("").
-    starts_refused: Mutex<HashMap<String, StartsRefused>>,
+    starts_refused: Mutex<BTreeMap<String, StartsRefused>>,
     looks: Mutex<HashMap<OrbId, Look>>,
 }
 
@@ -601,18 +601,29 @@ impl Executor {
 
     /// Why Boat cannot start a sandbox of `size` now, as far as is known.
     pub fn starts_refused(&self, size: &str) -> Option<String> {
+        let all = self.refused();
+        let mut of = all.iter().filter(|(s, _)| s.is_empty() || s == size);
+        of.next().map(|(_, why)| why.clone())
+    }
+
+    /// The same for every size.
+    pub fn refusals(&self) -> Vec<String> {
+        self.refused().into_iter().map(|(_, why)| why).collect()
+    }
+
+    /// Why, by size; first what holds for all of them ("").
+    fn refused(&self) -> Vec<(String, String)> {
         if let Some(why) = self.api.down() {
-            return Some(why);
+            return vec![(String::new(), why)];
         }
         let mut g = lock(&self.starts_refused);
         let now = Instant::now();
         g.retain(|_, r| r.until > now);
-        let r = g.get("").or_else(|| g.get(size))?;
-        Some(format!(
-            "{} for about {} more",
-            r.reason,
-            human(r.until - now)
-        ))
+        let why = |r: &StartsRefused| {
+            let left = human(r.until - now);
+            format!("{}, for about {left} more", r.reason)
+        };
+        g.iter().map(|(size, r)| (size.clone(), why(r))).collect()
     }
 
     /// Runs a call that starts a sandbox (create or resume). When the account may start

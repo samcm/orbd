@@ -918,6 +918,14 @@ impl Core {
             return self.finish_refused(head, None, r).await;
         }
 
+        if let Some(o) = &orb
+            && matches!(head.action, ReqAction::Delete)
+            && head.fingerprint == Some(store::by_operator_giving_up(o.id))
+            && let Some(what) = self.give_up_off_agents(o, tomb).await?
+        {
+            return self.finish_plain(head, Status::Succeeded, &what).await;
+        }
+
         // An existing orb keeps the offering it was created as, whatever the job names
         // (a pause has no orb type; a thread's orb type or provider may have changed).
         // Only a new orb needs the job's offering.
@@ -1237,6 +1245,26 @@ impl Core {
         Ok(Ok((p, offering)))
     }
 
+    /// An operator gives up an orb off the agents that cannot be deleted there: its backend is
+    /// not configured any more, or did not do an earlier delete (`tried`). Says what became
+    /// of it.
+    async fn give_up_off_agents(&self, orb: &OrbRecord, tried: bool) -> Result<Option<String>> {
+        let Location::External { backend_id, .. } = &orb.location else {
+            return Ok(None);
+        };
+        if !tried && self.backends.contains_key(backend_id) {
+            return Ok(None);
+        }
+        let id = orb.id;
+        tracing::warn!(orb = %id, backend = %backend_id, "an operator gives up an orb that cannot be deleted where it is");
+        self.db
+            .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
+            .await?;
+        Ok(Some(format!(
+            "delete: forgotten here; what {backend_id} still has of the orb is yours to delete there"
+        )))
+    }
+
     /// The type that `old`, which never started, gets if it is placed anew for `head`.
     fn type_anew(&self, head: &Req, old: &OrbRecord) -> Option<&Offering> {
         let ids = [&head.offering_id, &old.offering_id];
@@ -1259,8 +1287,8 @@ impl Core {
     /// host is not known.
     fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
         let offering = self.type_anew(head, old)?;
-        let host = self.move_host(&old.location, old).pool;
-        let why = outside_pool(&self.offerings, offering, &old.location, host)?;
+        let backend = self.backends.get(old.location.backend_id())?;
+        let why = outside_pool(offering, backend.pool(&old.location))?;
         Some((why, offering.clone()))
     }
 
@@ -1774,11 +1802,10 @@ impl Core {
         let all = cands.len();
         let cands: Vec<_> = cands
             .into_iter()
-            .filter(|c| c.pool == offering.pool)
+            .filter(|c| c.pool.as_ref() == Some(&offering.pool))
             .collect();
         // Nothing is said of pools where nobody named one.
-        let pool = offering.pool.as_ref();
-        let pool = pool.filter(|p| !p.is_default() || cands.len() < all);
+        let pool = Some(&offering.pool).filter(|p| !p.is_default() || cands.len() < all);
         // From here on closed ones are no hosts: they are only said to be closed.
         let able = |c: &PlacementCandidate| c.capabilities.check(&offering.spec).is_empty();
         let is_closed = |at: &Location| {
@@ -3403,6 +3430,8 @@ fn no_host_message(
             ),
             r => format!("no agent{within} runs {} orbs", r.as_str()),
         });
+    } else if cands.is_empty() && pool.is_some() {
+        reasons.push(format!("Boat is not{within}"));
     }
     let mut lacking: Vec<CapabilityMismatch> = Vec::new();
     for c in cands {
@@ -3583,24 +3612,11 @@ impl SnapshotPlacement {
     }
 }
 
-/// Why an orb of `offering` that never started may not start `at` its host, which is in the pool
+/// Why an orb of `offering` that never started may not start on its host, which is in the pool
 /// `host` if that is known: another than its type's.
-pub(super) fn outside_pool(
-    offerings: &HashMap<OfferingId, Offering>,
-    offering: &Offering,
-    at: &Location,
-    host: Option<PoolId>,
-) -> Option<String> {
-    let places = offering.spill_to.iter().filter_map(|id| offerings.get(id));
-    let mut pools = std::iter::once(offering).chain(places);
-    let pool = pools.find_map(|o| o.pool.as_ref())?;
-    let host = match at {
-        // Boat takes orbs of the default pool.
-        Location::External { .. } if pool.is_default() => return None,
-        Location::External { .. } => "none".to_owned(),
-        Location::Fleet { .. } => host?.to_string(),
-    };
-    (host != pool.as_str()).then(|| format!("its host is in pool {host}, its type in {pool}"))
+pub(super) fn outside_pool(offering: &Offering, host: Option<PoolId>) -> Option<String> {
+    let (host, pool) = (host?, &offering.pool);
+    (host != *pool).then(|| format!("its host is in pool {host}, its type in {pool}"))
 }
 
 /// What placing a new orb found out about the hosts it tried.

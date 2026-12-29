@@ -20,13 +20,13 @@ mod executor;
 
 use super::{
     Availability, BackendError, BackendHandle, CancelRequest, CapabilityError, CommandDelivery,
-    ComputeBackend, PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
+    ComputeBackend, Place, PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{BOAT_BACKEND, BoatConfig};
 use crate::model::{
-    AllocationId, BackendCapabilities, BackendId, BackendScopeId, CapacityModel, CommandKey,
-    DiskReport, ExecutionTarget, IdleCharge, IdleCost, Location, MIB, Resources, ResumeLocality,
-    SleepCapability, SleepingCompute, SnapshotCapability, StateLocation, StateStore, Support,
+    AllocationId, BackendCapabilities, BackendId, BackendProfileId, BackendScopeId,
+    CapabilityRequirements, CommandKey, DiskReport, ExecutionTarget, Location, MIB, PausePolicy,
+    PoolId, Resources, SleepCapability, SleepingCompute, SnapshotCapability, SpecTemplate, Support,
 };
 use crate::secrets::SecretKey;
 use anyhow::Context;
@@ -82,11 +82,31 @@ pub fn describe_sizes() -> String {
     all.join(", ")
 }
 
+/// Boat keeps the disk of a stopped sandbox at least this long, and may delete it then.
+pub const DISK_KEPT_DAYS: u64 = 14;
+
+/// Whether orbs that need this can run on Boat, in one of its sizes.
+pub fn can_run(needs: &CapabilityRequirements, vcpus: u32, memory_mib: u64) -> bool {
+    size_for(vcpus, memory_mib).is_some_and(|size| {
+        let spec = SpecTemplate {
+            target: ExecutionTarget::Provider {
+                profile: BackendProfileId::new(size.name),
+            },
+            resources: Resources::default(),
+            requirements: needs.clone(),
+            pause_policy: PausePolicy::DiskOnly,
+        };
+        capabilities().check(&spec).is_empty()
+    })
+}
+
 /// The one capacity pool and scope: the configured Boat account.
 const POOL: &str = "boat";
 
 pub struct BoatBackend {
     id: BackendId,
+    /// The agents' pool it is the last place of.
+    pool: PoolId,
     ceiling: Resources,
     /// Or why it could not be started.
     executor: Result<Arc<executor::Executor>, String>,
@@ -97,9 +117,18 @@ impl BoatBackend {
     /// Boat does not run, not the coordinator with it.
     pub async fn start(
         config: &BoatConfig,
+        idle_orb_ttl_days: u64,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
     ) -> BackendHandle {
+        if !(1..DISK_KEPT_DAYS).contains(&idle_orb_ttl_days) {
+            tracing::warn!(
+                idle_orb_ttl_days,
+                "Boat may delete the disk of a sandbox stopped for {DISK_KEPT_DAYS} days, and its \
+                 orb cannot start again then; set idle_orb_ttl_days below {DISK_KEPT_DAYS} so \
+                 orbd deletes idle Boat orbs first"
+            );
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let executor = Self::executor(config, state_dir, key, tx).await;
         let executor = executor.map_err(|e| {
@@ -112,6 +141,7 @@ impl BoatBackend {
         });
         let backend = Arc::new(BoatBackend {
             id: BackendId::new(BOAT_BACKEND),
+            pool: config.pool.clone(),
             ceiling: Resources {
                 vcpus: config.capacity.vcpus,
                 memory_bytes: config.capacity.memory_mib.saturating_mul(MIB),
@@ -174,20 +204,11 @@ fn capabilities() -> BackendCapabilities {
         sleep: SleepCapability::DiskOnly {
             compute: SleepingCompute::Released,
         },
-        nested_kvm: Support::Supported,
+        // Its machines have /dev/kvm, but orbd gives none to orbs there.
+        nested_kvm: Support::Unsupported,
         // Boat's network is its own.
         egress_policy: Support::Unsupported,
         project_snapshots: SnapshotCapability::Unsupported,
-        capacity: CapacityModel::QuotaLimited,
-        resume_locality: ResumeLocality::BackendManaged,
-        state_location: StateLocation {
-            disk: StateStore::ProviderManaged,
-            sleep_checkpoint: StateStore::None,
-        },
-        idle_cost: IdleCost {
-            compute: IdleCharge::None,
-            storage: IdleCharge::None,
-        },
     }
 }
 
@@ -262,8 +283,25 @@ impl ComputeBackend for BoatBackend {
             }),
             has_project_snapshot: false,
             overflow: false,
-            pool: None,
+            pool: Some(self.pool.clone()),
         }])
+    }
+
+    fn pool(&self, location: &Location) -> Option<PoolId> {
+        self.check_location(location).ok()?;
+        Some(self.pool.clone())
+    }
+
+    fn place(&self) -> Option<Place> {
+        Some(Place {
+            pool: self.pool.clone(),
+            capacity_pool: POOL.into(),
+            capacity_ceiling: self.ceiling,
+            refuses: match &self.executor {
+                Ok(e) => e.refusals(),
+                Err(_) => vec!["it was not started".into()],
+            },
+        })
     }
 
     async fn submit(&self, delivery: CommandDelivery) -> Result<(), BackendError> {
