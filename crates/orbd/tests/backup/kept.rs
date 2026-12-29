@@ -255,6 +255,22 @@ fn a_clock_that_jumped() {
     wait_until(2 * A_LOOK, "it to be deleted", || !has_orb(&c, A, id));
 }
 
+/// Nor does an operator's delete go by such a clock, unless it is forced.
+#[test]
+fn a_clock_in_doubt_deletes_only_by_force() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_coordinator();
+    slept_ago(&c, 31, 31.0);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    refused(&c.admin(&["orb", "delete", "amp-1"]), "is not certain");
+    assert!(has_orb(&c, A, c.orb_id("amp-1")));
+    assert_ok(&c.admin(&["orb", "delete", "--force", "amp-1"]), "delete");
+}
+
 /// Another bucket is configured by mistake, and an operator has it used. Once the right one is
 /// back, it has all of the orb. `copy`: whether a host has a copy by then.
 fn another_bucket(copy: bool) {

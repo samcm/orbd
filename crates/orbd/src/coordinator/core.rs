@@ -3003,7 +3003,8 @@ impl Core {
     /// only an orb [`store::idle_orbs`] judges idle with a cutoff `min_asleep` ago:
     /// last seen asleep or stopped before the cutoff, no open command, and no request
     /// queued, running, or started since the cutoff (finished requests are pruned
-    /// after about an hour). An orb Amp is using is never deleted; checking and
+    /// after about an hour), and none while that is in doubt (see [`super::clock`]). An orb
+    /// Amp is using is never deleted; checking and
     /// queueing here in the actor leaves no gap for a spawn to slip in between.
     ///
     /// Pause and a forced delete are for orbs Amp no longer drives, e.g. one left
@@ -3037,7 +3038,7 @@ impl Core {
             }
         );
         let id = amp_orb_id.clone();
-        let (orbs, idle) = self
+        let (orbs, idle, held) = self
             .db
             .call(move |c| {
                 let mut orbs = Vec::new();
@@ -3059,7 +3060,7 @@ impl Core {
                     Some(cutoff) => store::idle_orbs(c, cutoff)?.iter().map(|o| o.id).collect(),
                     None => Vec::new(),
                 };
-                Ok((orbs, idle))
+                Ok((orbs, idle, super::clock::held(c)?.is_some()))
             })
             .await?;
         let mins = min_asleep.unwrap_or_default().as_secs() / 60;
@@ -3082,6 +3083,12 @@ impl Core {
                     now.saturating_sub(o.observation.observed_at_unix_ms) / 60_000
                 )))
             }
+            [_] if cutoff.is_some() && held => Some(GrpcStatus::failed_precondition(format!(
+                "how long {amp_orb_id} has slept is not certain: the coordinator was off for more \
+                 than a day, its database is an old copy, or its clock was set. Run `orbd agent \
+                 confirm-hosts` once every host is connected and `date` is right; --force deletes \
+                 the orb all the same"
+            ))),
             [_] => None,
         };
         if let Some(status) = refusal {

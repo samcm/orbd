@@ -97,10 +97,7 @@ impl Orbs for OrbsService {
             true => self.db.call(|c| store::hosts_unconfirmed(c)).await,
             false => Ok(None),
         };
-        let idle_held = match self.policy.idle_orb_ttl {
-            Some(_) => self.db.call(|c| super::clock::held(c)).await,
-            None => Ok(None),
-        };
+        let idle_held = self.db.call(|c| super::clock::held(c)).await;
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             missing_backends: missing.into_keys().collect(),
