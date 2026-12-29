@@ -148,10 +148,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     .context("starting agent fleet")?;
     let mut handles = vec![handle];
     if let Some(boat) = &config.boat {
-        let handle = crate::backend::boat::BoatBackend::start(boat, &state_dir, key.clone())
-            .await
-            .context("starting the boat backend")?;
-        handles.push(handle);
+        handles.push(crate::backend::boat::BoatBackend::start(boat, &state_dir, key.clone()).await);
     }
     for BackendHandle {
         backend,

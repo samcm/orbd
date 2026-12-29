@@ -15,7 +15,11 @@
 //! * An orb whose sandbox has run is never given an empty one: when that sandbox or its
 //!   disk is gone, its spawn is refused.
 //!
-//! [`Executor::watch`] looks for sandboxes that Boat stopped by itself.
+//! Boat may say in passing that a sandbox does not exist, or is in error, while it runs: that
+//! is believed only after some time, and taken back ([`Look`]).
+//!
+//! [`Executor::watch`] looks for sandboxes that Boat stopped by itself, and for those that
+//! appear or run after their orb was deleted or paused.
 
 use super::api::{ApiError, Client, CreateSandbox, Sandbox};
 use crate::backend::{
@@ -30,7 +34,7 @@ use crate::model::{
 use crate::secrets::{PermittedGuestEnv, SecretKey, env_file, redact};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,14 +69,16 @@ CREATE TABLE tombstones (
 );
 -- Each orb's sandbox. `incarnation` counts sandboxes that Boat gave up before they ran, and
 -- is part of the labels and idempotency key of its create; `sandbox_id` is bound once Boat
--- returned it. `asked`: a create may have made one whose id is not known. `ran`: it has
--- run, so it has files of the orb. The location and generation are the last command's.
+-- returned it. `asked_ms`: when a create was last sent that may have made one whose id is
+-- not known. `ran`: it has run, so it has files of the orb. `stop_owed`: a pause ended without
+-- finding it. The location and generation are the last command's.
 CREATE TABLE sandboxes (
     orb_id TEXT PRIMARY KEY,
     incarnation INTEGER NOT NULL,
     sandbox_id TEXT,
-    asked INTEGER NOT NULL DEFAULT 0,
+    asked_ms INTEGER,
     ran INTEGER NOT NULL DEFAULT 0,
+    stop_owed INTEGER NOT NULL DEFAULT 0,
     location_json TEXT,
     generation INTEGER,
     deleted_ms INTEGER
@@ -87,6 +93,16 @@ const STOP_RESEND: Duration = Duration::from_secs(30);
 /// while the API is down.
 const WATCH: Duration = Duration::from_secs(30);
 const WATCH_DOWN: Duration = Duration::from_secs(10);
+/// An orb is taken for stopped once its sandbox was missing or in error for this long, at so
+/// many looks. Boat repairs some errors by itself.
+const DOUBTED: Duration = Duration::from_secs(5 * 60);
+const DOUBTED_LOOKS: u32 = 5;
+/// A command does not wait that long: it asks again for this long after a missing sandbox, and
+/// for one in error, which a resume takes back to its last snapshot.
+const MISSING_WAIT: Duration = Duration::from_secs(20);
+const ERROR_WAIT: Duration = Duration::from_secs(60);
+/// A create whose answer was lost has made its sandbox by then, or never does.
+const CREATE_SETTLED: Duration = Duration::from_secs(10 * 60);
 /// How long new orbs avoid Boat after it refused a start and named no wait. A refused
 /// start costs nothing, so the first start after this only probes.
 const START_REFUSED_BACKOFF: Duration = Duration::from_secs(15 * 60);
@@ -111,23 +127,30 @@ amp --version
 "#;
 /// (Re)starts `amp orb bootstrap` as the one unit of that name, so that there are never two:
 /// after a quick resume Boat hands back the same machine with its programs running. On a new
-/// boot amp-headless.service (enabled by the first bootstrap) came up with the credentials
+/// boot amp-headless.service (enabled by the first bootstrap) comes up with the credentials
 /// from before the stop, and a bootstrap leaves a running one alone, so it is stopped first.
+/// Boat starts enabled services some seconds after `ready`, so that is waited for.
 /// The credentials reach the unit from the env file, never a command line. May run twice.
 ///
-/// Prints `same boot` or `new boot`; fails with the unit's journal unless it stays up for
-/// 5 s (it never exits on success). `/etc/boat-exact-stop` makes Boat's own stops exact.
+/// Prints `new boot` if the operation `@OP@` is the first to get a bootstrap to stay up on
+/// this boot, else `same boot`; fails with the unit's journal unless it stays up for 5 s (it
+/// never exits on success). `/etc/boat-exact-stop` makes Boat's own stops exact.
 const START_BOOTSTRAP: &str = r#"sudo -n bash -c "$(cat <<'ORBD'
 unit=orbd-amp-bootstrap.service
+headless=amp-headless.service
 exec 9>/run/orbd-amp-bootstrap.lock
 flock 9
 touch /etc/boat-exact-stop
-if [ -e /run/orbd-booted ]; then
-  boot='same boot'
-else
-  boot='new boot'
-  systemctl stop amp-headless.service 2>/dev/null
-  touch /run/orbd-booted
+booted=$(cat /run/orbd-booted 2>/dev/null)
+if [ -z "$booted" ]; then
+  if [ ! -e /run/orbd-headless-came ] && systemctl is-enabled --quiet "$headless" 2>/dev/null; then
+    for _ in $(seq 60); do
+      [ "$(systemctl is-active "$headless")" = inactive ] || break
+      sleep 1
+    done
+  fi
+  touch /run/orbd-headless-came
+  systemctl stop "$headless" 2>/dev/null
 fi
 systemctl stop "$unit" 2>/dev/null
 systemctl reset-failed "$unit" 2>/dev/null
@@ -144,7 +167,11 @@ for _ in 1 2 3 4 5; do
     exit 1
   fi
 done
-echo "$boot"
+[ -n "$booted" ] || echo @OP@ >/run/orbd-booted
+case "$booted" in
+'' | @OP@) echo 'new boot' ;;
+*) echo 'same boot' ;;
+esac
 ORBD
 )"
 "#;
@@ -265,7 +292,7 @@ fn binding(c: &Connection, orb: OrbId) -> rusqlite::Result<Binding> {
         [orb.to_string()],
     )?;
     c.query_row(
-        "SELECT incarnation, sandbox_id, asked, ran, deleted_ms FROM sandboxes
+        "SELECT incarnation, sandbox_id, asked_ms IS NOT NULL, ran, deleted_ms FROM sandboxes
          WHERE orb_id = ?1",
         [orb.to_string()],
         |r| {
@@ -386,6 +413,55 @@ fn observed(sb: Option<&Sandbox>, had_disk: bool) -> OrbState {
     }
 }
 
+/// The newest sandbox of those of one orb, from its incarnation `from` on, and which it is.
+fn newest(found: Vec<Sandbox>, from: u64) -> Option<(u64, Sandbox)> {
+    let which = |sb: &Sandbox| sb.label(DISK_LABEL)?.parse().ok();
+    let all = found.into_iter().filter(|sb| sb.state != "cancelled");
+    let all = all.map(|sb| (which(&sb).unwrap_or(0), sb));
+    all.filter(|(n, _)| *n >= from).max_by_key(|(n, _)| *n)
+}
+
+/// What the looks at an orb's sandbox since its last operation came to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    /// It ran, and the core was told.
+    Runs,
+    /// Boat stopped it, and the core was told.
+    Stopped,
+    /// It is missing or in error, in so many looks. `told`: for so long that the core was told
+    /// it stopped.
+    Doubted {
+        since: Instant,
+        looks: u32,
+        told: bool,
+    },
+}
+
+impl Look {
+    /// After one more look, at `sb`; and whether the core is to hear its state now.
+    fn next(last: Option<Self>, sb: Option<&Sandbox>, now: Instant) -> (Option<Self>, bool) {
+        match sb.map(|sb| sb.state.as_str()) {
+            Some("ready" | "idle" | "running") => (Some(Self::Runs), last != Some(Self::Runs)),
+            Some("archived") => (Some(Self::Stopped), last != Some(Self::Stopped)),
+            None | Some("error" | "cancelled") => {
+                let (since, looks, told) = match last {
+                    Some(Self::Doubted { since, looks, told }) => (since, looks + 1, told),
+                    _ => (now, 1, false),
+                };
+                let sure = looks >= DOUBTED_LOOKS && now - since >= DOUBTED;
+                let doubted = Self::Doubted {
+                    since,
+                    looks,
+                    told: told || sure,
+                };
+                (Some(doubted), sure && !told)
+            }
+            // On its way to one of the others.
+            Some(_) => (last, false),
+        }
+    }
+}
+
 fn tail(stdout: &str, stderr: &str) -> String {
     let all = format!("{}\n{}", stdout.trim_end(), stderr.trim_end());
     let lines: Vec<&str> = all.trim().lines().collect();
@@ -471,8 +547,7 @@ pub struct Executor {
     orb_locks: Mutex<HashMap<OrbId, Arc<tokio::sync::Mutex<()>>>>,
     /// By Boat size, or for all of them ("").
     starts_refused: Mutex<HashMap<String, StartsRefused>>,
-    /// Orbs whose sandbox was found stopped since their last operation.
-    found_stopped: Mutex<HashSet<OrbId>>,
+    looks: Mutex<HashMap<OrbId, Look>>,
 }
 
 impl Executor {
@@ -492,7 +567,7 @@ impl Executor {
             running: Mutex::default(),
             orb_locks: Mutex::default(),
             starts_refused: Mutex::default(),
-            found_stopped: Mutex::default(),
+            looks: Mutex::default(),
         }))
     }
 
@@ -536,7 +611,11 @@ impl Executor {
             Err(e) => e,
         };
         let status = e.status();
-        if !matches!(status, Some(402 | 403 | 429)) {
+        // Refused by `requireDiskRetention`, for whatever it says of it.
+        let no_disk = status == Some(409)
+            && (e.code() == "snapshots_disabled" || e.to_string().contains("retention"));
+        let trial = e.code() == "trial_auto_stop_required";
+        if !matches!(status, Some(402 | 403 | 429)) && !no_disk && !trial {
             return Ok(Err(e));
         }
         let wait = e
@@ -551,6 +630,13 @@ impl Executor {
             format!("Boat's wallet does not cover a start ({e})")
         } else if of_size {
             format!("Boat's plan does not include {size} sandboxes ({e})")
+        } else if no_disk {
+            format!(
+                "Boat's account does not keep the disks of stopped sandboxes, and with them the \
+                 orbs' files ({e}): turn its snapshots on and zero data retention off"
+            )
+        } else if trial {
+            format!("Boat's free trial wants `auto_stop_secs` between 1 and 7200 ({e})")
         } else {
             format!("Boat refuses to start sandboxes ({e})")
         };
@@ -589,8 +675,8 @@ impl Executor {
                     }
                 }
                 let down = e.api.down().is_some();
-                if !down && let Err(err) = e.look_for_stopped().await {
-                    tracing::warn!(error = %format!("{err:#}"), "looking for stopped Boat sandboxes");
+                if !down && let Err(err) = e.look().await {
+                    tracing::warn!(error = %format!("{err:#}"), "looking at Boat's sandboxes");
                 }
                 drop(e);
                 tokio::time::sleep(if down { WATCH_DOWN } else { WATCH }).await;
@@ -598,45 +684,111 @@ impl Executor {
         });
     }
 
-    async fn look_for_stopped(&self) -> anyhow::Result<()> {
-        let rows: Vec<(String, String, String, i64)> = self
+    async fn look(&self) -> anyhow::Result<()> {
+        self.look_for_late_creates().await?;
+        type Row = (String, String, String, i64, bool);
+        let rows: Vec<Row> = self
             .db
             .call(|c| {
                 let mut st = c.prepare(
-                    "SELECT orb_id, sandbox_id, location_json, generation FROM sandboxes
+                    "SELECT orb_id, sandbox_id, location_json, generation, stop_owed
+                     FROM sandboxes
                      WHERE deleted_ms IS NULL AND sandbox_id IS NOT NULL
                        AND location_json IS NOT NULL",
                 )?;
-                let rows =
-                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                let rows = st.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
                 Ok(rows.collect::<rusqlite::Result<_>>()?)
             })
             .await?;
-        for (orb, id, location, generation) in rows {
+        for (orb, id, location, generation, stop_owed) in rows {
             let orb = OrbId::parse(&orb)?;
             // One with an operation says itself what became of it.
             let Ok(_serial) = self.orb_lock(orb).try_lock_owned() else {
                 continue;
             };
-            if lock(&self.found_stopped).contains(&orb) {
+            let last = lock(&self.looks).get(&orb).copied();
+            if last == Some(Look::Stopped) {
                 continue;
             }
+            let asked_ms = unix_ms_now();
             let Ok(sb) = self.api.get(&id).await else {
                 continue;
             };
             if let Some(sb) = &sb {
                 self.saw(orb, sb).await?;
             }
-            let state = observed(sb.as_ref(), true);
-            let StableOrbState::DiskOnlyStopped { reason } = state.last_known() else {
+            let (next, tell) = Look::next(last, sb.as_ref(), Instant::now());
+            if stop_owed && next == Some(Look::Runs) {
+                tracing::warn!(%orb, sandbox = %id, "a paused orb's Boat sandbox is back; stopping it");
+                if let Err(e) = self.api.stop(&id).await {
+                    tracing::warn!(%orb, sandbox = %id, error = %e, "stopping it failed; trying again");
+                }
                 continue;
-            };
-            tracing::info!(%orb, sandbox = %id, "{reason}");
-            lock(&self.found_stopped).insert(orb);
+            }
+            if let Some(next) = next {
+                lock(&self.looks).insert(orb, next);
+            }
+            if !tell {
+                continue;
+            }
+            let state = observed(sb.as_ref(), true);
+            tracing::info!(%orb, sandbox = %id, ?state, "Boat sandbox seen");
             self.emit(BackendEvent::OrbsObserved {
+                asked_ms: Some(asked_ms),
                 location: parse(&location)?,
                 orbs: vec![(orb, generation as u64, state)],
             });
+        }
+        Ok(())
+    }
+
+    /// Sandboxes that show up only after their orb was deleted, which are deleted too, or
+    /// paused, which [`Self::look`] then stops.
+    async fn look_for_late_creates(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, i64, i64, bool)> = self
+            .db
+            .call(|c| {
+                let mut st = c.prepare(
+                    "SELECT orb_id, incarnation, asked_ms, deleted_ms IS NOT NULL FROM sandboxes
+                     WHERE sandbox_id IS NULL AND asked_ms IS NOT NULL
+                       AND (deleted_ms IS NOT NULL OR stop_owed)",
+                )?;
+                let rows =
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await?;
+        for (orb, incarnation, asked_ms, deleted) in rows {
+            let orb = OrbId::parse(&orb)?;
+            let Ok(_serial) = self.orb_lock(orb).try_lock_owned() else {
+                continue;
+            };
+            let settled =
+                unix_ms_now().saturating_sub(asked_ms as u64) as u128 >= CREATE_SETTLED.as_millis();
+            let Ok(found) = self.api.list(&of_orb(orb)).await else {
+                continue;
+            };
+            if !deleted {
+                if let Some((n, sb)) = newest(found, incarnation as u64) {
+                    self.bind(orb, n, &sb.id).await?;
+                } else if settled {
+                    self.set_asked(orb, None).await?;
+                }
+                continue;
+            }
+            let mut all_gone = true;
+            for sb in found {
+                tracing::warn!(%orb, sandbox = %sb.id, "deleting a Boat sandbox that showed up after its orb was deleted");
+                if let Err(e) = self.api.delete(&sb.id).await {
+                    tracing::warn!(%orb, sandbox = %sb.id, error = %e, "deleting it failed; trying again");
+                    all_gone = false;
+                }
+            }
+            if settled && all_gone {
+                self.set_asked(orb, None).await?;
+            }
         }
         Ok(())
     }
@@ -900,13 +1052,14 @@ impl Executor {
             .call(move |c| {
                 binding(c, orb)?;
                 c.execute(
-                    "UPDATE sandboxes SET location_json = ?2, generation = ?3 WHERE orb_id = ?1",
+                    "UPDATE sandboxes SET location_json = ?2, generation = ?3, stop_owed = 0
+                     WHERE orb_id = ?1",
                     params![orb.to_string(), at, generation],
                 )?;
                 Ok(())
             })
             .await?;
-        lock(&self.found_stopped).remove(&orb);
+        lock(&self.looks).remove(&orb);
         let ctx = Ctx {
             key,
             amp_orb_id: r.orb.identity.amp_orb_id.to_string(),
@@ -1024,45 +1177,55 @@ impl Executor {
             }
             return Ok(sb);
         }
-        let labels = labels(orb, b.incarnation);
+        let all = of_orb(orb);
         let found = self
-            .call(ctx, "looking up the Boat sandbox", || {
-                self.api.list(&labels)
-            })
+            .call(ctx, "looking up the Boat sandbox", || self.api.list(&all))
             .await?;
-        let Some(sb) = found.into_iter().find(|s| s.state != "cancelled") else {
+        let Some((n, sb)) = newest(found, b.incarnation) else {
             return Ok(None);
         };
-        self.bind(orb, b.incarnation, &sb.id).await?;
+        self.bind(orb, n, &sb.id).await?;
         self.saw(orb, &sb).await?;
         Ok(Some(sb))
     }
 
-    async fn set_asked(&self, orb: OrbId, asked: bool) -> Result<(), Stop> {
+    async fn set_asked(&self, orb: OrbId, at_ms: Option<u64>) -> anyhow::Result<()> {
         self.db
             .call(move |c| {
                 c.execute(
-                    "UPDATE sandboxes SET asked = ?2 WHERE orb_id = ?1",
-                    params![orb.to_string(), asked],
+                    "UPDATE sandboxes SET asked_ms = ?2 WHERE orb_id = ?1",
+                    params![orb.to_string(), at_ms.map(|ms| ms as i64)],
                 )?;
                 Ok(())
             })
-            .await?;
-        Ok(())
+            .await
     }
 
-    async fn bind(&self, orb: OrbId, incarnation: u64, id: &str) -> Result<(), Stop> {
+    async fn bind(&self, orb: OrbId, incarnation: u64, id: &str) -> anyhow::Result<()> {
         let id = id.to_owned();
         self.db
             .call(move |c| {
                 c.execute(
-                    "UPDATE sandboxes SET sandbox_id = ?3 WHERE orb_id = ?1 AND incarnation = ?2",
+                    "UPDATE sandboxes SET sandbox_id = ?3, incarnation = ?2 WHERE orb_id = ?1",
                     params![orb.to_string(), incarnation as i64, id],
                 )?;
                 Ok(())
             })
-            .await?;
-        Ok(())
+            .await
+    }
+
+    /// A pause ends without having found the orb's sandbox: should one show up that runs,
+    /// [`Self::look`] stops it.
+    async fn owe_stop(&self, orb: OrbId) -> anyhow::Result<()> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE sandboxes SET stop_owed = 1 WHERE orb_id = ?1",
+                    [orb.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     /// Boat gave the orb's sandbox up before it ran: its next one is a new incarnation.
@@ -1071,7 +1234,7 @@ impl Executor {
             .call(move |c| {
                 c.execute(
                     "UPDATE sandboxes SET incarnation = incarnation + 1, sandbox_id = NULL,
-                         asked = 0
+                         asked_ms = NULL
                      WHERE orb_id = ?1",
                     [orb.to_string()],
                 )?;
@@ -1129,11 +1292,9 @@ impl Executor {
             .max(Instant::now() + Duration::from_secs(5));
         let looked = match &b.sandbox_id {
             Some(id) => tokio::time::timeout_at(deadline.into(), self.api.get(id)).await,
-            None => {
-                tokio::time::timeout_at(deadline.into(), self.api.list(&labels(orb, b.incarnation)))
-                    .await
-                    .map(|r| r.map(|v| v.into_iter().find(|s| s.state != "cancelled")))
-            }
+            None => tokio::time::timeout_at(deadline.into(), self.api.list(&of_orb(orb)))
+                .await
+                .map(|r| r.map(|found| newest(found, b.incarnation).map(|(_, sb)| sb))),
         };
         let why = match looked {
             Ok(Ok(sb)) => return observed(sb.as_ref(), had_disk),
@@ -1173,7 +1334,7 @@ impl Executor {
             })?;
         let (id, start) = self.start(r, &profile.0, ctx).await?;
         let running = OrbState::known(StableOrbState::Running);
-        let bootstrapped = self.bootstrap(&id, &env, ctx).await?;
+        let bootstrapped = self.bootstrap(op, &id, &env, ctx).await?;
         let processes = match start {
             StartKind::NewDisk => ProcessDisposition::NotApplicable,
             StartKind::AlreadyRunning => ProcessDisposition::Preserved,
@@ -1207,6 +1368,11 @@ impl Executor {
         let op = r.command.operation_id;
         let mut start = r.start;
         let mut resumed = false;
+        let mut replaced = false;
+        // Since when the sandbox is missing, or in error.
+        let mut wrong: Option<Instant> = None;
+        // One that ran already keeps no stop from before.
+        let mut kept = false;
         loop {
             let b = self.binding(orb).await?;
             if b.deleted {
@@ -1217,6 +1383,12 @@ impl Executor {
                 false => None,
             };
             let Some(sb) = found else {
+                if (b.sandbox_id.is_some() || b.had_disk(r))
+                    && wrong.get_or_insert_with(Instant::now).elapsed() < MISSING_WAIT
+                {
+                    ctx.sleep(POLL).await?;
+                    continue;
+                }
                 if b.had_disk(r) {
                     let which = b.sandbox_id.as_deref().unwrap_or("of this orb");
                     return Err(ctx.gone(&format!(
@@ -1232,20 +1404,20 @@ impl Executor {
                 self.record_start(op, &mut start, StartKind::NewDisk)
                     .await?;
                 ctx.log(&format!("creating a {size} Boat sandbox"));
-                let labels = labels(orb, b.incarnation);
-                let mut labels_with_name = labels.clone();
                 let amp_id = r.orb.identity.amp_orb_id.as_str();
-                labels_with_name.push(("amp-orb", amp_id.to_owned()));
+                let mut labels = of_orb(orb).to_vec();
+                labels.push((DISK_LABEL, b.incarnation.to_string()));
+                labels.push(("amp-orb", amp_id.to_owned()));
                 let name: String = amp_id.chars().take(120).collect();
                 let idempotency_key = format!("orbd-{orb}-{}", b.incarnation);
                 let request = CreateSandbox {
                     size,
                     name: &name,
-                    labels: &labels_with_name,
+                    labels: &labels,
                     auto_stop_secs: self.auto_stop_secs,
                 };
                 let what = "creating the Boat sandbox";
-                self.set_asked(orb, true).await?;
+                self.set_asked(orb, Some(unix_ms_now())).await?;
                 let unanswered = AtomicBool::new(false);
                 let created = self
                     .start_call(ctx, what, size, || async {
@@ -1259,7 +1431,7 @@ impl Executor {
                 // Refused every time it was asked: there is no sandbox.
                 let refused = matches!(created, Ok(Err(_)) | Err(Stop::Failed(_)));
                 if refused && !unanswered.load(Ordering::Relaxed) {
-                    self.set_asked(orb, false).await?;
+                    self.set_asked(orb, None).await?;
                 }
                 let sb = created?.map_err(|e| Stop::Failed(api_failure(what, &e)))?;
                 self.bind(orb, b.incarnation, &sb.id).await?;
@@ -1267,6 +1439,25 @@ impl Executor {
                 continue;
             };
             match sb.state.as_str() {
+                // Boat may still be trying a stop that a pause gave up on. Only a resume ends it.
+                "ready" | "idle" | "running" if start.is_none() && !resumed && !kept => {
+                    kept = true;
+                    let what = "keeping the Boat sandbox running";
+                    let refused = match self
+                        .start_call(ctx, what, size, || {
+                            self.api.resume(&sb.id, self.auto_stop_secs)
+                        })
+                        .await
+                    {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(Stop::Failed(f)) => f.message,
+                        Err(stop) => return Err(stop),
+                    };
+                    ctx.log(&format!(
+                        "{refused}. It runs, so going on; Boat may stop it"
+                    ));
+                }
                 "ready" | "idle" | "running" => {
                     ctx.log(&format!("Boat sandbox {} is running", sb.id));
                     return Ok((sb.id, start.unwrap_or(StartKind::AlreadyRunning)));
@@ -1280,7 +1471,27 @@ impl Executor {
                     ctx.sleep(POLL).await?;
                 }
                 "archived" if sb.data_expired_at.is_some() => return Err(expired(ctx, &sb)),
-                "archived" | "error" if !resumed => {
+                // It never ran, so nothing is lost with it.
+                "error" if !b.had_disk(r) && !replaced => {
+                    ctx.log(&format!(
+                        "Boat sandbox {} failed to start ({}); creating another",
+                        sb.id,
+                        sb.error.as_deref().unwrap_or("no reason given")
+                    ));
+                    self.call(ctx, "deleting the Boat sandbox", || self.api.delete(&sb.id))
+                        .await?;
+                    self.replace(orb).await?;
+                    replaced = true;
+                }
+                // Boat may repair it, and a resume loses what was written since its snapshot.
+                "error"
+                    if b.had_disk(r)
+                        && !resumed
+                        && wrong.get_or_insert_with(Instant::now).elapsed() < ERROR_WAIT =>
+                {
+                    ctx.sleep(POLL).await?;
+                }
+                "archived" | "error" if !resumed && b.had_disk(r) => {
                     if sb.state == "error" {
                         ctx.log(&format!(
                             "Boat sandbox {} is in error ({}); resuming it",
@@ -1339,6 +1550,7 @@ impl Executor {
     /// failure (with redacted output); the sandbox keeps running.
     async fn bootstrap(
         &self,
+        op: OperationId,
         id: &str,
         env: &PermittedGuestEnv,
         ctx: &Ctx,
@@ -1376,9 +1588,10 @@ impl Executor {
             out.stdout.lines().last().unwrap_or_default().trim()
         ));
         ctx.log("starting amp orb bootstrap");
+        let script = START_BOOTSTRAP.replace("@OP@", &op.to_string());
         let out = self
             .call(ctx, "starting amp orb bootstrap", || {
-                self.api.run(id, START_BOOTSTRAP, 90)
+                self.api.run(id, &script, 150)
             })
             .await?;
         if out.exit_code != Some(0) {
@@ -1408,52 +1621,62 @@ impl Executor {
         };
         let b = self.binding(orb).await?;
         let had_disk = b.had_disk(r);
-        let found = match b.may_exist(r) {
+        let mut found = match b.may_exist(r) {
             true => self.find(orb, &b, ctx).await?,
             false => None,
         };
-        let Some(mut sb) = found else {
+        let bound = self.binding(orb).await?.sandbox_id;
+        let Some(id) = bound else {
+            // Unless a create is still on its way.
+            self.owe_stop(orb).await?;
             return Ok(paused(
                 observed(None, had_disk),
                 ProcessDisposition::NotApplicable,
             ));
         };
         let mut stop_sent: Option<Instant> = None;
+        let mut missing: Option<Instant> = None;
         loop {
-            match sb.state.as_str() {
-                "archived" => {
-                    ctx.log(&format!("Boat sandbox {} stopped", sb.id));
-                    return Ok(paused(observed(Some(&sb), true), ProcessDisposition::Lost));
-                }
-                "cancelled" => {
+            match found.as_ref().map(|sb| sb.state.as_str()) {
+                Some("archived") => {
+                    ctx.log(&format!("Boat sandbox {id} stopped"));
                     return Ok(paused(
-                        observed(Some(&sb), had_disk),
+                        observed(found.as_ref(), true),
+                        ProcessDisposition::Lost,
+                    ));
+                }
+                Some("cancelled") => {
+                    return Ok(paused(
+                        observed(found.as_ref(), had_disk),
                         ProcessDisposition::NotApplicable,
                     ));
                 }
-                "archiving" => {}
+                None if missing.get_or_insert_with(Instant::now).elapsed() >= MISSING_WAIT => {
+                    ctx.log(&format!("Boat has no sandbox {id} any more"));
+                    self.owe_stop(orb).await?;
+                    return Ok(paused(observed(None, had_disk), ProcessDisposition::Lost));
+                }
+                Some("archiving") => {}
                 _ if stop_sent.is_none_or(|t| t.elapsed() >= STOP_RESEND) => {
                     ctx.log(&format!(
-                        "stopping Boat sandbox {} (Boat keeps its disk, not its processes)",
-                        sb.id
+                        "stopping Boat sandbox {id} (Boat keeps its disk, not its processes)"
                     ));
-                    self.call(ctx, "stopping the Boat sandbox", || self.api.stop(&sb.id))
-                        .await?;
-                    stop_sent = Some(Instant::now());
+                    // Also one that Boat says is not there: it may say so in passing.
+                    match self.retrying(ctx, || self.api.stop(&id)).await? {
+                        Err(e) if e.status() != Some(404) => {
+                            let what = "stopping the Boat sandbox";
+                            return Err(Stop::Failed(api_failure(what, &e)));
+                        }
+                        Err(_) => {}
+                        Ok(()) => stop_sent = Some(Instant::now()),
+                    }
                 }
                 _ => {}
             }
             ctx.sleep(POLL).await?;
-            let id = sb.id.clone();
-            sb = match self
+            found = self
                 .call(ctx, "reading the Boat sandbox", || self.api.get(&id))
-                .await?
-            {
-                Some(s) => s,
-                None => {
-                    return Ok(paused(observed(None, true), ProcessDisposition::Lost));
-                }
-            };
+                .await?;
         }
     }
 
@@ -1463,7 +1686,7 @@ impl Executor {
         let orb = r.orb.id;
         let b = self.binding(orb).await?;
         // Every incarnation's sandbox, in case one outlived its replacement.
-        let all = [("orbd-orb", orb.to_string())];
+        let all = of_orb(orb);
         let mut ids: Vec<String> = b.sandbox_id.into_iter().collect();
         for sb in self
             .call(ctx, "listing the orb's Boat sandboxes", || {
@@ -1475,9 +1698,11 @@ impl Executor {
                 ids.push(sb.id);
             }
         }
+        let mut missed = false;
         for id in &ids {
             ctx.log(&format!("deleting Boat sandbox {id}"));
-            self.call(ctx, "deleting the Boat sandbox", || self.api.delete(id))
+            missed |= !self
+                .call(ctx, "deleting the Boat sandbox", || self.api.delete(id))
                 .await?;
         }
         let now = unix_ms_now() as i64;
@@ -1487,6 +1712,13 @@ impl Executor {
                     "UPDATE sandboxes SET deleted_ms = ?2 WHERE orb_id = ?1 AND deleted_ms IS NULL",
                     params![orb.to_string(), now],
                 )?;
+                // Boat may say in passing that there is none: looked for like a late create.
+                if missed {
+                    c.execute(
+                        "UPDATE sandboxes SET sandbox_id = NULL, asked_ms = ?2 WHERE orb_id = ?1",
+                        params![orb.to_string(), now],
+                    )?;
+                }
                 Ok(())
             })
             .await?;
@@ -1512,10 +1744,52 @@ enum Boot {
     New,
 }
 
-/// Labels that find one incarnation of an orb's sandbox.
-fn labels(orb: OrbId, incarnation: u64) -> Vec<(&'static str, String)> {
-    vec![
-        ("orbd-orb", orb.to_string()),
-        ("orbd-disk", incarnation.to_string()),
-    ]
+/// The label with a sandbox's incarnation.
+const DISK_LABEL: &str = "orbd-disk";
+
+/// The label that finds every sandbox of an orb.
+fn of_orb(orb: OrbId) -> [(&'static str, String); 1] {
+    [("orbd-orb", orb.to_string())]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing or failed sandbox is taken for stopped only after minutes; one that is back
+    /// is told at once, and a stop as well.
+    #[test]
+    fn a_passing_answer_is_not_believed() {
+        let sb = |state: &str| -> Option<Sandbox> {
+            serde_json::from_value(serde_json::json!({ "id": "bx_1", "state": state })).ok()
+        };
+        let start = Instant::now();
+        let mut last = None;
+        let mut look = |state: Option<&str>, secs: u64| {
+            let sb = state.and_then(sb);
+            let (next, tell) = Look::next(last, sb.as_ref(), start + Duration::from_secs(secs));
+            last = next;
+            tell
+        };
+        assert!(look(Some("ready"), 0), "once after a start");
+        assert!(!look(Some("idle"), 30));
+        for (i, state) in [None, Some("error"), None, Some("error")]
+            .iter()
+            .enumerate()
+        {
+            assert!(!look(*state, 60 + 30 * i as u64));
+        }
+        assert!(look(Some("ready"), 180), "told again, whatever was said");
+        assert!(!look(None, 200));
+        assert!(!look(None, 600), "two looks are few");
+        assert!(!look(Some("archiving"), 610));
+        for secs in [620, 630] {
+            assert!(!look(None, secs));
+        }
+        assert!(look(None, 640), "missing for long");
+        assert!(!look(Some("error"), 670), "told once");
+        assert!(look(Some("ready"), 700), "back");
+        assert!(look(Some("archived"), 730));
+        assert!(!look(Some("archived"), 760));
+    }
 }

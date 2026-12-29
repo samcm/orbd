@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,10 +21,110 @@ struct Sandbox {
     expired: bool,
     /// Only a resume tells that it expired.
     hidden: bool,
-    /// Its machine has run a bootstrap since it booted.
-    booted: bool,
-    /// `amp orb bootstrap` processes that run in it.
-    bootstraps: u32,
+    /// Boat goes on trying a stop that it had to refuse.
+    stop_pending: bool,
+    machine: Machine,
+}
+
+/// What the bootstrap script meets in a sandbox, in a directory: `run/` and `etc/`, the active
+/// `units/`, and the credentials (`creds`) that amp-headless runs with. `late`: how many more
+/// looks until Boat starts the enabled amp-headless.
+struct Machine(tempfile::TempDir);
+
+const HEADLESS: &str = "amp-headless.service";
+
+impl Default for Machine {
+    fn default() -> Self {
+        let m = Self(tempfile::tempdir().unwrap());
+        for dir in ["run", "etc", "units", "bin"] {
+            std::fs::create_dir(m.path(dir)).unwrap();
+        }
+        let tools = [
+            ("sudo", r#"shift; exec "$@""#),
+            ("sleep", "exec /bin/sleep 0.02"),
+            ("flock", ""),
+            ("journalctl", "echo the journal"),
+            (
+                "systemctl",
+                r#"unit=${*: -1}
+state() { [ -e "$M/units/$unit" ] && echo active || echo inactive; }
+case "$1" in
+stop) rm -f "$M/units/$unit" ;;
+is-enabled) [ -e "$M/enabled" ] ;;
+show) echo 0 ;;
+is-active)
+  if [ "$unit" = amp-headless.service ] && [ -e "$M/late" ]; then
+    left=$(cat "$M/late")
+    if [ "$left" = 0 ]; then rm "$M/late"; touch "$M/units/$unit"; else echo $((left - 1)) >"$M/late"; fi
+  fi
+  [ "$2" = --quiet ] || state
+  [ "$(state)" = active ]
+  ;;
+esac"#,
+            ),
+            // `amp orb bootstrap` leaves a running amp-headless alone, and else starts it.
+            (
+                "systemd-run",
+                r#"for a; do case "$a" in --unit=*) unit=${a#--unit=} ;; esac; done
+[ ! -e "$M/units/$unit" ] || exit 1
+touch "$M/units/$unit"
+if [ -e "$M/late" ]; then rm "$M/late"; touch "$M/units/amp-headless.service"; fi
+if [ ! -e "$M/units/amp-headless.service" ]; then
+  cp "$M/env" "$M/creds"
+  touch "$M/units/amp-headless.service" "$M/enabled"
+fi"#,
+            ),
+        ];
+        for (name, script) in tools {
+            use std::os::unix::fs::PermissionsExt;
+            let tool = m.path("bin").join(name);
+            std::fs::write(&tool, format!("#!/bin/bash\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        m
+    }
+}
+
+impl Machine {
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.path().join(name)
+    }
+
+    /// A new machine with the same disk: Boat starts the enabled services after a while.
+    fn reboot(&self) {
+        for dir in ["run", "units"] {
+            std::fs::remove_dir_all(self.path(dir)).unwrap();
+            std::fs::create_dir(self.path(dir)).unwrap();
+        }
+        if self.path("enabled").exists() {
+            std::fs::write(self.path("late"), "3").unwrap();
+        }
+    }
+
+    fn run(&self, script: &str) -> std::process::Output {
+        let dir = self.0.path().display();
+        let script = script
+            .replace("/run/", &format!("{dir}/run/"))
+            .replace("/etc/", &format!("{dir}/etc/"));
+        let path = std::env::var("PATH").unwrap();
+        std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", format!("{dir}/bin:{path}"))
+            .env("M", self.0.path())
+            .output()
+            .unwrap()
+    }
+
+    fn bootstrapped(&self) -> bool {
+        self.path("units/orbd-amp-bootstrap.service").exists()
+    }
+
+    /// amp-headless runs with the credentials that were written last.
+    fn is_current(&self) -> bool {
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        self.path("units").join(HEADLESS).exists()
+            && read(&self.path("creds")) == read(&self.path("env"))
+    }
 }
 
 #[derive(Default)]
@@ -48,8 +149,17 @@ struct FakeBoat {
     key_revoked: bool,
     /// Close every connection unanswered.
     down: bool,
-    /// The next sandbox gets no machine.
+    /// The next sandbox gets no machine, or fails to start.
     cancel_next_create: bool,
+    fail_next_create: bool,
+    /// Creates take this long, whoever still waits for them.
+    slow_create: Duration,
+    /// Sandboxes are said not to exist, though they do.
+    hide: bool,
+    /// Stops are accepted, but the disk cannot be saved yet: the sandbox runs on.
+    refuse_stops: bool,
+    /// So many stops are answered 502.
+    lose_stops: u32,
     /// A resume gives back the same machine with its programs running, as within minutes
     /// of the stop.
     quick_resume: bool,
@@ -86,7 +196,8 @@ fn sandbox_json(id: &str, sb: &Sandbox) -> Value {
         return json!({ "id": id, "state": "cancelled", "error": "no machine" });
     }
     let expired = (sb.expired && !sb.hidden).then_some("2026-01-01T00:00:00Z");
-    json!({ "id": id, "name": id, "state": sb.state, "error": null,
+    let error = (sb.state == "error").then_some("lost contact with the machine");
+    json!({ "id": id, "name": id, "state": sb.state, "error": error,
             "dataExpiredAt": expired, "labels": sb.create_body["labels"] })
 }
 
@@ -186,13 +297,23 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
         ("POST", ["sandboxes"]) => {
             let key = headers.get("idempotency-key").cloned().unwrap_or_default();
             assert!(!key.is_empty(), "create without an idempotency key");
+            if !f.slow_create.is_zero() {
+                let wait = f.slow_create;
+                drop(f);
+                std::thread::sleep(wait);
+                f = fake.lock().unwrap();
+            }
+            assert_eq!(body["requireDiskRetention"], true);
             let id = match f.keys.get(&key) {
                 Some(id) => id.clone(),
                 None => {
                     let id = format!("bx_{:08}", f.keys.len() + 2);
-                    let state = match std::mem::take(&mut f.cancel_next_create) {
-                        true => "cancelled",
-                        false => "provisioning",
+                    let state = if std::mem::take(&mut f.cancel_next_create) {
+                        "cancelled"
+                    } else if std::mem::take(&mut f.fail_next_create) {
+                        "error"
+                    } else {
+                        "provisioning"
                     };
                     f.sandboxes.insert(
                         id.clone(),
@@ -237,7 +358,11 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                 json!({ "ok": true, "sandboxes": list, "pageInfo": { "hasMore": false } }),
             );
         }
+        ("GET" | "DELETE", ["sandboxes", _]) | ("POST", ["sandboxes", _, "stop"]) if f.hide => {
+            refuse(&mut conn, 404, "not_found")
+        }
         ("GET", ["sandboxes", id]) => {
+            let saves = !f.refuse_stops;
             let Some(sb) = f.sandboxes.get_mut(*id) else {
                 return refuse(&mut conn, 404, "not_found");
             };
@@ -245,6 +370,7 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
             // Each state in progress is seen once, then completes.
             sb.state = match sb.state.as_str() {
                 "provisioning" => "ready".into(),
+                "ready" if sb.stop_pending && saves => "archiving".into(),
                 "archiving" => "archived".into(),
                 // Said once; then Boat no longer knows it.
                 "cancelled" => {
@@ -256,14 +382,22 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
             respond(&mut conn, 200, json!({ "ok": true, "sandbox": shown }));
         }
         ("POST", ["sandboxes", id, "stop"]) => {
-            assert_eq!(body, json!({ "exact": true }), "not an exact stop");
+            assert_eq!(body, json!({ "exact": true, "requireDiskRetention": true }));
+            if f.lose_stops > 0 {
+                f.lose_stops -= 1;
+                return refuse(&mut conn, 502, "");
+            }
+            let saves = !f.refuse_stops;
             let Some(sb) = f.sandboxes.get_mut(*id) else {
                 return refuse(&mut conn, 404, "not_found");
             };
             if sb.state == "archived" {
                 return respond(&mut conn, 200, json!({ "ok": true, "id": id }));
             }
-            sb.state = "archiving".into();
+            match saves {
+                true => sb.state = "archiving".into(),
+                false => sb.stop_pending = true,
+            }
             respond(&mut conn, 202, json!({ "ok": true, "id": id }));
         }
         ("POST", ["sandboxes", id, "resume"]) => {
@@ -274,11 +408,14 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
             if sb.expired {
                 return refuse(&mut conn, 409, "snapshot_data_expired");
             }
-            assert_eq!(sb.state, "archived", "a resume of a sandbox that runs");
-            if !quick {
-                (sb.booted, sb.bootstraps) = (false, 0);
+            sb.stop_pending = false;
+            if sb.state != "ready" {
+                assert!(matches!(sb.state.as_str(), "archived" | "error"));
+                if !quick {
+                    sb.machine.reboot();
+                }
+                sb.state = "provisioning".into();
             }
-            sb.state = "provisioning".into();
             respond(&mut conn, 202, json!({ "ok": true, "id": id }));
         }
         ("POST", ["sandboxes", id, "commands"]) => {
@@ -289,18 +426,14 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                 return refuse(&mut conn, 409, "machine_not_running");
             }
             let cmd = body["command"].as_str().unwrap().to_owned();
-            let mut stdout = "0.0.1 (fake)\n";
             let starts = cmd.contains("amp orb bootstrap");
-            if starts {
-                // A unit is there once, and a stop ends it; anything else adds one.
-                let unit = cmd.contains("systemctl stop \"$unit\"")
-                    && cmd.contains("systemd-run --quiet --unit=\"$unit\"");
-                sb.bootstraps = if unit { 1 } else { sb.bootstraps + 1 };
-                stdout = match std::mem::replace(&mut sb.booted, true) {
-                    true => "same boot\n",
-                    false => "new boot\n",
-                };
-            }
+            let (code, stdout) = match starts {
+                false => (Some(0), "0.0.1 (fake)\n".into()),
+                true => {
+                    let out = sb.machine.run(&cmd);
+                    (out.status.code(), String::from_utf8(out.stdout).unwrap())
+                }
+            };
             f.commands.push((id.to_string(), cmd));
             if starts && std::mem::take(&mut f.lose_next_bootstrap_response) {
                 return;
@@ -308,7 +441,7 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
             respond(
                 &mut conn,
                 200,
-                json!({ "ok": true, "exitCode": 0, "stdout": stdout, "stderr": "",
+                json!({ "ok": true, "exitCode": code, "stdout": stdout, "stderr": "",
                         "timedOut": false }),
             );
         }
@@ -322,6 +455,9 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                 body["path"].as_str().unwrap().to_owned(),
                 String::from_utf8(content).unwrap(),
             );
+            if let Some(sb) = f.sandboxes.get(*id) {
+                std::fs::write(sb.machine.path("env"), &entry.2).unwrap();
+            }
             f.files.push(entry);
             respond(&mut conn, 200, json!({ "ok": true }));
         }
@@ -396,7 +532,7 @@ fn boat_orb_lifecycle() {
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].1, "/home/user/.config/amp/orbd-bootstrap.env");
         assert!(env[0].2.contains(&format!("ORB_TOKEN=\"{TOKEN}\"")));
-        assert_eq!(sb.bootstraps, 1);
+        assert!(sb.machine.bootstrapped());
     }
 
     assert_ok(
@@ -415,12 +551,13 @@ fn boat_orb_lifecycle() {
         let f = fake.lock().unwrap();
         assert_eq!(f.sandboxes.len(), 1);
         assert_eq!(f.sandboxes.values().next().unwrap().state, "ready");
-        assert_eq!(f.calls.iter().filter(|c| c.ends_with("/resume")).count(), 1);
+        // The spawn of the running orb was one too: it ends a stop that Boat may still try.
+        assert_eq!(f.count("/resume"), 2);
         assert_eq!(
             f.calls.iter().filter(|c| *c == "POST /sandboxes").count(),
             2
         );
-        assert_eq!(f.sandboxes.values().next().unwrap().bootstraps, 1);
+        assert!(f.sandboxes.values().next().unwrap().machine.is_current());
     }
 
     assert_ok(&c.dispatch("delete", "amp-boat-1", &[]), "delete");
@@ -586,6 +723,17 @@ fn new_orbs_avoid_boat_while_its_start_quota_is_full() {
     new_orbs_avoid_boat_after(429, "rate_limited", "Boat's sandbox start quota is full");
 }
 
+/// It would erase the files of every orb that pauses.
+#[test]
+fn new_orbs_avoid_boat_while_it_keeps_no_disks() {
+    new_orbs_avoid_boat_after(409, "snapshots_disabled", "does not keep the disks");
+}
+
+#[test]
+fn new_orbs_avoid_boat_while_the_trial_wants_an_auto_stop() {
+    new_orbs_avoid_boat_after(400, "trial_auto_stop_required", "wants `auto_stop_secs`");
+}
+
 #[test]
 fn new_orbs_avoid_boat_while_the_wallet_is_empty() {
     new_orbs_avoid_boat_after(
@@ -664,11 +812,11 @@ fn a_quick_resume_leaves_one_bootstrap() {
     fake.lock().unwrap().quick_resume = true;
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "first spawn");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-    assert_eq!(fake.lock().unwrap().only().bootstraps, 1);
+    assert!(fake.lock().unwrap().only().machine.bootstrapped());
     fake.lock().unwrap().lose_next_bootstrap_response = true;
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "quick resume");
     let mut f = fake.lock().unwrap();
-    assert_eq!(f.only().bootstraps, 1, "a second bootstrap runs");
+    assert!(f.only().machine.bootstrapped());
     assert!(!f.lose_next_bootstrap_response);
     assert_eq!(f.files.len(), 2, "the new credentials were not written");
 }
@@ -741,6 +889,187 @@ fn a_sandbox_that_never_ran_is_replaced() {
     assert_eq!(f.only().state, "ready");
 }
 
+/// Nor had one that failed to start; it is deleted, in case Boat repairs it.
+#[test]
+fn a_sandbox_that_failed_to_start_is_replaced() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().fail_next_create = true;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let mut f = fake.lock().unwrap();
+    assert_eq!(f.creates(), 2);
+    assert_eq!(f.only().state, "ready");
+}
+
+/// A new machine starts amp-headless late, with the credentials from before the stop.
+#[test]
+fn a_wake_does_not_leave_old_credentials_running() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let new = [("ORB_TOKEN", "orb-token-of-the-wake")];
+    assert_ok(&c.dispatch("spawn", "amp-1", &new), "wake");
+    let mut f = fake.lock().unwrap();
+    assert!(f.files[1].2.contains(new[0].1));
+    assert!(f.only().machine.is_current(), "it runs with the old ones");
+}
+
+fn running(c: &Cluster) -> usize {
+    let list = c.admin(&["orb", "list", "--json", "--state", "running"]);
+    let v: Value = serde_json::from_str(&list.stdout).unwrap();
+    v["orbs"].as_array().unwrap().len()
+}
+
+/// Boat says in passing that a sandbox is in error or does not exist. The orb still counts as
+/// running, and a pause or delete meanwhile takes effect once the sandbox is back.
+#[test]
+fn a_passing_error_or_404_loses_no_sandbox() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().only().state = "error".into();
+    std::thread::sleep(Duration::from_secs(33));
+    assert_eq!(running(&c), 1, "one look at an error was believed");
+    fake.lock().unwrap().only().state = "ready".into();
+
+    fake.lock().unwrap().hide = true;
+    std::thread::sleep(Duration::from_secs(33));
+    assert_eq!(running(&c), 1, "one 404 was believed");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_eq!(running(&c), 0);
+    let mut f = fake.lock().unwrap();
+    assert_eq!(f.only().state, "ready");
+    f.hide = false;
+    drop(f);
+    wait_until(Duration::from_secs(45), "the stop that was owed", || {
+        fake.lock().unwrap().only().state == "archived"
+    });
+    assert_eq!(running(&c), 0);
+
+    fake.lock().unwrap().hide = true;
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    fake.lock().unwrap().hide = false;
+    wait_until(Duration::from_secs(45), "its delete", || {
+        fake.lock().unwrap().sandboxes.is_empty()
+    });
+}
+
+/// An orb recorded as stopped whose sandbox runs is taken back, and a pause before that stops
+/// it all the same.
+#[test]
+fn a_sandbox_that_runs_after_all_is_taken_back() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    fake.lock().unwrap().only().state = "ready".into();
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause again");
+    assert_eq!(fake.lock().unwrap().only().state, "archived");
+
+    c.kill_coordinator();
+    fake.lock().unwrap().only().state = "ready".into();
+    c.start_coordinator("");
+    wait_until(Duration::from_secs(45), "it to be taken back", || {
+        running(&c) == 1
+    });
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause of the returned");
+    assert_eq!(fake.lock().unwrap().only().state, "archived");
+}
+
+/// The spawn's deadline passes while Boat still makes the sandbox, and a delete finds none.
+#[test]
+fn a_sandbox_made_after_its_orb_was_deleted_is_deleted() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().slow_create = Duration::from_secs(15);
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    let spawn = c.dispatch("spawn", "amp-1", &short);
+    assert_ne!(spawn.code, 0, "no deadline passed:\n{}", output(&spawn));
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    let made = || fake.lock().unwrap().keys.len();
+    wait_until(Duration::from_secs(20), "the sandbox", || made() == 1);
+    wait_until(Duration::from_secs(45), "its delete", || {
+        fake.lock().unwrap().sandboxes.is_empty()
+    });
+}
+
+/// Boat cannot save the disk, so the pause times out while it goes on trying. A spawn after
+/// that ends the stop.
+#[test]
+fn a_spawn_ends_a_stop_that_boat_still_tries() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().refuse_stops = true;
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    let pause = c.dispatch("pause", "amp-1", &short);
+    assert_ne!(pause.code, 0, "{}", output(&pause));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn after it");
+    let mut f = fake.lock().unwrap();
+    f.refuse_stops = false;
+    assert!(!f.only().stop_pending, "Boat will stop the orb in use");
+}
+
+#[test]
+fn a_stop_is_repeated_after_a_502() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().lose_stops = 2;
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_eq!(fake.lock().unwrap().only().state, "archived");
+}
+
+/// `boat.sqlite` is lost: an orb is found by its labels, also on its second sandbox.
+#[test]
+fn an_orb_is_found_again_without_the_store() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().cancel_next_create = true;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_coordinator();
+    for f in ["boat.sqlite", "boat.sqlite-wal", "boat.sqlite-shm"] {
+        let _ = std::fs::remove_file(c.root().join("coordinator").join(f));
+    }
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    assert_eq!(fake.lock().unwrap().creates(), 2);
+}
+
+/// Boat cannot be started (here for a store of another version): the coordinator runs without
+/// it, and says so.
+#[test]
+fn boat_that_cannot_start_stops_nothing_else() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, _) = boat_first(&url);
+    let dir = c.root().join("coordinator");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("boat.sqlite")).unwrap();
+    db.execute_batch("PRAGMA user_version = 1").unwrap();
+    drop(db);
+    c.start_all();
+    assert!(c.logs().contains("Boat is not started"));
+    let status = c.admin(&["status", "--json"]);
+    let v: Value = serde_json::from_str(&status.stdout).unwrap();
+    let problems = v["problems"].as_array().unwrap();
+    let p = problems.iter().find(|p| p["kind"] == "backend_not_started");
+    let what = p.expect("status does not say it")["message"].to_string();
+    assert!(what.contains("schema version 1"), "{what}");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+    assert_eq!(fake.lock().unwrap().creates(), 0);
+}
+
 /// Boat's auto-stop ends an orb without a word: its capacity is given back, and it wakes
 /// from its disk later.
 #[test]
@@ -751,11 +1080,6 @@ fn a_sandbox_that_boat_stopped_gives_its_capacity_back() {
     for orb in ["amp-1", "amp-2"] {
         assert_ok(&c.dispatch("spawn", orb, &[]), orb);
     }
-    let running = |c: &Cluster| {
-        let list = c.admin(&["orb", "list", "--json", "--state", "running"]);
-        let v: Value = serde_json::from_str(&list.stdout).unwrap();
-        v["orbs"].as_array().unwrap().len()
-    };
     assert_eq!(running(&c), 2);
     fake.lock().unwrap().of("amp-1").state = "archived".into();
     wait_until(Duration::from_secs(45), "the stop to be noticed", || {

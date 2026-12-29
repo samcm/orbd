@@ -276,7 +276,8 @@ pub fn observe_stopped(
 /// (`demand` of its spec): the coordinator was told that it sleeps while its agent had
 /// only saved it for a restart. Only where the report is about this very sleep: by the
 /// orb's own host, for the same `generation`, asked for (`asked_ms`) after the sleep was
-/// recorded, so not from before a pause that has ended since. Never an orb that is
+/// recorded, so not from before a pause that has ended since. The same for one recorded as
+/// stopped on Boat, which may say so in passing. Never an orb that is
 /// retired, deleted or being moved, or has a command open: those say what it is. Returns
 /// whether it did.
 ///
@@ -300,7 +301,13 @@ pub fn observe_running(
         OrbState::Known {
             state: StableOrbState::Sleeping { .. }
         }
-    );
+    ) || (matches!(location, Location::External { .. })
+        && matches!(
+            rec.observation.state,
+            OrbState::Known {
+                state: StableOrbState::DiskOnlyStopped { .. }
+            }
+        ));
     if !asleep
         || &rec.location != location
         || generation != rec.observation.generation

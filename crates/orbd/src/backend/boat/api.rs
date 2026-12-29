@@ -4,6 +4,7 @@
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -70,7 +71,7 @@ impl ApiError {
                 ..
             } => {
                 *retryable
-                    || matches!(*status, 500 | 503 | 504)
+                    || matches!(*status, 500 | 502 | 503 | 504)
                     || matches!(
                         code.as_str(),
                         "sandbox_starting"
@@ -78,6 +79,7 @@ impl ApiError {
                             | "sandbox_resuming"
                             | "sandbox_stopping"
                             | "sandbox_securing"
+                            | "sandbox_restoring"
                             | "idempotency_in_progress"
                     )
             }
@@ -95,6 +97,14 @@ pub struct Sandbox {
     /// Set once Boat deleted the disk of a sandbox stopped for at least 14 days.
     #[serde(default)]
     pub data_expired_at: Option<String>,
+    #[serde(default)]
+    labels: Option<HashMap<String, String>>,
+}
+
+impl Sandbox {
+    pub fn label(&self, name: &str) -> Option<&str> {
+        self.labels.as_ref()?.get(name).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -364,6 +374,8 @@ impl Client {
             "name": req.name,
             "labels": labels,
             "noEnv": true,
+            // Refused where a stop would erase the disk (zero data retention, snapshots off).
+            "requireDiskRetention": true,
             "ttlSeconds": req.auto_stop_secs,
         });
         let v = self
@@ -395,22 +407,22 @@ impl Client {
     /// Starts (or joins the pending) stop: Boat saves the disk, then removes the machine.
     /// `exact`: it freezes the programs and compares every file. A plain stop goes by
     /// size and time, and so brings back a database written through memory (SQLite) corrupt.
+    /// It is refused if it would erase the disk (zero data retention).
     pub async fn stop(&self, id: &str) -> Result<(), ApiError> {
         self.call(
             reqwest::Method::POST,
             &format!("/sandboxes/{id}/stop"),
             &[],
             &[],
-            Some(json!({ "exact": true })),
+            Some(json!({ "exact": true, "requireDiskRetention": true })),
             REQUEST_TIMEOUT,
         )
         .await
         .map(drop)
     }
 
-    /// Irreversibly deletes the sandbox and its snapshots. A sandbox Boat no longer
-    /// knows counts as deleted.
-    pub async fn delete(&self, id: &str) -> Result<(), ApiError> {
+    /// Irreversibly deletes the sandbox and its snapshots. False if Boat does not know it.
+    pub async fn delete(&self, id: &str) -> Result<bool, ApiError> {
         match self
             .call(
                 reqwest::Method::DELETE,
@@ -422,8 +434,8 @@ impl Client {
             )
             .await
         {
-            Err(e) if e.status() == Some(404) => Ok(()),
-            r => r.map(drop),
+            Err(e) if e.status() == Some(404) => Ok(false),
+            r => r.map(|_| true),
         }
     }
 

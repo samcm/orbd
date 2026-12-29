@@ -1347,7 +1347,9 @@ A pause stops the sandbox: Boat keeps its disk, not its processes, and bills not
 it. The stop is an exact one (`exact: true`): it takes a few seconds more, but a plain one
 can bring a database that was in use back corrupt. A spawn within about 10 minutes of the
 pause can get the same machine back with its processes; `amp orb bootstrap` is restarted
-there, never run twice.
+there, never run twice. orbd creates and stops sandboxes only with Boat's word that it keeps
+their disks (`requireDiskRetention`), so not with an account that has zero data retention on
+or snapshots off.
 
 Boat keeps the disk of a stopped sandbox for at least 14 days and may delete it after that,
 so keep `idle_orb_ttl_days` below 14. An orb whose sandbox or disk is gone does not start as
@@ -1358,17 +1360,22 @@ an empty one: its spawn fails and says why. If its files are not to be had back,
 sandbox, and the next message wakes the orb from its disk. The free trial refuses
 sandboxes without an auto-stop or with one above 7200, so set it there. The coordinator
 looks every 30 seconds for sandboxes that Boat stopped by itself, and gives their
-capacity back.
+capacity back. Boat repairs some sandboxes in `error` by itself, so one that is in `error` or
+missing counts as stopped only after 5 minutes, and as running again once it is back. A spawn
+waits a minute for the repair before it resumes such a sandbox, which goes back to Boat's last
+snapshot.
 
 New orbs go to the agents, if their orb type can run there, while Boat's API is down or
 refuses the key, and for a while after it refused a start (a full quota, an empty wallet, a
-size that the plan lacks); the log says which. Orbs that are on Boat wait for it. Boat's API
+size that the plan lacks, an account that keeps no disks); the log says which. Orbs that are on Boat wait for it. Boat's API
 keys expire after 30 days unless made otherwise (`--ttl never`); the coordinator reads a new
 one when it starts.
 
 The coordinator keeps its Boat bookkeeping in `boat.sqlite` in its state directory. Keep
 `boat:` in its configuration while orbs live there: without it they can neither wake, pause
-nor be deleted, and `orbd status` and the log at the start say so.
+nor be deleted, and `orbd status` and the log at the start say so. They also say why if Boat
+could not be started (`backend_not_started`: no key, or a `boat.sqlite` of another version); the
+coordinator then runs without it.
 
 ## License
 

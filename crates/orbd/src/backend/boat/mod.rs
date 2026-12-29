@@ -88,33 +88,28 @@ const POOL: &str = "boat";
 pub struct BoatBackend {
     id: BackendId,
     ceiling: Resources,
-    executor: Arc<executor::Executor>,
+    /// Or why it could not be started.
+    executor: Result<Arc<executor::Executor>, String>,
 }
 
 impl BoatBackend {
-    /// Opens the backend's store and resumes its unfinished operations.
+    /// Opens the backend's store and resumes its unfinished operations. If that fails, only
+    /// Boat does not run, not the coordinator with it.
     pub async fn start(
         config: &BoatConfig,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
-    ) -> anyhow::Result<BackendHandle> {
-        let api_key = std::fs::read_to_string(&config.api_key_file)
-            .with_context(|| format!("reading {}", config.api_key_file.display()))?;
-        let api_key = api_key.trim();
-        if api_key.is_empty() {
-            anyhow::bail!("{} is empty", config.api_key_file.display());
-        }
-        let api = api::Client::new(&config.api_url, api_key.to_owned().into())?;
+    ) -> BackendHandle {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let executor = executor::Executor::open(
-            &state_dir.join("boat.sqlite"),
-            api,
-            key,
-            (config.auto_stop_secs > 0).then_some(config.auto_stop_secs),
-            tx,
-        )?;
-        executor.recover().await?;
-        executor.watch();
+        let executor = Self::executor(config, state_dir, key, tx).await;
+        let executor = executor.map_err(|e| {
+            let why = format!("{e:#}");
+            tracing::error!(
+                "Boat is not started: {why}. No new orbs go there, and those on it can neither \
+                 wake, pause nor be deleted, until that is corrected and the coordinator restarted"
+            );
+            why
+        });
         let backend = Arc::new(BoatBackend {
             id: BackendId::new(BOAT_BACKEND),
             ceiling: Resources {
@@ -125,10 +120,40 @@ impl BoatBackend {
             },
             executor,
         });
-        Ok(BackendHandle {
+        BackendHandle {
             backend,
             events: UnboundedReceiverStream::new(rx).boxed(),
-        })
+        }
+    }
+
+    async fn executor(
+        config: &BoatConfig,
+        state_dir: &std::path::Path,
+        key: Arc<SecretKey>,
+        events: tokio::sync::mpsc::UnboundedSender<super::BackendEvent>,
+    ) -> anyhow::Result<Arc<executor::Executor>> {
+        let api_key = std::fs::read_to_string(&config.api_key_file)
+            .with_context(|| format!("reading {}", config.api_key_file.display()))?;
+        let api_key = api_key.trim();
+        if api_key.is_empty() {
+            anyhow::bail!("{} is empty", config.api_key_file.display());
+        }
+        let api = api::Client::new(&config.api_url, api_key.to_owned().into())?;
+        let executor = executor::Executor::open(
+            &state_dir.join("boat.sqlite"),
+            api,
+            key,
+            (config.auto_stop_secs > 0).then_some(config.auto_stop_secs),
+            events,
+        )?;
+        executor.recover().await?;
+        executor.watch();
+        Ok(executor)
+    }
+
+    fn running(&self) -> Result<&Arc<executor::Executor>, BackendError> {
+        let not = |why: &String| BackendError::Other(format!("Boat was not started: {why}"));
+        self.executor.as_ref().map_err(not)
     }
 
     fn check_location(&self, location: &Location) -> Result<(), BackendError> {
@@ -172,6 +197,10 @@ impl ComputeBackend for BoatBackend {
         &self.id
     }
 
+    fn broken(&self) -> Option<&str> {
+        self.executor.as_ref().err().map(String::as_str)
+    }
+
     fn capabilities(
         &self,
         target: &ExecutionTarget,
@@ -205,11 +234,17 @@ impl ComputeBackend for BoatBackend {
                     allocation_id: AllocationId::generate(),
                 },
                 // While Boat cannot start one, new orbs spill to other offerings.
-                match self.executor.starts_refused(size) {
-                    Some(reason) => Availability::Unavailable { reason },
-                    None => Availability::Available,
+                match self.running().map(|e| e.starts_refused(size)) {
+                    Ok(Some(reason)) => Availability::Unavailable { reason },
+                    _ => Availability::Available,
                 },
             ),
+        };
+        let availability = match self.running() {
+            Ok(_) => availability,
+            Err(e) => Availability::Unavailable {
+                reason: e.to_string(),
+            },
         };
         Ok(vec![PlacementCandidate {
             location,
@@ -233,7 +268,7 @@ impl ComputeBackend for BoatBackend {
 
     async fn submit(&self, delivery: CommandDelivery) -> Result<(), BackendError> {
         self.check_location(&delivery.location)?;
-        self.executor
+        self.running()?
             .submit(delivery)
             .await
             .map_err(|e| BackendError::Other(format!("{e:#}")))
@@ -241,7 +276,7 @@ impl ComputeBackend for BoatBackend {
 
     async fn cancel(&self, request: CancelRequest) -> Result<(), BackendError> {
         self.check_location(&request.location)?;
-        self.executor
+        self.running()?
             .cancel(request.key)
             .await
             .map_err(|e| BackendError::Other(format!("{e:#}")))
@@ -252,7 +287,7 @@ impl ComputeBackend for BoatBackend {
         let mut operations = Vec::new();
         for key in query.operations {
             let status = self
-                .executor
+                .running()?
                 .status(key)
                 .await
                 .map_err(|e| BackendError::Other(format!("{e:#}")))?;
@@ -272,7 +307,7 @@ impl ComputeBackend for BoatBackend {
         key: CommandKey,
     ) -> Result<(), BackendError> {
         self.check_location(location)?;
-        self.executor
+        self.running()?
             .acknowledge(key)
             .await
             .map_err(|e| BackendError::Other(format!("{e:#}")))

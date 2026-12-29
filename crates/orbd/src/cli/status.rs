@@ -546,6 +546,7 @@ Problem kinds (stable; `kind` in --json), worst first:
                       e.g. because Amp rejects the provider's token
   backend_not_configured
                       orbs live on Boat, and the coordinator's configuration has no `boat:`
+  backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
   orb_cannot_wake     an orb's wake was refused lately and still would be
@@ -1091,6 +1092,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     out
 }
 
+/// `backend` is configured, but could not be started.
+fn broken(backend: &str, why: &str) -> Problem {
+    let what = format!(
+        "{backend} was not started: {why}. No new orbs go there, and those on it can neither wake, \
+         pause nor be deleted"
+    );
+    Problem::new(Severity::Error, "backend_not_started", what)
+        .hint("correct that and restart the coordinator".into())
+}
+
 /// Orbs live on `backend`, which the coordinator's configuration lacks.
 fn not_configured(backend: &str, orbs: &[OrbJson]) -> Problem {
     let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == backend).collect();
@@ -1229,6 +1240,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .iter()
             .map(|b| not_configured(b, &orbs)),
     );
+    problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
     for w in listed
         .wake_rooms
         .iter()

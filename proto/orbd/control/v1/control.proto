@@ -1073,6 +1073,8 @@ message ListOrbsResponse {
   // Backends that orbs live on and the coordinator's configuration lacks (`boat`): those
   // orbs can neither wake, pause nor be deleted.
   repeated string missing_backends = 7;
+  // Backends (`boat`) that could not be started, and why.
+  map<string, string> broken_backends = 8;
 }
 message ProviderDown {
   string provider_id = 1;

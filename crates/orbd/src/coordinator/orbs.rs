@@ -87,6 +87,11 @@ impl Orbs for OrbsService {
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             missing_backends: missing.into_keys().collect(),
+            broken_backends: self
+                .backends
+                .values()
+                .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
+                .collect(),
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
