@@ -1092,6 +1092,71 @@ fn a_sandbox_in_error_is_kept_without_the_store() {
     assert!(f.sandboxes.contains_key(&id), "its files were deleted");
 }
 
+/// Nor with an old copy of it, from before the sandbox ran: the coordinator knows of the disk.
+#[test]
+fn a_sandbox_in_error_is_kept_with_an_old_store() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/boat.sqlite")).unwrap();
+    let old = "UPDATE sandboxes SET unused = 1";
+    assert_eq!(db.execute(old, []).unwrap(), 1);
+    drop(db);
+    fake.lock().unwrap().only().state = "error".into();
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    let f = fake.lock().unwrap();
+    assert_eq!(f.creates(), 1, "an empty orb");
+    assert_eq!(f.count("DELETE /sandboxes/bx_00000002"), 0);
+}
+
+/// Boat does not know a new sandbox for a while, so that another takes its place. It runs after
+/// all: it is stopped, and goes with its orb.
+#[test]
+fn a_replaced_sandbox_that_comes_back_is_stopped() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    let first = "bx_00000002";
+    fake.lock().unwrap().hide_only = Some(first.into());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    {
+        let mut f = fake.lock().unwrap();
+        assert_eq!(f.creates(), 2);
+        f.hide_only = None;
+    }
+    wait_until(Duration::from_secs(120), "its stop", || {
+        fake.lock().unwrap().sandboxes[first].state == "archived"
+    });
+    assert_eq!(running(&c), 1);
+    assert_eq!(fake.lock().unwrap().sandboxes["bx_00000003"].state, "ready");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert!(fake.lock().unwrap().sandboxes.is_empty());
+}
+
+/// The spawn's deadline passes while Boat still makes the sandbox, and nothing else is asked
+/// for: it is stopped once it runs. The next spawn takes it.
+#[test]
+fn a_sandbox_made_after_its_spawn_failed_is_stopped() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().slow_create = Duration::from_secs(15);
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    assert_ne!(c.dispatch("spawn", "amp-1", &short).code, 0);
+    wait_until(Duration::from_secs(150), "its stop", || {
+        let f = fake.lock().unwrap();
+        f.sandboxes.values().any(|sb| sb.state == "archived")
+    });
+    assert_eq!(running(&c), 0);
+    fake.lock().unwrap().slow_create = Duration::ZERO;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "the next spawn");
+    assert_eq!(running(&c), 1);
+    assert_eq!(fake.lock().unwrap().only().state, "ready");
+}
+
 /// The coordinator looks at another sandbox while an orb whose stop was owed is woken.
 #[test]
 fn a_woken_orb_is_not_stopped_for_an_old_pause() {
