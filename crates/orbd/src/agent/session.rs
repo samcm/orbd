@@ -61,6 +61,11 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
     }))
 }
 
+/// Asks whether `orbs`, which ran when the agent stopped, may run again.
+pub(super) fn saved_event(orbs: Vec<pb::SavedOrb>) -> pb::AgentEvent {
+    ev(pb::agent_event::Event::Saved(pb::SavedOrbs { orbs }))
+}
+
 // --- connection loop --------------------------------------------------------
 
 /// A session that lasts this long was a good one.
@@ -306,12 +311,16 @@ async fn session_loop(
     }
     super::moves::reports(sh, None).await?;
     sh.send_control(heartbeat(sh));
+    super::maintenance::ask(sh);
     let every = Duration::from_millis(heartbeat_ms.max(50));
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     loop {
         tokio::select! {
             _ = kill.cancelled() => return Ok(()),
-            _ = tick.tick() => sh.send_control(heartbeat(sh)),
+            _ = tick.tick() => {
+                sh.send_control(heartbeat(sh));
+                super::maintenance::ask(sh);
+            }
             m = inbound.message() => {
                 let Some(m) = m? else { return Ok(()) };
                 handle_event(sh, m).await?;
@@ -334,6 +343,7 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
         Some(E::Check(o)) => super::backup::check(sh, o),
+        Some(E::Saved(a)) => super::maintenance::answered(sh, a).await?,
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;
@@ -516,6 +526,11 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
         }
         Decision::Accepted => {
             crate::crash_point!("agent::accepted_committed");
+            // It decides about an orb that waits for the coordinator's word, too.
+            sh.saved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&orb_id);
             sh.token_for(key.operation_id);
             sh.send_control(accepted_event(key.into()));
             executor::enqueue(sh, orb_id, key.operation_id);

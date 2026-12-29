@@ -162,7 +162,7 @@ pub(crate) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
         sh.token_for(r.operation_id);
         enqueue(sh, r.orb.id, r.operation_id);
     }
-    super::maintenance::restore_all(sh, &busy).await
+    super::maintenance::recover(sh, &busy).await
 }
 
 /// At startup: an orb recorded asleep on a checkpoint the host no longer has (a sleep
@@ -641,7 +641,7 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
 
 /// Gives back the capacity of an orb that does not run, and the memory it was admitted
 /// for: it takes none of the host's.
-fn release(sh: &Shared, orb: OrbId) {
+pub(super) fn release(sh: &Shared, orb: OrbId) {
     sh.reserved
         .lock()
         .unwrap_or_else(|e| e.into_inner())

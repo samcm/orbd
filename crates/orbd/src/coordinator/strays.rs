@@ -714,6 +714,11 @@ impl Core {
         Ok(())
     }
 
+    /// Whether it is uncertain where the orb is, so that it gets no commands.
+    pub(super) fn in_doubt(&self, orb: OrbId) -> bool {
+        self.strays.get(&orb).is_some_and(|s| s.problem.is_some())
+    }
+
     /// Does what is next for one orb (see the module docs), and forgets it once nothing is.
     pub(super) async fn resolve_stray(&mut self, id: OrbId) -> Result<()> {
         let found = self

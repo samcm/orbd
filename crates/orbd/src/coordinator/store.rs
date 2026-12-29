@@ -395,11 +395,77 @@ pub fn observe_running(
     {
         return Ok(false);
     }
-    let running = OrbState::known(StableOrbState::Running);
-    observe(&tx, orb, &running, generation, now)?;
-    reserve_running(&tx, orb, demand(&rec.spec.template))?;
+    book_running(&tx, &rec, generation, demand, now)?;
     tx.commit()?;
     Ok(true)
+}
+
+/// What a host is told that asks whether an orb which ran when it stopped may run again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedOrb {
+    /// It is recorded running there, and booked.
+    Wakes,
+    /// It stays asleep, for this reason.
+    Stays(String),
+    /// Something under way decides it. The host asks again.
+    Undecided,
+}
+
+/// Decides that for `orb`, which ran at `location` under its command `generation`. It may run
+/// only where it is recorded to be: else it could run twice.
+pub fn wake_saved(
+    c: &mut Connection,
+    orb: OrbId,
+    location: &Location,
+    generation: u64,
+    demand: impl Fn(&crate::model::SpecTemplate) -> Resources,
+    now: u64,
+) -> Result<SavedOrb> {
+    let stays = |why: &str| Ok(SavedOrb::Stays(why.into()));
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = get_orb_by_id_live(&tx, orb)? else {
+        return stays("the coordinator does not know it, or a new orb took its place");
+    };
+    let state = rec.observation.state.last_known();
+    if matches!(state, StableOrbState::Deleted) || is_tombstoned(&tx, orb)? {
+        return stays("it was deleted");
+    }
+    if &rec.location != location {
+        return stays("it is on another host now");
+    }
+    // Its outcome tells what the orb is, wherever it got to.
+    if open_command(&tx, orb)?.is_some() || super::moves::holding_move(&tx, orb)?.is_some() {
+        return Ok(SavedOrb::Undecided);
+    }
+    let taken: Option<i64> = tx.query_row(
+        "SELECT max(generation) FROM commands WHERE orb_id = ?1 AND accepted_ms IS NOT NULL",
+        params![orb.to_string()],
+        |r| r.get(0),
+    )?;
+    if taken.is_some_and(|g| g as u64 > generation) {
+        return stays("it has had commands since that its host does not know");
+    }
+    match state {
+        StableOrbState::Running => {}
+        StableOrbState::Sleeping { .. } => book_running(&tx, &rec, generation, demand, now)?,
+        _ => return stays("it is recorded as stopped"),
+    }
+    tx.commit()?;
+    Ok(SavedOrb::Wakes)
+}
+
+/// Records that the orb runs, and books what it holds.
+fn book_running(
+    c: &Connection,
+    rec: &OrbRecord,
+    generation: u64,
+    demand: impl Fn(&crate::model::SpecTemplate) -> Resources,
+    now: u64,
+) -> Result<()> {
+    let generation = generation.max(rec.observation.generation);
+    let running = OrbState::known(StableOrbState::Running);
+    observe(c, rec.id, &running, generation, now)?;
+    reserve_running(c, rec.id, demand(&rec.spec.template))
 }
 
 /// The orb was found running: it holds `r` where it is.
@@ -1773,6 +1839,85 @@ pub(crate) mod tests {
             "faulted"
         );
         assert_eq!(observed(&c, f).state, faulted);
+    }
+
+    /// An orb that its host saved for a restart runs again only where it is recorded to be, and
+    /// is booked before it does.
+    #[test]
+    fn a_saved_orb_wakes_only_where_it_is() {
+        let mut c = crate::coordinator::db::test_connection();
+        let here = fleet("agent-a");
+        let running = OrbState::known(StableOrbState::Running);
+        let asleep = OrbState::known(StableOrbState::Sleeping {
+            checkpoint: SleepCheckpointRef { generation: 3 },
+        });
+        let stopped = OrbState::known(StableOrbState::DiskOnlyStopped {
+            reason: "crash".into(),
+        });
+        let add = |c: &Connection, state: &OrbState| {
+            let id = orb(c, state, 1_000);
+            c.execute(
+                "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes,
+                    disk_bytes, kind) VALUES (?1, 'fleet', 'agent-a', 0, 0, 0, 'stopped')",
+                [id.to_string()],
+            )
+            .unwrap();
+            id
+        };
+        let ask = |c: &mut Connection, id, at: &Location, generation| {
+            wake_saved(c, id, at, generation, |s| s.resources, 3_000).unwrap()
+        };
+        let stays = |s: SavedOrb, why: &str| match s {
+            SavedOrb::Stays(r) => assert!(r.contains(why), "{r}"),
+            s => panic!("{why}: {s:?}"),
+        };
+
+        let id = add(&c, &running);
+        assert_eq!(ask(&mut c, id, &here, 5), SavedOrb::Wakes);
+        let at = get_orb(&c, id).unwrap().unwrap().observation;
+        assert_eq!(at.observed_at_unix_ms, 1_000, "recorded so already");
+        stays(ask(&mut c, id, &fleet("agent-b"), 5), "another host");
+        stays(ask(&mut c, OrbId::generate(), &here, 5), "does not know it");
+        let id = add(&c, &stopped);
+        stays(ask(&mut c, id, &here, 5), "stopped");
+        let id = add(&c, &OrbState::known(StableOrbState::Deleted));
+        stays(ask(&mut c, id, &here, 5), "deleted");
+
+        // Recorded asleep, by a coordinator that was told so: corrected, and booked.
+        let id = add(&c, &asleep);
+        assert_eq!(ask(&mut c, id, &here, 6), SavedOrb::Wakes);
+        let at = get_orb(&c, id).unwrap().unwrap().observation;
+        assert_eq!((at.state, at.generation), (running.clone(), 6));
+        let vcpus: i64 = c
+            .query_row(
+                "SELECT vcpus FROM reservations WHERE orb_id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vcpus, 2);
+
+        // A command decides while it is open; one that the host had is not forgotten.
+        let id = add(&c, &running);
+        c.execute(
+            "INSERT INTO commands(operation_id, orb_id, generation, action_json, command_digest,
+                status, created_ms, work_deadline_ms, cleanup_deadline_ms)
+             VALUES (?1, ?2, 6, ?3, 'd', 'pending', 0, 0, 0)",
+            params![
+                OperationId::generate().to_string(),
+                id.to_string(),
+                js(&Action::Spawn)
+            ],
+        )
+        .unwrap();
+        assert_eq!(ask(&mut c, id, &here, 5), SavedOrb::Undecided);
+        c.execute("UPDATE commands SET status = 'terminal'", [])
+            .unwrap();
+        assert_eq!(ask(&mut c, id, &here, 5), SavedOrb::Wakes, "never taken");
+        c.execute("UPDATE commands SET accepted_ms = 1", [])
+            .unwrap();
+        stays(ask(&mut c, id, &here, 5), "commands since");
+        assert_eq!(ask(&mut c, id, &here, 6), SavedOrb::Wakes);
     }
 
     /// An orb recorded asleep that its host reports running is recorded so, and booked;

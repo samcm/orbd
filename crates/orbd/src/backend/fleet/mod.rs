@@ -781,6 +781,17 @@ impl Inner {
                 location: self.location(agent),
                 report: (&r).try_into()?,
             }),
+            E::Saved(s) => {
+                let orb = |o: &pb::SavedOrb| Ok((wire::orb_id(&o.orb_id)?, o.generation));
+                self.emit(BackendEvent::Saved {
+                    location: self.location(agent),
+                    orbs: s
+                        .orbs
+                        .iter()
+                        .map(orb)
+                        .collect::<Result<_, wire::WireError>>()?,
+                });
+            }
             // Unsolicited: an orb the agent saw stop outside any command.
             E::Reconcile(r) if r.correlation_id.is_empty() => {
                 self.emit(BackendEvent::OrbsObserved {
@@ -829,6 +840,7 @@ fn event_type(ev: &pb::agent_event::Event) -> &'static str {
         E::CancelResult(_) => "cancel_result",
         E::Reconcile(_) => "reconcile",
         E::Move(_) => "move",
+        E::Saved(_) => "saved",
     }
 }
 
@@ -1151,6 +1163,30 @@ impl ComputeBackend for FleetBackend {
             &agent,
             pb::CoordinatorEvent {
                 event: Some(pb::coordinator_event::Event::Move(order)),
+            },
+        )
+    }
+
+    fn answer_saved(
+        &self,
+        location: &Location,
+        orb: crate::model::OrbId,
+        generation: u64,
+        answer: Result<(), String>,
+    ) -> Result<(), BackendError> {
+        let agent = self.inner.agent_of(location)?;
+        let answer = pb::SavedOrbAnswer {
+            orb: Some(pb::SavedOrb {
+                orb_id: orb.to_string(),
+                generation,
+            }),
+            wake: answer.is_ok(),
+            reason: answer.err().unwrap_or_default(),
+        };
+        self.inner.send_to(
+            &agent,
+            pb::CoordinatorEvent {
+                event: Some(pb::coordinator_event::Event::Saved(answer)),
             },
         )
     }

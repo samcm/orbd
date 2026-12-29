@@ -720,6 +720,19 @@ fn start_again(c: &mut Cluster, failpoints: &str) {
     c.wait_connected(1);
 }
 
+/// [`start_again`] after a graceful stop with `orbs` running, until they run again: the agent
+/// asks the coordinator first.
+fn start_and_restore(c: &mut Cluster, failpoints: &str, orbs: usize) {
+    let mark = agent_log(c).len();
+    start_again(c, failpoints);
+    wait_until(Duration::from_secs(120), "the orbs run again", || {
+        let log = agent_log(c);
+        let again = since(&log, mark).matches("restored after agent restart");
+        again.count() == orbs
+    });
+    assert_eq!(vmm_pids(c.root()).len(), orbs);
+}
+
 fn counts(orb: &Path) -> (usize, usize) {
     let (a, b) = samples(&console(orb));
     (a.len(), b.len())
@@ -1090,8 +1103,8 @@ fn a_coordinator_that_returns_during_a_drain_knows_the_orbs_run() {
         !c.agent_runs("agent-a")
     });
     assert!(vmm_pids(c.root()).is_empty(), "drained orbs hold no VMM");
-    start_again(&mut c, "");
-    assert_eq!((running(&c), vmm_pids(c.root()).len()), (2, 2));
+    start_and_restore(&mut c, "", 2);
+    assert_eq!(running(&c), 2);
     for (o, before) in orbs.iter().zip(before) {
         wait_progress(o, before);
         assert_continuous(o);
@@ -1136,15 +1149,14 @@ fn graceful_agent_restart_keeps_running_orbs() {
     }
 
     let t = Instant::now();
-    start_again(&mut c, "");
-    eprintln!("agent ready with restored orbs after {:?}", t.elapsed());
+    start_and_restore(&mut c, "", 2);
+    eprintln!("orbs restored after {:?}", t.elapsed());
     let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
     for l in log.lines().filter(|l| {
         l.contains("drain") || l.contains("restore finished") || l.contains("after agent restart")
     }) {
         eprintln!("  {}", l.split_once("Z ").map_or(l, |(_, r)| r));
     }
-    assert_eq!(vmm_pids(c.root()).len(), 2, "both orbs run again");
     for (i, o) in orbs.iter().enumerate() {
         wait_progress(o, before[i]);
         assert_continuous(o);
@@ -1180,8 +1192,7 @@ fn graceful_agent_restart_keeps_running_orbs() {
     // however little memory the guest touched), the agent is killed once it started and
     // every VMM dies with it.
     c.terminate_agent("agent-a", Duration::from_secs(300));
-    start_again(&mut c, &point("save::throttle=return(1)"));
-    assert_eq!(vmm_pids(c.root()).len(), 2);
+    start_and_restore(&mut c, &point("save::throttle=return(1)"), 2);
     let mark = agent_log(&c).len();
     c.signal_agent("agent-a", "TERM");
     wait_until(Duration::from_secs(60), "the drain's first save", || {
@@ -2559,8 +2570,7 @@ fn carry_over(before: Before) {
             assert_eq!(checkpoint_files(o).len(), 1, "one checkpoint per orb");
         }
         set(&mut c, earlier);
-        start_again(&mut c, "");
-        assert_eq!(vmm_pids(c.root()).len(), 2, "both orbs restored");
+        start_and_restore(&mut c, "", 2);
         for (i, o) in orbs.iter().enumerate() {
             wait_progress(o, progress[i]);
             assert_continuous(o);

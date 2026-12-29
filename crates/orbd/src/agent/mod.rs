@@ -86,6 +86,9 @@ pub(crate) struct Shared {
     /// accepted), running orbs checkpointed.
     pub draining: CancellationToken,
     pub reserved: Mutex<HashMap<OrbId, Resources>>,
+    /// Orbs that ran when the agent stopped, until the coordinator says whether they may run
+    /// again (see [`maintenance`]).
+    pub saved: Mutex<HashMap<OrbId, db::RestoreIntent>>,
     /// Orbs with a liveness check queued or running, so a slow `inspect` cannot pile
     /// checks up behind it.
     pub liveness_queued: Mutex<std::collections::HashSet<OrbId>>,
@@ -709,6 +712,7 @@ pub async fn run(
         shutdown: CancellationToken::new(),
         draining: CancellationToken::new(),
         reserved: Mutex::default(),
+        saved: Mutex::default(),
         liveness_queued: Mutex::default(),
         flush_queued: Mutex::default(),
         flush_backoff: Mutex::default(),
@@ -742,7 +746,7 @@ pub async fn run(
 
     empty_trash(shared.config.agent.state_dir.join("trash"));
     moves::recover(&shared).await?;
-    // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
+    // Ready (Hello) only after interrupted work is requeued.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
     tokio::spawn(gc::run_loop(shared.clone()));

@@ -602,6 +602,21 @@ pub fn set_last_state(conn: &Connection, orb: OrbId, state: &OrbState) -> rusqli
     Ok(())
 }
 
+/// The orb stays asleep, though it ran when the agent stopped. False if a command came
+/// since, or it is settled already.
+pub fn drop_restore_intent(
+    conn: &Connection,
+    orb: OrbId,
+    generation: u64,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE orbs SET restore_json = NULL
+         WHERE orb_id = ?1 AND highest_generation = ?2 AND restore_json IS NOT NULL",
+        params![orb.to_string(), generation as i64],
+    )?;
+    Ok(n > 0)
+}
+
 pub fn list_restore_intents(conn: &Connection) -> rusqlite::Result<Vec<(OrbRow, RestoreIntent)>> {
     let mut st = conn.prepare(&format!(
         "SELECT {ORB_COLS}, restore_json FROM orbs WHERE restore_json IS NOT NULL ORDER BY orb_id"

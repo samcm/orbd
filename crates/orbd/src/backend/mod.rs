@@ -228,6 +228,13 @@ pub enum BackendEvent {
         location: Location,
         report: crate::model::MoveReport,
     },
+    /// A host is back and asks whether orbs that ran when it stopped may run again: each
+    /// with the generation it ran under. Asked again until it is told
+    /// ([`ComputeBackend::answer_saved`]).
+    Saved {
+        location: Location,
+        orbs: Vec<(crate::model::OrbId, u64)>,
+    },
     /// Orb states observed outside any command (a VM that exited on its own). One that runs
     /// counts only with `asked_ms`: when its host was asked.
     OrbsObserved {
@@ -403,6 +410,17 @@ pub trait ComputeBackend: Send + Sync {
         _order: crate::model::MoveOrder,
     ) -> Result<(), BackendError> {
         Err(BackendError::Invalid("orbs cannot be moved here".into()))
+    }
+
+    /// Answers [`BackendEvent::Saved`] for one orb: it may run again, or why it stays asleep.
+    fn answer_saved(
+        &self,
+        _location: &Location,
+        _orb: crate::model::OrbId,
+        _generation: u64,
+        _answer: Result<(), String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid("this host never asks".into()))
     }
 
     /// Lets the host at `from` send an orb to the one at `to`, for this move only, until

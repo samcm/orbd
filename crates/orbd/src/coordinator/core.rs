@@ -2238,6 +2238,43 @@ impl Core {
         Ok(())
     }
 
+    /// The host at `at` is back and asks whether `orb`, which ran when it stopped, may run
+    /// again. Not answered while that is not certain: it asks again.
+    async fn saved_orb(&mut self, at: &Location, orb: OrbId, generation: u64) -> Result<()> {
+        fail::fail_point!("coordinator::saved_orb", |_| Ok(()));
+        // A database put back from a backup learns the orb's number first.
+        let known = self.db.call(move |c| store::get_orb(c, orb)).await?;
+        if let Some(rec) = known.filter(|r| r.location == *at) {
+            let number = Held {
+                generation,
+                ..Held::new(Holding::Orb)
+            };
+            self.catch_up(&rec, &number).await?;
+        }
+        if self.in_doubt(orb) {
+            return Ok(());
+        }
+        let (loc, policy, now) = (at.clone(), self.policy, unix_ms_now());
+        let decided = self.db.call(move |c| {
+            let demand = |spec: &SpecTemplate| demand(&policy, spec);
+            store::wake_saved(c, orb, &loc, generation, demand, now)
+        });
+        let answer = match decided.await? {
+            store::SavedOrb::Wakes => Ok(()),
+            store::SavedOrb::Stays(why) => {
+                tracing::warn!(%orb, location = ?at, %why, "an orb that ran when its host stopped stays asleep there");
+                Err(why)
+            }
+            store::SavedOrb::Undecided => return Ok(()),
+        };
+        if let Some(b) = self.backends.get(at.backend_id())
+            && let Err(e) = b.answer_saved(at, orb, generation, answer)
+        {
+            tracing::debug!(%orb, error = %e, "not told; its host asks again");
+        }
+        Ok(())
+    }
+
     // ---- backend events ---------------------------------------------------------------
 
     async fn backend_event(&mut self, ev: BackendEvent) -> Result<()> {
@@ -2353,6 +2390,11 @@ impl Core {
             }
             BackendEvent::Move { location, report } => {
                 self.move_reported(location, report).await?;
+            }
+            BackendEvent::Saved { location, orbs } => {
+                for (orb, generation) in orbs {
+                    self.saved_orb(&location, orb, generation).await?;
+                }
             }
             BackendEvent::OrbsObserved {
                 asked_ms,
@@ -2708,10 +2750,7 @@ impl Core {
             .retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let idle = self.db.call(move |c| store::idle_orbs(c, cutoff)).await?;
         for orb in idle {
-            let unclear = self
-                .strays
-                .get(&orb.id)
-                .is_some_and(|s| s.problem.is_some());
+            let unclear = self.in_doubt(orb.id);
             if unclear || self.last_reclaim.contains_key(&orb.id) {
                 continue;
             }

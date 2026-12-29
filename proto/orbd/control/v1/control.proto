@@ -731,7 +731,26 @@ message AgentEvent {
     CancelResult cancel_result = 8;
     ReconcileResponse reconcile = 9;
     MoveReport move = 10;
+    SavedOrbs saved = 11;
   }
+}
+
+// Orbs that ran when the agent stopped: may they run again? Repeated with every heartbeat
+// until each is answered, or a command for it arrives.
+message SavedOrbs {
+  repeated SavedOrb orbs = 1;
+}
+
+message SavedOrb {
+  string orb_id = 1;
+  uint64 generation = 2;  // of the command it ran under
+}
+
+message SavedOrbAnswer {
+  SavedOrb orb = 1;
+  bool wake = 2;
+  // Why it stays asleep.
+  string reason = 3;
 }
 
 // One step of moving an orb to another agent. The coordinator owns the move: exactly one
@@ -900,6 +919,7 @@ message CoordinatorEvent {
     MoveOrder move = 6;
     BackupOrder backup = 7;
     CheckOrder check = 8;
+    SavedOrbAnswer saved = 9;
   }
 }
 

@@ -757,7 +757,11 @@ fn states(c: &Cluster) -> Vec<String> {
 /// What is booked on the agent: vCPUs.
 fn booked(c: &Cluster) -> i64 {
     db(c)
-        .query_row("SELECT sum(vcpus) FROM reservations", [], |r| r.get(0))
+        .query_row(
+            "SELECT coalesce(sum(vcpus), 0) FROM reservations",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
@@ -824,10 +828,97 @@ fn a_restored_coordinator_does_not_take_saved_orbs_for_asleep() {
         "the next command is newer than any the agent took"
     );
     restart_drained(&mut c);
-    assert_eq!((states(&c), booked(&c)), (vec!["running".into(); 3], 6));
+    wait_until(Duration::from_secs(10), "all count as running", || {
+        (states(&c), booked(&c)) == (vec!["running".into(); 3], 6)
+    });
     for orb in orbs {
         assert_ok(&c.dispatch("pause", orb, &[]), orb);
         assert!(!c.fake_orb("agent-a", orb).running, "{orb} was paused");
+    }
+}
+
+/// One orb, saved by its agent, which has stopped.
+fn saved_orb() -> Cluster {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert!(
+        c.terminate_agent("agent-a", Duration::from_secs(20))
+            .success()
+    );
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+    c
+}
+
+/// An agent that is back starts no orb that ran before until the coordinator lets it, which
+/// may take a while.
+#[test]
+fn saved_orbs_wait_for_the_coordinator() {
+    let mut c = saved_orb();
+    c.kill_coordinator();
+    c.start_agent("agent-a", "");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!c.only_orb("agent-a").running, "nobody said so");
+    // Killed while it waits, it asks again.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(Duration::from_secs(10), "the orb runs again", || {
+        c.fake_orb("agent-a", "amp-1").running
+    });
+    assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    let orb = c.fake_orb("agent-a", "amp-1");
+    assert_eq!(orb.counters.restores, 1, "with its processes");
+    assert_eq!(orb.bootstraps.len(), 1, "without a spawn");
+}
+
+/// An orb that lives on another host by now does not run a second time where it was.
+#[test]
+fn a_saved_orb_that_is_elsewhere_stays_asleep() {
+    let mut c = saved_orb();
+    c.kill_coordinator();
+    db(&c)
+        .execute_batch(
+            "DROP TRIGGER orbs_location_moves;
+             UPDATE orbs SET location_json = replace(location_json, 'agent-a', 'agent-b');",
+        )
+        .unwrap();
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    let mut stays = || c.logs().contains("stays asleep") && c.agent_runs("agent-a");
+    wait_until(Duration::from_secs(10), "the agent is told", &mut stays);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+    // Nor after another restart.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+}
+
+/// A command decides about an orb that waits for the coordinator's word.
+#[test]
+fn a_command_goes_before_the_word_on_a_saved_orb() {
+    for (op, runs) in [("pause", false), ("spawn", true), ("delete", false)] {
+        let mut c = saved_orb();
+        c.kill_coordinator();
+        c.start_coordinator("coordinator::saved_orb=return");
+        c.start_agent("agent-a", "");
+        c.wait_connected(1);
+        assert_ok(&c.dispatch(op, "amp-1", &[]), op);
+        // Answered from now on, but nothing is asked any more.
+        c.kill_coordinator();
+        c.start_coordinator("");
+        c.wait_connected(1);
+        std::thread::sleep(Duration::from_secs(2));
+        let on: Vec<_> = c.fake_orbs("agent-a").iter().map(|o| o.running).collect();
+        assert!(on.iter().all(|r| *r == runs), "{op}: {on:?}");
+        assert_eq!(booked(&c), if runs { 2 } else { 0 }, "{op}");
     }
 }
 
