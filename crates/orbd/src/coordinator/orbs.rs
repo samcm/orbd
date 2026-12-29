@@ -15,8 +15,8 @@ use crate::backend::{
     Availability, ComputeBackend, OrbDiskUse, PlacementCandidate, PlacementRequest,
 };
 use crate::model::{
-    ActionResult, AmpOrbId, BackendId, CommandFailure, ExecutionTarget, FailureCode, Location,
-    Offering, OfferingId, OrbId, OrbRecord, OrbState, Resources, StableOrbState,
+    ActionResult, AgentId, AmpOrbId, BackendId, CommandFailure, ExecutionTarget, FailureCode,
+    Location, Offering, OfferingId, OrbId, OrbRecord, OrbState, Resources, StableOrbState,
 };
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::dispatch_event::Event;
@@ -76,6 +76,8 @@ struct Snapshot {
     moving_to: HashMap<OrbId, String>,
     /// Started, and on an agent that was removed.
     lost: HashSet<OrbId>,
+    /// Who has a copy of each orb in the store, as it is there.
+    copies: HashMap<OrbId, Vec<String>>,
     /// The last backup of each orb that has one.
     backups: HashMap<OrbId, crate::backend::fleet::backup::Row>,
 }
@@ -648,6 +650,7 @@ impl OrbsService {
                     own: store::running_reservations(c)?,
                     failed_deletes,
                     moving_to: super::moves::moving_to(c)?,
+                    copies: super::stored::all_holders(c)?,
                     backups: last_backups(c)?,
                 })
             })
@@ -671,20 +674,32 @@ impl OrbsService {
                 unix_ms: b.rest_ms,
                 current: b.is_current(orb),
             });
-            let backend = self.backends.get(orb.location.backend_id());
-            if !disk.contains_key(&orb.location) {
+            // One in the store is looked at where it has a copy.
+            let mut at = orb.clone();
+            let copies_on = match orb.location.stored() {
+                Some(_) => snap.copies.get(&orb.id).cloned().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if let Some(a) = copies_on.first() {
+                at.location = Location::Fleet {
+                    backend_id: orb.location.backend_id().clone(),
+                    agent_id: AgentId::new(a.clone()),
+                };
+            }
+            let backend = self.backends.get(at.location.backend_id());
+            if !disk.contains_key(&at.location) {
                 let d = backend
-                    .and_then(|b| b.orb_disk(&orb.location))
+                    .and_then(|b| b.orb_disk(&at.location))
                     .unwrap_or_default();
-                disk.insert(orb.location.clone(), d);
+                disk.insert(at.location.clone(), d);
             }
             if let Some(backend) = backend
-                && !hosts.contains_key(&orb.location)
+                && !hosts.contains_key(&at.location)
             {
-                let h = self.host(backend, orb).await;
-                hosts.insert(orb.location.clone(), h);
+                let h = self.host(backend, &at).await;
+                hosts.insert(at.location.clone(), h);
             }
-            let host = hosts.get(&orb.location);
+            let host = hosts.get(&at.location);
             let (commands, last_success) = snap
                 .activity
                 .get(&orb.id)
@@ -709,7 +724,7 @@ impl OrbsService {
                     _ if placed_anew.is_some() => {}
                     (None, _) => wake_blockers.push(blocker(
                         FailureCode::BackendUnavailable,
-                        super::not_configured(orb.location.backend_id()),
+                        super::not_configured(at.location.backend_id()),
                     )),
                     (_, None) => {}
                     (_, Some(Err(e))) => wake_blockers.push(e.clone()),
@@ -730,10 +745,10 @@ impl OrbsService {
                         }
                         // Net of what its wake frees, as admission does.
                         let release = releases
-                            .entry(orb.location.clone())
+                            .entry(at.location.clone())
                             .or_insert_with(|| {
                                 backend
-                                    .map(|b| b.wake_releases(&orb.location))
+                                    .map(|b| b.wake_releases(&at.location))
                                     .unwrap_or_default()
                             })
                             .get(&orb.id)
@@ -820,7 +835,7 @@ impl OrbsService {
                 },
                 resources: Some(tmpl.resources.into()),
                 created_unix_ms: *created,
-                disk: disk[&orb.location].get(&orb.id).map(|d| pb::DiskUse {
+                disk: disk[&at.location].get(&orb.id).map(|d| pb::DiskUse {
                     allocated_bytes: d.allocated_bytes,
                     checkpoint_bytes: d.checkpoint_bytes,
                     archived: d.archived,
@@ -847,6 +862,8 @@ impl OrbsService {
                     _ => without.get(&orb.id).cloned().unwrap_or_default(),
                 },
                 backup,
+                stored: orb.location.stored().is_some(),
+                copies_on,
                 moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
                 r#move: self
                     .moves

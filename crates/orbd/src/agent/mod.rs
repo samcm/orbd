@@ -499,6 +499,12 @@ pub(crate) async fn refresh_wake_release(
     v.extend(release);
 }
 
+/// The next heartbeats say what the disk holds now, without waiting a minute.
+fn remeasure(sh: &Arc<Shared>) {
+    let sh = sh.clone();
+    tokio::spawn(async move { measure_disk(&sh).await });
+}
+
 /// Measures the state directory now and then every minute, for heartbeats.
 async fn measure_disk(sh: &Arc<Shared>) {
     let dir = sh.config.agent.state_dir.clone();

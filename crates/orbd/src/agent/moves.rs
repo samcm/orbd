@@ -31,7 +31,7 @@
 //! `agent::move::damage=return(cut|flip)` damages one of its data records.
 
 use super::db::{self, MovePart, MoveRow, MoveState};
-use super::{Shared, executor, maintenance};
+use super::{Shared, executor, maintenance, remeasure};
 use crate::bundle;
 use crate::config::agent::MoveMemory;
 use crate::model::{
@@ -1304,12 +1304,6 @@ async fn discard(sh: &Arc<Shared>, o: &MoveOrder) -> Answer {
     nothing_here(sh, orb).await?;
     remeasure(sh);
     Ok(Fenced::default())
-}
-
-/// The next heartbeats say what the disk holds now, without waiting a minute.
-fn remeasure(sh: &Arc<Shared>) {
-    let sh = sh.clone();
-    tokio::spawn(async move { super::measure_disk(&sh).await });
 }
 
 #[cfg(test)]

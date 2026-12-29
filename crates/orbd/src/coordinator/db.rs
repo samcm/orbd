@@ -195,6 +195,8 @@ CREATE TABLE backups (
     rest_ms INTEGER NOT NULL,
     used_bytes INTEGER NOT NULL,
     sealed BLOB NOT NULL,
+    -- Of a whole one: which version of the orb it is.
+    version TEXT,
     -- Of a whole one: since when the orb was used after it, by the store or an agent.
     used_ms INTEGER,
     -- When one of its objects was found missing or damaged, and when all of it was last read
@@ -207,15 +209,26 @@ CREATE TABLE backups (
     orb_json TEXT NOT NULL
 );
 CREATE INDEX backups_orb ON backups (orb_id, seq);
--- The newest statement in the store of where an orb is, numbered with its records: which
--- agent has it (NULL: it was deleted), and since when it was used after its last whole backup.
+-- The newest statement in the store of where an orb is, numbered with its records: on which
+-- agent, or in the store as which version, or neither: it was deleted.
 CREATE TABLE places (
     orb_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     seq INTEGER NOT NULL,
     agent TEXT,
+    version TEXT,
+    -- The orb's last command by then.
+    generation INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
+    -- Since when it was used after its last whole backup, if it was.
     used_ms INTEGER
+);
+-- Which hosts have a copy of which stored version of an orb, as they say.
+CREATE TABLE copies (
+    orb_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    version TEXT NOT NULL,
+    PRIMARY KEY (orb_id, agent)
 );
 -- The backups under way.
 CREATE TABLE backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);

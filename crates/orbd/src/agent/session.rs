@@ -15,6 +15,7 @@ use orbd_proto::CONTROL_PROTOCOL_VERSION;
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use secrecy::SecretString;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -337,6 +338,7 @@ async fn session_loop(
         sh.send_control_wait(completed_event(&r.command.key(), &outcome_of(&r)))
             .await;
     }
+    super::copies::report(sh, None).await?;
     super::moves::reports(sh, None).await?;
     sh.send_control(heartbeat(sh));
     super::maintenance::ask(sh);
@@ -371,6 +373,7 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
         Some(E::Check(o)) => super::backup::check(sh, o),
+        Some(E::Copy(o)) => super::copies::handle(sh, o).await?,
         Some(E::Saved(a)) => super::maintenance::answered(sh, a).await?,
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
@@ -552,6 +555,8 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
         .await?
     {
         Decision::Rejected(f) => {
+            // Before the refusal, for the coordinator to know where else to start it.
+            super::copies::report(sh, Some(orb_id)).await?;
             sh.send_control(rejected_event(key.into(), f.code, f.message));
             // Maybe because it is not this agent's now, which the coordinator should know.
             super::moves::reports(sh, Some(orb_id)).await?;
@@ -628,6 +633,7 @@ fn orb_observation(row: &db::OrbRow) -> pb::OrbObservation {
         generation: row.highest_generation,
         state: Some(orb_state_pb(row.last_state.as_ref())),
         saved: row.saved(),
+        copy: String::new(),
     }
 }
 
@@ -646,9 +652,9 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
     let page = r.page_token.clone();
 
     #[allow(clippy::type_complexity)]
-    let (op_reports, orb_rows, definitions, next): (
+    let (op_reports, orbs, definitions, next): (
         Vec<pb::OperationReport>,
-        Vec<db::OrbRow>,
+        Vec<pb::OrbObservation>,
         Vec<OrbDefinition>,
         String,
     ) = sh
@@ -716,18 +722,25 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
             }
             let mut away = away.into_iter();
             rows.retain(|_| !away.next().expect("one each"));
-            let mut definitions = Vec::new();
-            for r in rows.iter().filter(|_| all) {
-                definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+            let (mut definitions, mut copies) = (Vec::new(), HashMap::new());
+            if all {
+                for r in &rows {
+                    definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+                }
+                copies.extend(db::copies(c, None)?);
             }
-            Ok((reports, rows, definitions, next))
+            let mut orbs: Vec<_> = rows.iter().map(orb_observation).collect();
+            for o in &mut orbs {
+                o.copy = copies.remove(&o.orb_id).unwrap_or_default();
+            }
+            Ok((reports, orbs, definitions, next))
         })
         .await?;
     sh.send_control(ev(pb::agent_event::Event::Reconcile(
         pb::ReconcileResponse {
             correlation_id: r.correlation_id,
             operations: op_reports,
-            orbs: orb_rows.iter().map(orb_observation).collect(),
+            orbs,
             next_page_token: next,
             definitions: definitions
                 .iter()

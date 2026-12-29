@@ -460,7 +460,11 @@ message SaveBackupRequest {
   string memory = 5;
 }
 
-message SaveBackupResponse {}
+message SaveBackupResponse {
+  // If it was complete: the version of the orb that is stored now. The files on this host are a
+  // copy of it (see Copies) for as long as nothing changes them.
+  string version = 1;
+}
 
 message EndBackupRequest {
   string task_id = 1;
@@ -734,6 +738,8 @@ message OrbObservation {
   OrbState state = 3;
   // The orb ran when the agent stopped and sleeps only for the agent's restart.
   bool saved = 4;
+  // Set if all orbs were asked for, and this is only a copy: the version it is stored as.
+  string copy = 5;
 }
 
 // Also sent unsolicited, with an empty correlation_id, for an orb whose state changed
@@ -760,7 +766,32 @@ message AgentEvent {
     ReconcileResponse reconcile = 9;
     MoveReport move = 10;
     SavedOrbs saved = 11;
+    Copies copies = 12;
   }
+}
+
+// Which stored versions this agent has a copy of: all of them when its session starts, or of
+// one orb when that changed, was asked for, or keeps it from doing as it was told.
+message Copies {
+  // Unset: of all.
+  string orb_id = 1;
+  repeated Copy copies = 2;
+}
+
+message Copy {
+  string orb_id = 1;
+  string version = 2;
+}
+
+// The orb is in the store, runs elsewhere or was deleted: the agent is to delete what it has of
+// it. It does so only if it has taken no command for it later than `generation`, and what it has
+// is not a copy of `keep`. Answered with Copies, and safe to repeat.
+message CopyOrder {
+  uint64 controller_epoch = 1;
+  OrbDefinition orb = 2;
+  uint64 generation = 3;
+  // The version it is stored as now, if it is.
+  string keep = 4;
 }
 
 // Orbs that ran when the agent stopped: may they run again? Repeated with every heartbeat
@@ -954,6 +985,7 @@ message CoordinatorEvent {
     BackupOrder backup = 7;
     CheckOrder check = 8;
     SavedOrbAnswer saved = 9;
+    CopyOrder copy = 10;
   }
 }
 
@@ -1184,6 +1216,10 @@ message OrbInfo {
   // Why it gets no backup, or none for now; empty when nothing is in the way, or backups
   // are not set up.
   string no_backup = 27;
+  // The orb is in the store, and on no agent (agent_id is empty).
+  bool stored = 28;
+  // Then: the agents with a copy of it as it is stored. `disk` is what the first of them has.
+  repeated string copies_on = 29;
 }
 
 message OrbBackup {

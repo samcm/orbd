@@ -426,8 +426,8 @@ impl AgentControl for Service {
         request: Request<pb::SaveBackupRequest>,
     ) -> Result<Response<pb::SaveBackupResponse>, Status> {
         let agent = self.agent_of(&request)?;
-        self.inner.save_backup(&agent, request.into_inner()).await?;
-        Ok(Response::new(pb::SaveBackupResponse {}))
+        let said = self.inner.save_backup(&agent, request.into_inner());
+        said.await.map(Response::new)
     }
 
     async fn end_backup(

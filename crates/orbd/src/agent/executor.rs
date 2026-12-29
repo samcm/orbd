@@ -75,6 +75,8 @@ pub(crate) enum Work {
     ),
     /// A step of a move of the orb between agents (see `moves`).
     Move(Box<crate::model::MoveOrder>),
+    /// About this host's copy of an orb (see `copies`).
+    Copy(Box<super::copies::Order>),
     /// Liveness check of an orb holding a reservation (see [`watch`]).
     Check(Box<OrbDefinition>),
 }
@@ -337,7 +339,7 @@ pub(crate) fn enqueue(sh: &Arc<Shared>, orb: OrbId, op: OperationId) {
 
 pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
     // A command, or a move, goes ahead of an archive of the orb's disk (see `archive`).
-    if matches!(work, Work::Op(_) | Work::Move(_))
+    if matches!(work, Work::Op(_) | Work::Move(_) | Work::Copy(_))
         && let Some(t) = sh
             .archiving
             .lock()
@@ -347,7 +349,7 @@ pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
         t.cancel();
     }
     // The same for a backup of it, which only reads.
-    if matches!(work, Work::Op(_) | Work::Move(_))
+    if matches!(work, Work::Op(_) | Work::Move(_) | Work::Copy(_))
         && let Some(b) = sh
             .backing_up
             .lock()
@@ -386,6 +388,10 @@ async fn actor(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Work>) {
             }
             Work::Move(order) => {
                 super::moves::run(&sh, &order).await;
+                continue;
+            }
+            Work::Copy(order) => {
+                super::copies::run(&sh, &order).await;
                 continue;
             }
             Work::Check(orb) => {

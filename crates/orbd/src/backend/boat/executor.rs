@@ -810,6 +810,7 @@ impl Executor {
                     generation: generation as u64,
                     state,
                     saved: false,
+                    copy: None,
                 }],
             });
         }

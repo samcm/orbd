@@ -14,7 +14,7 @@
 //! the same files into the move's directory, and from there on is a move.
 
 use super::objects::{self, PATIENCE, within};
-use super::{Shared, db, executor};
+use super::{Shared, copies, db, executor};
 use crate::bundle;
 use crate::model::*;
 use crate::runtime::{Export, Runtime, RuntimeError};
@@ -187,13 +187,18 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
 /// Whether the orb is as the order says, with nothing under way for it.
 async fn unused(sh: &Shared, o: &Order) -> Result<Option<OrbState>> {
     let (id, generation) = (o.orb.id, o.generation);
-    let (row, moving) = sh
+    let (row, moving, copy) = sh
         .db
-        .call(move |c| Ok((db::get_orb_claimed(c, id)?, db::open_move_of(c, id)?)))
+        .call(move |c| {
+            let copy = !db::copies(c, Some(id))?.is_empty();
+            Ok((db::get_orb_claimed(c, id)?, db::open_move_of(c, id)?, copy))
+        })
         .await?;
-    Ok(row
-        .filter(|(r, claimed)| !claimed && moving.is_none() && r.highest_generation <= generation)
-        .and_then(|(r, _)| r.last_state))
+    // A copy is claimed as one, and by nothing else: it may be stored again.
+    let free = |(r, claimed): &(db::OrbRow, bool)| {
+        (!claimed || copy) && moving.is_none() && r.highest_generation <= generation
+    };
+    Ok(row.filter(free).and_then(|(r, _)| r.last_state))
 }
 
 async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutReport> {
@@ -343,8 +348,19 @@ impl Recorder for Records<'_> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
         loop {
-            let Err(e) = within(self.client.clone().save_backup(ask.clone())).await else {
-                return Ok(());
+            let e = match within(self.client.clone().save_backup(ask.clone())).await {
+                Ok(r) if r.version.is_empty() => return Ok(()),
+                Ok(r) => {
+                    crate::crash_point!("agent::backup::stored");
+                    let o = self.order;
+                    let version = r.version;
+                    // Else it is fetched again when it is wanted here: worth no failure.
+                    if let Err(e) = copies::record(self.sh, &o.orb, o.generation, version).await {
+                        tracing::warn!(orb = %o.orb.id, error = %format!("{e:#}"), "recording what this host has of an orb");
+                    }
+                    return Ok(());
+                }
+                Err(e) => e,
             };
             if e.is::<Final>() || started.elapsed() > PATIENCE {
                 return Err(e);

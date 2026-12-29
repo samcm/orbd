@@ -805,6 +805,26 @@ impl Inner {
                         .collect::<Result<_, wire::WireError>>()?,
                 });
             }
+            E::Copies(c) => {
+                let copy = |p: &pb::Copy| {
+                    Ok((
+                        wire::orb_id(&p.orb_id)?,
+                        crate::model::OrbVersion(p.version.clone()),
+                    ))
+                };
+                self.emit(BackendEvent::Copies {
+                    location: self.location(agent),
+                    only: match c.orb_id.as_str() {
+                        "" => None,
+                        o => Some(wire::orb_id(o)?),
+                    },
+                    copies: c
+                        .copies
+                        .iter()
+                        .map(copy)
+                        .collect::<Result<_, wire::WireError>>()?,
+                });
+            }
             // Unsolicited: an orb the agent saw stop outside any command.
             E::Reconcile(r) if r.correlation_id.is_empty() => {
                 self.emit(BackendEvent::OrbsObserved {
@@ -854,6 +874,7 @@ fn event_type(ev: &pb::agent_event::Event) -> &'static str {
         E::Reconcile(_) => "reconcile",
         E::Move(_) => "move",
         E::Saved(_) => "saved",
+        E::Copies(_) => "copies",
     }
 }
 
@@ -1184,6 +1205,28 @@ impl ComputeBackend for FleetBackend {
         )
     }
 
+    fn drop_copy(
+        &self,
+        location: &Location,
+        orb: &crate::model::OrbDefinition,
+        generation: u64,
+        keep: Option<&crate::model::OrbVersion>,
+    ) -> Result<(), BackendError> {
+        let agent = self.inner.agent_of(location)?;
+        let order = pb::CopyOrder {
+            controller_epoch: self.inner.controller_epoch,
+            orb: Some(orb.try_into().map_err(to_bytes_err)?),
+            generation,
+            keep: keep.map(|v| v.0.clone()).unwrap_or_default(),
+        };
+        self.inner.send_to(
+            &agent,
+            pb::CoordinatorEvent {
+                event: Some(pb::coordinator_event::Event::Copy(order)),
+            },
+        )
+    }
+
     fn answer_saved(
         &self,
         location: &Location,
@@ -1294,6 +1337,10 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
                 .ok_or_else(|| bad("orb state"))?
                 .try_into()?,
             saved: o.saved,
+            copy: match o.copy.as_str() {
+                "" => None,
+                v => Some(crate::model::OrbVersion(v.into())),
+            },
         });
     }
     // One that makes no sense only leaves its orb without.

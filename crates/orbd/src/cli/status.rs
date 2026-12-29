@@ -1769,6 +1769,8 @@ mod tests {
             state_since_unix_ms: since,
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
+            stored: false,
+            copies_on: Vec::new(),
             moving_to: None,
             backup_unix_ms: None,
             backup_current: None,

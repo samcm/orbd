@@ -23,12 +23,14 @@ pub(crate) mod removal;
 mod restore;
 mod service;
 pub(crate) mod store;
+mod stored;
 mod strays;
 mod types;
 mod wake;
 
 pub(crate) use moves::holding_move;
 pub(crate) use restore::restoring;
+pub(crate) use stored::{add_copy, holders};
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;

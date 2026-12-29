@@ -19,8 +19,9 @@ use super::core::{Core, Msg};
 use super::found::Unknown;
 use super::moves::{self, MoveRow, Phase, RESEND, RESEND_MAX, name, sane_generation};
 use super::store;
-use crate::backend::MoveHost;
-use crate::backend::fleet::backup::Said;
+use super::stored;
+use crate::backend::fleet::backup::{At, Said};
+use crate::backend::{MoveHost, ObservedOrb};
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -639,14 +640,8 @@ impl Core {
     /// `at` lists `orb` among those it has. If it is not the orb's agent, that is a copy,
     /// whatever it says of it; if it is, it may be ahead of this database. `saved`: it only
     /// saved the orb for its restart, so what the orb is, it says once it is back.
-    pub(super) async fn copy_reported(
-        &mut self,
-        at: &Location,
-        orb: OrbId,
-        generation: u64,
-        state: &OrbState,
-        saved: bool,
-    ) -> Result<()> {
+    pub(super) async fn copy_reported(&mut self, at: &Location, o: &ObservedOrb) -> Result<()> {
+        let (orb, generation, state, saved) = (o.id, o.generation, &o.state, o.saved);
         let known = self
             .db
             .call(move |c| match store::get_orb(c, orb)? {
@@ -654,6 +649,10 @@ impl Core {
                 None => Ok(None),
             })
             .await?;
+        let of = at.clone();
+        if known.is_some() && self.db.call(move |c| stored::has_copy(c, orb, &of)).await? {
+            return Ok(());
+        }
         let none = matches!(
             state.last_known(),
             StableOrbState::Deleted | StableOrbState::Uncreated
@@ -666,6 +665,7 @@ impl Core {
                     generation,
                     state: state.clone(),
                     saved,
+                    copy: o.copy.clone(),
                     definition: was.and_then(|u| u.definition),
                     aside: self.aside.get(&key).cloned(),
                 };
@@ -867,7 +867,9 @@ impl Core {
                 None => {
                     o.asked_store = true;
                     let to = AgentId::new(name(&at));
-                    self.say_first(id, to, move |said| Msg::PlaceSaid { orb: id, said });
+                    self.say_first(id, 0, At::Agent(to.to_string()), move |said| {
+                        Msg::PlaceSaid { orb: id, said }
+                    });
                     return Ok(());
                 }
                 Some(Err(why)) if !force => {

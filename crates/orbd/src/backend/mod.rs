@@ -154,6 +154,8 @@ pub struct ObservedOrb {
     pub state: crate::model::OrbState,
     /// It ran when its host stopped, and sleeps only for the host's restart: not asleep.
     pub saved: bool,
+    /// It is only a copy, of this version. Known if the host was asked for all its orbs.
+    pub copy: Option<crate::model::OrbVersion>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +238,12 @@ pub enum BackendEvent {
     Saved {
         location: Location,
         orbs: Vec<(crate::model::OrbId, u64)>,
+    },
+    /// Which stored versions a host has copies of: all of them, or that of `only`.
+    Copies {
+        location: Location,
+        only: Option<crate::model::OrbId>,
+        copies: Vec<(crate::model::OrbId, crate::model::OrbVersion)>,
     },
     /// Orb states observed outside any command (a VM that exited on its own). One that runs
     /// counts only with `asked_ms`: when its host was asked.
@@ -421,6 +429,19 @@ pub trait ComputeBackend: Send + Sync {
         _order: crate::model::MoveOrder,
     ) -> Result<(), BackendError> {
         Err(BackendError::Invalid("orbs cannot be moved here".into()))
+    }
+
+    /// Tells a host to delete what it has of `orb`, unless it took a command for it later than
+    /// `generation`, or has a copy of the version `keep`. It answers with
+    /// [`BackendEvent::Copies`].
+    fn drop_copy(
+        &self,
+        _location: &Location,
+        _orb: &crate::model::OrbDefinition,
+        _generation: u64,
+        _keep: Option<&crate::model::OrbVersion>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid("no copies of orbs here".into()))
     }
 
     /// Answers [`BackendEvent::Saved`] for one orb: it may run again, or why it stays asleep.

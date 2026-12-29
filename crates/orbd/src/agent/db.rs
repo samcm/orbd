@@ -403,14 +403,29 @@ pub fn decide_delivery(
             ),
         ));
     }
-    if let Some(want) = &new.copy
-        && get_copy(&tx, new.command.orb_id)?.as_ref() != Some(want)
-    {
+    let have = get_copy(&tx, new.command.orb_id)?;
+    let starts = matches!(
+        new.command.action,
+        crate::model::Action::Spawn | crate::model::Action::Resume
+    );
+    let why = match (&new.copy, &have) {
+        (Some(want), have) if have.as_ref() != Some(want) => {
+            // The files are not what they were: no copy of anything.
+            if have.as_ref().is_some_and(|h| h.version == want.version) {
+                tx.execute("DELETE FROM copies WHERE orb_id = ?1", [&orb])?;
+            }
+            Some("this agent does not have the orb as it was last stored")
+        }
+        // From a coordinator whose database is from before the orb was stored: it may have run
+        // elsewhere since.
+        (None, Some(_)) if starts => {
+            Some("this agent has only a copy of the orb, and was not told of which version")
+        }
+        _ => None,
+    };
+    if let Some(why) = why {
         tx.commit()?;
-        return Ok(reject(
-            FailureCode::BackendUnavailable,
-            "this agent does not have the orb as it was last stored",
-        ));
+        return Ok(reject(FailureCode::BackendUnavailable, why));
     }
     // From here on the files may change.
     tx.execute("DELETE FROM copies WHERE orb_id = ?1", [&orb])?;
@@ -581,7 +596,6 @@ pub struct RestoreIntent {
 
 /// Records that the orb's files, unchanged since its command `generation` ended, are a copy of
 /// a version that the store has. False if they may not be: something came since.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the push at sleep"))]
 pub fn record_copy(
     conn: &mut Connection,
     orb: OrbId,
@@ -607,6 +621,51 @@ pub fn record_copy(
         "INSERT INTO copies(orb_id, version, stamp) VALUES (?1, ?2, ?3)",
         params![orb.to_string(), copy.version, copy.stamp],
     )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The versions this host has copies of: of `orb`, or of all.
+pub fn copies(conn: &Connection, orb: Option<OrbId>) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut st =
+        conn.prepare("SELECT orb_id, version FROM copies WHERE ?1 IS NULL OR orb_id = ?1")?;
+    st.query_map([orb.map(|o| o.to_string())], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// Forgets that this host has anything of `orb`, before its files are deleted. False, changing
+/// nothing, if it took a command for it later than `generation`, or is at one, or has a copy of
+/// the version `keep`.
+pub fn give_up_copy(
+    conn: &mut Connection,
+    orb: OrbId,
+    generation: u64,
+    keep: &str,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let open: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM receipts WHERE orb_id = ?1 AND status = 'accepted')",
+        [orb.to_string()],
+        |r| r.get(0),
+    )?;
+    let row = get_orb(&tx, orb)?;
+    if open
+        || open_move_of(&tx, orb)?.is_some()
+        || row
+            .as_ref()
+            .is_some_and(|r| r.highest_generation > generation)
+        || get_copy(&tx, orb)?.is_some_and(|h| h.version == keep)
+    {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM copies WHERE orb_id = ?1", [orb.to_string()])?;
+    if row.is_some() {
+        set_last_state(&tx, orb, &OrbState::known(StableOrbState::Deleted))?;
+        tx.execute(
+            "UPDATE orbs SET restore_json = NULL WHERE orb_id = ?1",
+            [orb.to_string()],
+        )?;
+    }
     tx.commit()?;
     Ok(true)
 }
@@ -1431,8 +1490,10 @@ mod tests {
             "left alone"
         );
         for other in [copy("v2", "s"), copy("v1", "changed"), copy("v1", "")] {
+            assert!(record_copy(&mut c, orb.id, 1, &copy("v1", "s")).unwrap());
             assert!(spawn(&mut c, 2, Some(other)).unwrap_err().contains(refused));
         }
+        assert!(record_copy(&mut c, orb.id, 1, &copy("v1", "s")).unwrap());
         // Woken elsewhere meanwhile, under numbers this host never saw.
         let op = spawn(&mut c, 7, Some(copy("v1", "s"))).unwrap();
         assert_eq!(get_copy(&c, orb.id).unwrap(), None);
@@ -1440,14 +1501,25 @@ mod tests {
         let e = spawn(&mut c, 8, Some(copy("v1", "s"))).unwrap_err();
         assert!(e.contains(refused), "it ran since: {e}");
 
-        // So does any other command, and one that names none is taken as ever.
-        for action in [Action::Spawn, Action::Delete] {
-            let g = get_orb(&c, orb.id).unwrap().unwrap().highest_generation;
-            assert!(record_copy(&mut c, orb.id, g, &copy("v2", "s")).unwrap());
-            let op = decide(&mut c, g + 1, None, action).unwrap();
-            assert_eq!(get_copy(&c, orb.id).unwrap(), None);
-            asleep(&mut c, op);
+        // A copy does not start for a coordinator that does not know it as one.
+        assert!(record_copy(&mut c, orb.id, 7, &copy("v2", "s")).unwrap());
+        for action in [Action::Spawn, Action::Resume] {
+            let e = decide(&mut c, 8, None, action).unwrap_err();
+            assert!(e.contains("only a copy"), "{e}");
         }
+        assert!(get_copy(&c, orb.id).unwrap().is_some());
+        // Files that changed are a copy of nothing.
+        spawn(&mut c, 8, Some(copy("v2", "changed"))).unwrap_err();
+        assert_eq!(copies(&c, Some(orb.id)).unwrap(), []);
+
+        // It goes only if nothing came after what whoever says so knows of.
+        assert!(record_copy(&mut c, orb.id, 7, &copy("v2", "s")).unwrap());
+        assert!(!give_up_copy(&mut c, orb.id, 6, "").unwrap());
+        assert!(!give_up_copy(&mut c, orb.id, 7, "v2").unwrap());
+        assert_eq!(copies(&c, None).unwrap().len(), 1);
+        assert!(give_up_copy(&mut c, orb.id, 7, "v3").unwrap());
+        assert_eq!(copies(&c, None).unwrap(), []);
+        assert!(get_orb(&c, orb.id).unwrap().unwrap().is_deleted());
     }
 
     /// Nothing starts an orb that exists where this agent has no disk of it.

@@ -817,6 +817,7 @@ fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
             generation: h.generation,
             state: h.state.as_ref().map(Into::into),
             saved: false,
+            copy: String::new(),
         }),
         took: h.took,
         checked: h.checked,

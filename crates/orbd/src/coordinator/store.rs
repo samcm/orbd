@@ -1278,8 +1278,8 @@ pub struct CreatePlan {
     pub prev_generation: u64,
     pub generation: u64,
     pub operation_id: OperationId,
-    /// Where an orb in the store is started: it is there from now on. None: any other, where
-    /// it is.
+    /// The host that a command for an orb in the store goes to: the orb is there from now on.
+    /// None: any other orb, which stays where it is.
     pub to: Option<Location>,
     pub action: Action,
     pub command_digest: String,
@@ -1365,7 +1365,7 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
         version = orb.location.stored().cloned();
         at = match (&p.to, &version) {
             (None, None) => orb.location,
-            (Some(to), Some(_)) if matches!(p.action, Action::Spawn | Action::Resume) => {
+            (Some(to), Some(_)) if !matches!(p.action, Action::Delete) => {
                 relocate(&tx, p.orb_id, to)?;
                 to.clone()
             }
@@ -1443,6 +1443,9 @@ pub fn mark_submitted(c: &Connection, op: OperationId, now: u64) -> Result<()> {
 }
 
 pub fn mark_accepted(c: &Connection, op: OperationId, now: u64) -> Result<()> {
+    if let Some(cmd) = get_command(c, op)? {
+        super::stored::taken(c, &cmd)?;
+    }
     c.execute(
         "UPDATE commands SET status = 'accepted', accepted_ms = COALESCE(accepted_ms, ?2)
          WHERE operation_id = ?1 AND status IN ('pending', 'unknown')",
@@ -1469,7 +1472,7 @@ pub fn mark_cancel_requested(c: &Connection, op: OperationId, now: u64) -> Resul
 }
 
 /// Sets where the orb is, and its reservation's pool, which is named after its host.
-fn relocate(c: &Connection, orb: OrbId, to: &Location) -> Result<()> {
+pub(crate) fn relocate(c: &Connection, orb: OrbId, to: &Location) -> Result<()> {
     c.execute(
         "UPDATE orbs SET location_json = ?2 WHERE id = ?1",
         params![orb.to_string(), js(to)],
@@ -1513,8 +1516,8 @@ pub struct Done {
 /// Applies a terminal outcome in one transaction: command, observation, reservations,
 /// sealed payload and the requests attached to the command.
 ///
-/// An orb that a start was to bring back from the store is there again, as the version it
-/// was, if no host took that start: only a clear answer says so, or that the host is gone
+/// An orb that this command took out of the store is there again, as the version it was, if
+/// no host took the command: only a clear answer says so, or that the host is gone
 /// for good and never said that it took it.
 pub fn apply_completion(
     c: &mut Connection,
@@ -1570,9 +1573,13 @@ pub fn apply_completion(
         End::Refused => true,
         End::Unanswered => cmd.status != CmdStatus::Accepted,
     };
+    if end == End::Told {
+        super::stored::taken(&tx, &cmd)?;
+    }
     if let Some(version) = cmd.version.clone().filter(|_| not_taken)
         && orb.location == cmd.location
     {
+        crate::backend::fleet::backup::not_used(&tx, orb.id, &version)?;
         orb.location = Location::Stored {
             backend_id: cmd.location.backend_id().clone(),
             version,

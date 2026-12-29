@@ -30,6 +30,10 @@ pub struct OrbJson {
     /// Agent the orb lives on (until an operator moves it, `orbd orb move`); null outside
     /// the agent fleet.
     pub agent_id: Option<String>,
+    /// In the store, and on no agent.
+    pub stored: bool,
+    /// Then: the agents with a copy of it, any of which can start it.
+    pub copies_on: Vec<String>,
     /// Agent it is being moved to.
     pub moving_to: Option<String>,
     /// When it went to rest in the state its last backup has; null if there is none.
@@ -188,6 +192,8 @@ impl OrbJson {
             state_since_unix_ms: o.observed_unix_ms,
             state_for_secs: now.saturating_sub(o.observed_unix_ms) / 1000,
             agent_id: some(&o.agent_id),
+            stored: o.stored,
+            copies_on: o.copies_on.clone(),
             moving_to: some(&o.moving_to),
             backup_unix_ms: o.backup.as_ref().map(|b| b.unix_ms),
             backup_current: o.backup.as_ref().map(|b| b.current),
@@ -234,6 +240,9 @@ impl OrbJson {
 
     /// Its agent, or its backend outside the agent fleet.
     pub fn host(&self) -> &str {
+        if self.stored {
+            return "the store";
+        }
         self.agent_id
             .as_deref()
             .or(self.backend_id.as_deref())
@@ -621,7 +630,11 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         format!(
             "{}{}",
             o.host(),
-            if o.overflow_agent { " (overflow)" } else { "" }
+            match (o.overflow_agent, &o.copies_on[..]) {
+                (_, on @ [_, ..]) => format!(" (copies on: {})", on.join(", ")),
+                (true, _) => " (overflow)".into(),
+                _ => String::new(),
+            }
         ),
     );
     if let Some(m) = &o.r#move {
@@ -807,10 +820,10 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
         ));
         return h;
     }
-    if o.agent_id.is_none() && o.blocked_by("backend_unavailable") {
+    if o.agent_id.is_none() && !o.stored && o.blocked_by("backend_unavailable") {
         let why = o.wake_blockers.iter().map(|b| b.message.as_str());
         h.extend(why.map(String::from));
-    } else if o.blocked_by("backend_unavailable") {
+    } else if o.blocked_by("backend_unavailable") && !o.stored {
         h.push(format!(
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));

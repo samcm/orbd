@@ -263,13 +263,16 @@ pub(super) fn name(l: &Location) -> String {
 
 /// What is said to an operator who wants an orb moved, or its copies, that is not on an agent.
 pub(super) fn not_ours(orb: &OrbRecord) -> Option<String> {
-    let Location::External { .. } = orb.location else {
-        return None;
-    };
-    Some(format!(
-        "{} is on Boat, and stays there: orbs on Boat are not moved, backed up or restored",
-        orb.identity.amp_orb_id
-    ))
+    let id = &orb.identity.amp_orb_id;
+    match orb.location {
+        Location::Fleet { .. } => None,
+        Location::External { .. } => Some(format!(
+            "{id} is on Boat, and stays there: orbs on Boat are not moved, backed up or restored"
+        )),
+        Location::Stored { .. } => Some(format!(
+            "{id} is in the store, and on no agent: its next spawn starts it where there is room"
+        )),
+    }
 }
 
 /// Everything a move needs, checked.
