@@ -21,6 +21,9 @@
 //! when an orb was used after its backup, but not that it was not. A deleted orb comes back
 //! only if asked for as one (`--deleted`).
 //!
+//! As with a move, no orb goes to a closed agent, nor to another pool unless told to
+//! (`--change-pool`).
+//!
 //! Until the commit a failure leaves everything as it was. The target goes on through a
 //! lost session; a restore that a restart of the coordinator interrupts is given up.
 
@@ -50,6 +53,7 @@ pub struct Though {
     pub lose_changes: bool,
     pub old_host_off: bool,
     pub deleted: bool,
+    pub change_pool: bool,
 }
 
 /// A restore, as an operator asked for it.
@@ -322,6 +326,9 @@ impl Core {
         let Some(host) = backend.move_host(&target, runtime).filter(|h| !h.removed) else {
             return Ok(Err(GrpcStatus::not_found(format!("no agent {}", r.to))));
         };
+        if let Some(closed) = self.closed(&target) {
+            return no(closed.refusal(r.to.as_str()));
+        }
         if !host.connected {
             return Ok(Err(GrpcStatus::unavailable(format!(
                 "{} is not connected",
@@ -330,6 +337,19 @@ impl Core {
         }
         if !host.restores {
             return no(format!("{} does not run such orbs", r.to));
+        }
+        if !r.though.change_pool {
+            // Its agent's. That of one that is gone may not be known: then its type's.
+            let source = backend.move_host(&orb.location, runtime);
+            let source = source.and_then(|h| h.pool).or_else(|| {
+                let offering = self.offerings.get(&orb.offering_id)?;
+                offering.pool.clone()
+            });
+            if host.pool.is_none() || host.pool != source {
+                let from = name(&orb.location);
+                let why = moves::other_pool(r.to.as_str(), &host.pool, &from, &source);
+                return no(why);
+            }
         }
         let cand = match self.target_fits(&backend, &orb, &target).await? {
             Ok(c) => c,

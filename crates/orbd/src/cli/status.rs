@@ -1366,7 +1366,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         );
     }
     problems.extend(without_backup(&orbs));
-    problems.extend(left_behind(&agents, &orbs, now));
+    problems.extend(left_behind(agents, &orbs, now));
     for w in listed
         .wake_rooms
         .iter()

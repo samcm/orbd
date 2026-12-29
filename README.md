@@ -951,7 +951,8 @@ copy of an orb whose host is gone.
    when their backups are.
 3. `orbd orb restore <orb> --to <another agent>`. If the orb was used after its backup, this is
    refused and says from when both are; `--lose-changes` restores it all the same. `--deleted`
-   brings back an orb that was deleted.
+   brings back an orb that was deleted. As with a move, an agent of another pool needs
+   `--change-pool`, and a closed agent takes none.
 
 A restore is refused while any agent still has the orb, while the orb's own agent is only
 disconnected, not removed, and while an agent to which it went has not answered. `orbd status`

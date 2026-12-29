@@ -1345,3 +1345,27 @@ fn a_store_that_is_not_as_it_was() {
     wait_backup(&c);
     store.check(&c);
 }
+
+/// A restore stays in the pool of the orb's agent, or of its type if that agent is not known,
+/// unless told otherwise, and does not go to a closed agent.
+#[test]
+fn a_restore_heeds_pools_and_closed_agents() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 2);
+    c.start_agent_with(B, "", &[("ORBD_POOL", "spot")]);
+    c.wait_connected(2);
+    wait_backup(&c);
+    lose(&mut c, A);
+    let why = "agent-b is in pool spot, and the orb in pool default on agent-a";
+    refused(&restore(&c, &[]), why);
+    let mut n = new_coordinator(&store, &c, &[]);
+    n.start_agent_with(B, "", &[("ORBD_POOL", "spot")]);
+    n.wait_connected(1);
+    store_open(&n);
+    let flags = ["--old-host-off", "--lose-changes", "--change-pool"];
+    refused(&restore(&n, &flags[..2]), why);
+    assert_ok(&n.admin(&["agent", "close", B]), "close");
+    refused(&restore(&n, &flags), "agent-b is closed since ");
+    assert_ok(&n.admin(&["agent", "open", B]), "open");
+    assert_ok(&restore(&n, &flags), "restore");
+}

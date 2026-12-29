@@ -252,6 +252,7 @@ impl Orbs for OrbsService {
                 lose_changes: r.lose_changes,
                 old_host_off: r.old_host_off,
                 deleted: r.deleted,
+                change_pool: r.change_pool,
             },
             reply,
         })

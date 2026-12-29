@@ -274,6 +274,9 @@ enum OrbCommand {
         /// Though the orb was deleted.
         #[arg(long)]
         deleted: bool,
+        /// Also to an agent of another pool, which the orb then belongs to.
+        #[arg(long)]
+        change_pool: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -761,10 +764,11 @@ fn main() -> anyhow::Result<()> {
             lose_changes,
             old_host_off,
             deleted,
+            change_pool,
             op,
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            let though = [lose_changes, old_host_off, deleted];
+            let though = [lose_changes, old_host_off, deleted, change_pool];
             orbd::cli::orbs::restore(&socket, &orb, &to, though, op.json).await
         }),
         Command::Orb(OrbCommand::Backups { use_bucket, op }) => run_cli(&rt, op.json, async {

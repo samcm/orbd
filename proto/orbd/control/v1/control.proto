@@ -1144,6 +1144,8 @@ message RestoreOrbRequest {
   bool old_host_off = 4;
   // Though the orb was deleted.
   bool deleted = 5;
+  // Though the agent is in another pool than the orb's.
+  bool change_pool = 6;
 }
 
 message CheckBackupRequest {

@@ -1146,7 +1146,7 @@ pub async fn restore(
     socket: &Path,
     orb: &str,
     to: &str,
-    [lose_changes, old_host_off, deleted]: [bool; 3],
+    [lose_changes, old_host_off, deleted, change_pool]: [bool; 4],
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
@@ -1156,6 +1156,7 @@ pub async fn restore(
         lose_changes,
         old_host_off,
         deleted,
+        change_pool,
     });
     let r = tokio::select! {
         r = ask => r,
