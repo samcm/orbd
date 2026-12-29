@@ -149,8 +149,24 @@ impl Core {
         if let Some(p) = was.await?.flatten() {
             return Ok(Some(PoolId::new(p)));
         }
-        let offering = self.offerings.get(&orb.offering_id);
-        Ok(offering.map(|o| o.pool.clone()))
+        Ok(self.pool_of_type(orb))
+    }
+
+    /// The pool that new orbs of its type go to.
+    pub(super) fn pool_of_type(&self, orb: &OrbRecord) -> Option<PoolId> {
+        let offering = self.offerings.get(&orb.offering_id)?;
+        Some(offering.pool.clone())
+    }
+
+    /// The agent that an operator sent it to.
+    async fn preferred(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Option<String>> {
+        let (id, version) = (orb.id, v.clone());
+        let get = move |c: &mut Connection| {
+            let sql = "SELECT prefer FROM backups WHERE orb_id = ?1 AND version = ?2";
+            let row = c.query_row(sql, params![id.to_string(), version.0], |r| r.get(0));
+            Ok(row.optional()?.flatten())
+        };
+        self.db.call(get).await
     }
 
     pub(super) async fn copies_reported(
@@ -200,11 +216,20 @@ impl Core {
             _ => None,
         };
         let mut hosts = Vec::new();
+        let errand = self.errands.get(&orb.id).map(|e| &e.to);
+        let prefer = match errand {
+            Some(_) => None,
+            None => self.preferred(orb, v).await?,
+        };
         for at in self.copies_of(orb, v).await? {
+            if starts && errand.is_some_and(|to| *to != at) {
+                continue;
+            }
             let (host, its) = (self.move_host(&at, orb), super::moves::name(&at));
             let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
             if let (Some(p), Some(pool)) = (&host.pool, &pool)
                 && p != pool
+                && errand.is_none()
             {
                 no = away(format!("{its} is in pool {p}, and the orb in {pool}"));
                 continue;
@@ -223,10 +248,11 @@ impl Core {
                 .as_ref()
                 .zip(host.store)
                 .map(|(n, h)| n.needs == h.memory);
-            hosts.push((memory == Some(false), at));
+            let named = prefer.as_ref() == Some(&its);
+            hosts.push(((!named, memory == Some(false)), at));
         }
-        // Those first that keep its programs.
-        hosts.sort_by_key(|(loses, _)| *loses);
+        // The one first that an operator named, and those that keep its programs.
+        hosts.sort_by_key(|(last, _)| *last);
         for (_, at) in hosts {
             match self.room_at(orb, &at, starts, report).await? {
                 Ok(c) => return Ok(Ok(c)),

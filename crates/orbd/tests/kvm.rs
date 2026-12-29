@@ -2188,7 +2188,7 @@ fn orbs_move_between_agents() {
 
 /// An orb that slept on one host wakes on another through the store when the first is lost: its
 /// programs go on where they were, on the same disk. A wake does not wait for a push that reads
-/// the disk.
+/// the disk. Then an operator moves it back while it runs.
 #[test]
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
@@ -2275,9 +2275,23 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     assert_eq!(pid, last_pid, "the same process");
     assert!(first > last, "it went on: {first} after {last}");
     assert_continuous(&on_b);
+
+    // Back again, as it runs.
+    c.start_agent("agent-a", "");
+    c.wait_connected(2);
+    let (_, last) = *samples(&console(&on_b)).0.last().unwrap();
+    let t = Instant::now();
+    let r = c.admin(&["orb", "move", "amp-1", "--to", "agent-a"]);
+    assert_ok(&r, "move while it runs");
+    eprintln!("moved running in {:?}: {}", t.elapsed(), r.stdout);
+    assert!(r.stdout.contains("agent-a, and runs"), "{}", r.stdout);
+    wait_progress(&on_a, (0, 0));
+    let (pid, first) = *samples(&console(&on_a)).0.last().unwrap();
+    assert_eq!(pid, last_pid, "the same process");
+    assert!(first > last, "it went on: {first} after {last}");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause there");
     wait_until(Duration::from_secs(180), "stored from there", || {
-        stored_on(&c, "agent-b")
+        stored_on(&c, "agent-a")
     });
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }

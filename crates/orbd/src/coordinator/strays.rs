@@ -877,7 +877,11 @@ impl Core {
                     s.answer(Err(why));
                     return Ok(());
                 }
-                Some(_) => {}
+                Some(Err(_)) => {
+                    let overrule = move |c: &mut _| crate::backend::fleet::backup::overrule(c, id);
+                    self.db.call(overrule).await?;
+                }
+                Some(Ok(_)) => {}
             }
         }
         if !delete_it {

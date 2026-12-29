@@ -176,11 +176,6 @@ CREATE TABLE closed_agents (
     agent_id TEXT PRIMARY KEY,
     since_ms INTEGER NOT NULL
 );
--- Moves whose source is the orb's backup (`coordinator::restore`): which record.
-CREATE TABLE restores (
-    move_id TEXT PRIMARY KEY REFERENCES moves(id) ON DELETE CASCADE,
-    manifest TEXT NOT NULL
-);
 -- A copy of the records in the backup store (`backend::fleet::backup`), as they are there:
 -- each orb's last whole one and what is newer. Of orbs that are not in `orbs`, too.
 CREATE TABLE backups (
@@ -207,6 +202,8 @@ CREATE TABLE backups (
     restored_on TEXT,
     -- The pool of the agent that stored it, if that is known: the orb wakes in it.
     pool TEXT,
+    -- The agent that an operator sent it to: it wakes there, if that can take it.
+    prefer TEXT,
     -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
     orb_json TEXT NOT NULL
 );
@@ -225,6 +222,9 @@ CREATE TABLE places (
     -- Since when it was used after its last whole backup, if it was.
     used_ms INTEGER
 );
+-- Orbs whose place an operator chose while the store could not be told: it hears of that later,
+-- whatever it says now.
+CREATE TABLE overruled (orb_id TEXT PRIMARY KEY);
 -- Which hosts have a copy of which stored version of an orb, as they say.
 CREATE TABLE copies (
     orb_id TEXT NOT NULL,
@@ -239,6 +239,17 @@ CREATE TABLE trips (
     agent TEXT NOT NULL,
     version TEXT NOT NULL,
     memory INTEGER NOT NULL
+);
+-- Orbs that an operator sends to an agent (`super::errand`).
+CREATE TABLE errands (
+    orb_id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    ran INTEGER NOT NULL,
+    paused INTEGER NOT NULL,
+    woken INTEGER NOT NULL,
+    lose_processes INTEGER NOT NULL,
+    change_pool INTEGER NOT NULL,
+    began_ms INTEGER NOT NULL
 );
 -- The backups under way.
 CREATE TABLE backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);

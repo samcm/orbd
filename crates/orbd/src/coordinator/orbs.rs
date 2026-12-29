@@ -233,7 +233,7 @@ impl Orbs for OrbsService {
         if r.to_agent.is_empty() {
             return Err(Status::invalid_argument("which agent to move it to?"));
         }
-        ours(&self.live().await?, &r.amp_orb_id)?;
+        ours(&self.live().await?, &r.amp_orb_id, true)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::MoveOrb {
             amp_orb_id,
@@ -250,7 +250,7 @@ impl Orbs for OrbsService {
         request: Request<pb::CancelMoveRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let r = request.into_inner();
-        ours(&self.live().await?, &r.amp_orb_id)?;
+        ours(&self.live().await?, &r.amp_orb_id, true)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::CancelMove {
             amp_orb_id,
@@ -265,15 +265,14 @@ impl Orbs for OrbsService {
         request: Request<pb::RestoreOrbRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let r = request.into_inner();
-        if r.to_agent.is_empty() {
-            return Err(Status::invalid_argument("on which agent?"));
-        }
-        ours(&self.live().await?, &r.orb)?;
+        ours(&self.live().await?, &r.orb, true)?;
         let (orb, _) = self.stored_orb(&r.orb).await?;
         let found = Box::new(self.backups.find(orb).await?);
         self.ask(|reply| Msg::RestoreOrb {
             found,
-            to: crate::model::AgentId::new(r.to_agent),
+            to: Some(r.to_agent)
+                .filter(|a| !a.is_empty())
+                .map(crate::model::AgentId::new),
             though: super::restore::Though {
                 lose_changes: r.lose_changes,
                 old_host_off: r.old_host_off,
@@ -385,8 +384,9 @@ fn amp_id(query: &str) -> Option<String> {
 }
 
 /// Refuses what is only done with orbs on agents if `query` names another.
-fn ours(live: &[Live], query: &str) -> Result<(), Status> {
+fn ours(live: &[Live], query: &str, stored_too: bool) -> Result<(), Status> {
     let found = resolve_exact(live, query);
+    let found = found.filter(|(o, ..)| !(stored_too && o.location.stored().is_some()));
     match found.and_then(|(o, ..)| super::moves::not_ours(o)) {
         Some(why) => Err(Status::failed_precondition(why)),
         None => Ok(()),
@@ -1102,7 +1102,7 @@ impl OrbsService {
         r: pb::CopyRequest,
         delete: bool,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        ours(&self.live().await?, &r.amp_orb_id)?;
+        ours(&self.live().await?, &r.amp_orb_id, false)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::Copy {
             amp_orb_id,

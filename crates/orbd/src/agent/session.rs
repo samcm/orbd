@@ -727,6 +727,8 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
                 for r in &rows {
                     definitions.extend(db::get_orb_definition(c, r.orb_id)?);
                 }
+            }
+            if !rows.is_empty() {
                 copies.extend(db::copies(c, None)?);
             }
             let mut orbs: Vec<_> = rows.iter().map(orb_observation).collect();

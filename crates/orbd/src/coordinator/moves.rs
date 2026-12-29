@@ -127,8 +127,6 @@ pub struct MoveRow {
     pub phase: Phase,
     /// The orb's last command at the commit. None before it, and in rows of older versions.
     pub generation: Option<u64>,
-    /// Nothing comes from the source: the orb is restored from its backup (`super::restore`).
-    pub restore: bool,
     pub created_ms: u64,
 }
 
@@ -188,8 +186,6 @@ pub(super) struct Live {
     /// Why it cannot go on.
     problem: Option<String>,
     reply: Option<MoveReply>,
-    /// It is a restore, of this backup.
-    pub(super) restore: Option<Box<super::restore::Restore>>,
 }
 
 impl Live {
@@ -219,25 +215,7 @@ impl Live {
             error: None,
             problem: None,
             reply,
-            restore: None,
         }
-    }
-
-    /// The same for a restore: `checking` until every agent has said what it has.
-    pub(super) fn restoring(self, r: super::restore::Restore, checking: bool) -> Self {
-        let (total, estimate) = (r.record.disk().used_bytes, r.record.disk().used_bytes);
-        Self {
-            checking,
-            busy: true,
-            total,
-            estimate,
-            restore: Some(Box::new(r)),
-            ..self
-        }
-    }
-
-    pub(super) fn into_reply(self) -> Option<MoveReply> {
-        self.reply
     }
 
     /// A new phase: its first order is due.
@@ -302,7 +280,7 @@ pub(super) fn other_pool(
 ) -> String {
     let pool = |p: &Option<PoolId>| p.as_ref().map_or("unknown".into(), |p| p.to_string());
     format!(
-        "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to move it to \
+        "{to} is in pool {}, and the orb in pool {} {from}. Pass --change-pool to move it to \
          the other pool",
         pool(host),
         pool(source)
@@ -521,7 +499,7 @@ impl Core {
             flags.push(other_pool(
                 to.as_str(),
                 &host.pool,
-                from.as_str(),
+                &format!("on {from}"),
                 &source.pool,
             ));
         }
@@ -740,9 +718,6 @@ impl Core {
 
     pub(super) async fn move_reported(&mut self, from: Location, r: MoveReport) -> Result<()> {
         let live = self.moves.get(&r.id);
-        if live.is_some_and(|l| l.checking && l.restore.is_some()) {
-            return self.restore_answered(from, r).await;
-        }
         if live.is_some_and(|l| l.checking) {
             return match r.step {
                 MoveStepKind::Check => self.checked(r, &from).await,
@@ -1082,13 +1057,9 @@ impl Core {
         };
         crate::crash_point!("coordinator::move::staged");
         let (id, generation) = (m.id, orb.last_issued_generation);
-        let restore = m.restore;
         let moved = self
             .db
-            .call(move |c| match restore {
-                true => super::restore::commit(c, id, generation),
-                false => commit(c, id, generation, memory),
-            })
+            .call(move |c| commit(c, id, generation, memory))
             .await?;
         if !moved {
             let why = "the orb was used, or its target removed, meanwhile";
@@ -1123,10 +1094,6 @@ impl Core {
         }
         self.stray_over(orb.id, &m.target, id);
         metrics::counter!("orbd_moves_total", "result" => "moved").increment(1);
-        let restored = self.moves.get(&id).and_then(|l| l.restore.as_ref());
-        if let Some(said) = restored.map(|r| r.done(name(&m.target))) {
-            self.answer(id, Ok(said));
-        }
         let how = match (
             self.moves.get(&id).map(|l| l.memory),
             asleep_on(&orb.observation.state),
@@ -1274,9 +1241,6 @@ impl Core {
         if live.is_some_and(|l| l.back.is_some()) {
             return Ok(());
         }
-        if m.restore && m.phase == Phase::Aborting {
-            return self.end_restore(m, orb).await;
-        }
         let (at, step) = match m.phase {
             Phase::Fencing | Phase::Copying if recovered => (&m.target, MoveStep::Discard),
             Phase::Fencing | Phase::Copying => return Ok(()),
@@ -1352,9 +1316,6 @@ impl Core {
     /// Asks the orb's agent whether it has the orb, before the source's copy goes. The copy
     /// is the orb itself again if that agent was removed and never sent a command.
     async fn drive_release(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
-        if m.restore {
-            return self.end_move(m.clone()).await; // no copy was set aside for it
-        }
         if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) || self.ordered(orb.id) {
             return Ok(());
         }
@@ -1440,13 +1401,6 @@ impl Core {
     async fn move_host_changed(&mut self, m: &MoveRow, at: &Location) -> Result<()> {
         let live = self.moves.get_mut(&m.id);
         let recovered = live.as_ref().is_none_or(|l| l.recovered);
-        if m.restore && m.phase == Phase::Copying && !recovered {
-            // It goes on without the coordinator's session, and says so when asked again.
-            return match self.load(m.id).await? {
-                Some((m, orb)) if m.target == *at => self.order_restore(&m, &orb),
-                _ => Ok(()),
-            };
-        }
         if matches!(m.phase, Phase::Fencing | Phase::Copying) && !recovered {
             let why = format!("{} disconnected, restarted or is stopping", name(at));
             return self.abort_move(m, &why).await;
@@ -1509,7 +1463,7 @@ impl Core {
             return Ok(()); // never: a row has one from its start, or this process's
         };
         l.bytes = l.bytes.max(bytes);
-        if parts >= l.parts + if m.restore { 1 } else { COPY_PARTS } {
+        if parts >= l.parts + COPY_PARTS {
             (l.parts, l.since) = (parts, Instant::now());
         }
         if m.phase == Phase::Committed && l.phase_since.elapsed() > ANSWER_WITHIN {
@@ -1533,7 +1487,6 @@ impl Core {
         let l = &self.moves[&m.id];
         let limit = match m.phase {
             Phase::Fencing if !l.recovered => FENCE_TIMEOUT,
-            Phase::Copying if m.restore && !l.recovered => super::restore::STALLED,
             Phase::Copying if !l.recovered => COPY_STALLED,
             _ => {
                 if l.due()
@@ -1628,6 +1581,7 @@ impl Core {
                 v.problem = p.clone();
             }
         }
+        self.errand_views(&mut out);
         *self.move_views.lock().unwrap_or_else(|e| e.into_inner()) = out;
         Ok(())
     }
@@ -1757,9 +1711,6 @@ impl Core {
         old_copy: Option<bool>,
         reply: Option<MoveReply>,
     ) -> Result<()> {
-        if m.restore {
-            return self.restore_lost(m, why, reply).await;
-        }
         let host = self.move_host(&m.source, orb);
         if host.removed && old_copy.is_none() {
             return self.row_outdated(m.clone()).await; // nor has the target anything
@@ -2005,14 +1956,6 @@ impl Core {
         let waits_for = match m.phase {
             // Of an earlier process: its target says first that it has nothing.
             Phase::Fencing | Phase::Copying if recovered => &m.target,
-            Phase::Copying if m.restore => {
-                let why = format!(
-                    "the orb is being restored on {} from its last backup; try again when it is \
-                     there",
-                    name(&m.target)
-                );
-                return self.refuse_moving(head, &orb, why).await.map(Some);
-            }
             Phase::Fencing | Phase::Copying => {
                 let what = "cancelling a move of the orb to another host";
                 self.send_progress(head.invocation_id, what.into());
@@ -2097,8 +2040,7 @@ impl Core {
 
 // --- store ---------------------------------------------------------------------------
 
-const COLS: &str = "id, orb_id, source_json, target_json, phase, generation, created_ms, \
-     EXISTS (SELECT 1 FROM restores r WHERE r.move_id = moves.id)";
+const COLS: &str = "id, orb_id, source_json, target_json, phase, generation, created_ms";
 
 fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
     let bad = |i: usize, e: String| {
@@ -2119,7 +2061,6 @@ fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
             .0,
         generation: r.get::<_, Option<i64>>(5)?.map(|g| g as u64),
         created_ms: r.get::<_, i64>(6)? as u64,
-        restore: r.get(7)?,
     })
 }
 
@@ -2161,11 +2102,14 @@ pub fn holding_move(c: &Connection, orb: OrbId) -> Result<Option<MoveRow>> {
 
 /// Where each orb on its way is going (for operators).
 pub fn moving_to(c: &Connection) -> Result<std::collections::HashMap<OrbId, String>> {
-    Ok(all_moves(c)?
-        .into_iter()
-        .filter(|m| m.phase.holds() && m.phase != Phase::Aborting)
-        .map(|m| (m.orb, name(&m.target)))
-        .collect())
+    let mut out = super::errand::going_to(c)?;
+    let moves = all_moves(c)?.into_iter();
+    out.extend(
+        moves
+            .filter(|m| m.phase.holds() && m.phase != Phase::Aborting)
+            .map(|m| (m.orb, name(&m.target))),
+    );
+    Ok(out)
 }
 
 fn insert_move(

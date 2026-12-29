@@ -112,6 +112,9 @@ impl Core {
             self.say_how_far(head, orb.id, &store);
             return Ok(Ok(Step::Waiting));
         }
+        if self.not_woken_there(orb.id, &r).await? {
+            return Ok(Ok(Step::Waiting));
+        }
         let settling = self.pulls.started.elapsed() < SETTLE;
         let s = match store.stored(orb.id, v).await {
             Ok(s) => s,
@@ -123,6 +126,33 @@ impl Core {
             Ok(None) => return Ok(Ok(Step::Waiting)),
             Err(no) => return Ok(Err(also(r, &no.message))),
         };
+        let lost = match (memory, asleep(orb), s.record.synced) {
+            (false, true, true) => {
+                ". No agent is there that can restore its memory: it boots from its disk"
+            }
+            (false, true, false) => {
+                ". No agent is there that can restore its memory: it boots from its disk, which \
+                 may lack what was written last"
+            }
+            _ => "",
+        };
+        self.send_progress(
+            head.invocation_id,
+            format!("{} fetches the orb from the store{lost}", name(&to)),
+        );
+        self.begin_trip(orb, v, to, memory, &r.message).await?;
+        Ok(Ok(Step::Waiting))
+    }
+
+    /// `to` is to fetch `orb` as `v`, with its memory if it has any.
+    async fn begin_trip(
+        &mut self,
+        orb: &OrbRecord,
+        v: &OrbVersion,
+        to: Location,
+        memory: bool,
+        reason: &str,
+    ) -> Result<()> {
         let t = Trip {
             id: MoveId::generate(),
             at: to.clone(),
@@ -145,21 +175,102 @@ impl Core {
             })
             .await?;
         crate::crash_point!("coordinator::pull::begun");
-        tracing::info!(orb = %orb.id, amp_orb_id = %head.amp_orb_id, to = %name(&to), memory, reason = %r.message, "an agent fetches an orb from the store");
+        tracing::info!(orb = %orb.id, amp_orb_id = %orb.identity.amp_orb_id, to = %name(&to), memory, %reason, "an agent fetches an orb from the store");
         metrics::counter!("orbd_pulls_total").increment(1);
-        let lost = match (memory, asleep(orb)) {
-            (false, true) => {
-                ". No agent is there that can restore its memory: it boots from its disk"
-            }
-            _ => "",
-        };
-        self.send_progress(
-            head.invocation_id,
-            format!("{} fetches the orb from the store{lost}", name(&to)),
-        );
         self.pulls.trips.insert(orb.id, t);
-        self.order_trip(orb).await?;
-        Ok(Ok(Step::Waiting))
+        self.order_trip(orb).await
+    }
+
+    /// `to`, which an operator named, is to fetch `orb`; `lose_processes`: also if it cannot
+    /// restore the memory.
+    pub(super) async fn fetch_to(
+        &mut self,
+        orb: &OrbRecord,
+        to: &Location,
+        lose_processes: bool,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        let away = |m: String| Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+        let (Some(v), Some(store)) = (orb.location.stored(), self.backups.clone()) else {
+            return away("it is not in the store".into());
+        };
+        let its = name(to);
+        match self.latest(orb, v).await? {
+            Latest::Yes => {}
+            Latest::Asked => return Ok(Ok(())), // tried again
+            Latest::No(r) => return Ok(Err(r)),
+        }
+        let s = match store.stored(orb.id, v).await {
+            Ok(s) => s,
+            Err(_) if self.pulls.started.elapsed() < SETTLE => return Ok(Ok(())),
+            Err(e) => return away(format!("{e:#}")),
+        };
+        let host = self.move_host(to, orb);
+        if !host.connected && self.pulls.started.elapsed() < SETTLE {
+            return Ok(Ok(()));
+        }
+        let Some(can) = host.store.filter(|h| h.needs == s.record.needs) else {
+            return away(format!("{its} is not there, or does not run such orbs now"));
+        };
+        let memory = s.memory.as_ref().is_some_and(|m| m.needs == can.memory);
+        if s.memory.is_some() && !memory && !lose_processes {
+            return away(format!("{its} cannot restore its memory"));
+        }
+        if asleep(orb) && !memory && !s.record.synced {
+            return away(format!(
+                "its memory may hold files that its disk lacks, and {its} cannot restore it: let \
+                 it wake and sleep again first"
+            ));
+        }
+        let bytes = s.bytes(memory);
+        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool);
+        if let Err(r) = room.await? {
+            return Ok(Err(r));
+        }
+        let v = v.clone();
+        self.begin_trip(orb, &v, to.clone(), memory, "an operator moves it")
+            .await?;
+        Ok(Ok(()))
+    }
+
+    /// Whether a host is fetching it.
+    pub(super) fn fetches(&self, orb: OrbId) -> bool {
+        self.pulls.trips.contains_key(&orb)
+    }
+
+    /// Why `at` could not fetch it as `v`, if it tried `since` then.
+    pub(super) fn could_not_fetch(
+        &self,
+        orb: OrbId,
+        v: &OrbVersion,
+        at: &Location,
+        since: Instant,
+    ) -> Option<String> {
+        let mut all = self.pulls.failed.get(&orb)?.iter();
+        let f = all.find(|f| f.at == *at && f.when > since && f.version == *v)?;
+        Some(f.why.clone())
+    }
+
+    /// The one of `hosts` with the most room for `orb`, of which it has to write `bytes`.
+    pub(super) async fn room_to_fetch(
+        &self,
+        orb: &OrbRecord,
+        hosts: Vec<Location>,
+        disk_bytes: u64,
+        pool: Option<PoolId>,
+    ) -> Result<std::result::Result<Location, Refusal>> {
+        let only = Only { hosts, disk_bytes };
+        let offering = Offering {
+            id: orb.offering_id.clone(),
+            amp_endpoint: orb.identity.amp_endpoint.clone(),
+            backend_id: orb.location.backend_id().clone(),
+            pool: pool.unwrap_or_default(),
+            spec: orb.spec.template.clone(),
+            spill_to: Vec::new(),
+        };
+        let placed = self
+            .place_new(&offering, None, &mut Default::default(), &[], Some(&only))
+            .await?;
+        Ok(placed.map(|(c, ..)| c.location))
     }
 
     fn say_how_far(&mut self, head: &Req, orb: OrbId, store: &Handle) {
@@ -275,25 +386,28 @@ impl Core {
             }
             return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
         }
-        let only = Only {
-            hosts: match memory {
-                true => able,
-                false => there.into_iter().map(|(at, _)| at.clone()).collect(),
-            },
-            disk_bytes: s.bytes(memory),
+        let hosts = match memory {
+            true => able,
+            false => there.iter().map(|(at, _)| at.clone()).collect(),
         };
-        let offering = Offering {
-            id: orb.offering_id.clone(),
-            amp_endpoint: orb.identity.amp_endpoint.clone(),
-            backend_id: orb.location.backend_id().clone(),
-            pool: pool.unwrap_or_default(),
-            spec: template.clone(),
-            spill_to: Vec::new(),
-        };
+        // Whether others are there, which would lose its programs.
+        let others = memory && there.len() > hosts.len();
         let placed = self
-            .place_new(&offering, None, &mut Default::default(), &[], Some(&only))
+            .room_to_fetch(orb, hosts, s.bytes(memory), pool)
             .await?;
-        Ok(placed.map(|(c, ..)| Some((c.location, memory))))
+        Ok(placed.map(|at| Some((at, memory))).map_err(|mut r| {
+            if memory {
+                r.message += ". Only these can restore its memory: pause something there";
+            }
+            if others {
+                r.message += &format!(
+                    ", or wake it elsewhere without its programs: `orbd orb move {} --to <agent> \
+                     --lose-processes`",
+                    orb.identity.amp_orb_id
+                );
+            }
+            r
+        }))
     }
 
     /// Tells the host of the orb's trip to fetch it: at first, and until it says that it has it,
@@ -461,6 +575,43 @@ impl Core {
         trips
             .filter(|(orb, t)| t.at == *at && Some(**orb) != but)
             .fold(Resources::default(), |sum, (_, t)| plus(sum, t.needs))
+    }
+}
+
+/// Whether an orb may start from the version that this database has for its last.
+pub(super) enum Latest {
+    Yes,
+    /// The store has yet to say.
+    Asked,
+    No(Refusal),
+}
+
+impl Core {
+    /// Every start of an orb in the store asks this first. This database may be an old one that
+    /// was put back, or the orb used by another coordinator; what the store has tells. While the
+    /// store is away for longer than a moment, nothing does, and the database is believed: else no
+    /// orb could wake then.
+    pub(super) async fn latest(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Latest> {
+        let Some(store) = &self.backups else {
+            return Ok(Latest::Yes);
+        };
+        if !store.is_ready() {
+            return Ok(match self.pulls.started.elapsed() < SETTLE {
+                true => Latest::Asked,
+                false => Latest::Yes,
+            });
+        }
+        Ok(match store.later(orb.id, v).await? {
+            None => Latest::Yes,
+            Some(why) => Latest::No(refuse(
+                FailureCode::BackendUnavailable,
+                format!(
+                    "this coordinator knows an older state of the orb than the store, which has \
+                     {why}. `orbd orb restore {}` says what would be lost, and brings it back",
+                    orb.identity.amp_orb_id
+                ),
+            )),
+        })
     }
 }
 

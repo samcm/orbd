@@ -5,6 +5,7 @@
 
 use super::db::Db;
 use super::logs::{self, LogStore};
+use super::pull::Latest;
 use super::store::{self, Applied, CreatePlan, DeleteLeft, End};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
@@ -75,6 +76,12 @@ pub enum Msg {
         job: OperatorJob,
         tx: EventTx,
     },
+    /// The agents said what they have of an orb that is to be restored.
+    RestoreVetted(
+        Box<super::restore::Restore>,
+        Vec<super::restore::Said>,
+        Option<crate::backend::fleet::backup::Said>,
+    ),
     /// `orbd orb move`: moves a stopped orb to another agent (see `super::moves`).
     MoveOrb {
         amp_orb_id: AmpOrbId,
@@ -92,7 +99,7 @@ pub enum Msg {
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
         found: Box<crate::backend::fleet::backup::Found>,
-        to: AgentId,
+        to: Option<AgentId>,
         though: super::restore::Though,
         reply: super::moves::MoveReply,
     },
@@ -154,6 +161,7 @@ pub struct Core {
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     pub(super) copy_orders: super::stored::CopyOrders,
     pub(super) pulls: super::pull::Pulls,
+    pub(super) errands: HashMap<OrbId, super::errand::Errand>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
     /// Of orbs that were not known here: the peer of the move that an agent has them in. It says
@@ -275,6 +283,7 @@ impl Core {
             strays: HashMap::new(),
             copy_orders: HashMap::new(),
             pulls: Default::default(),
+            errands: HashMap::new(),
             unknown_orbs: HashMap::new(),
             aside: HashMap::new(),
             listed: HashSet::new(),
@@ -319,6 +328,7 @@ impl Core {
         }
         self.recover_moves().await?;
         self.recover_trips().await?;
+        self.recover_errands().await?;
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
             self.evaluate(&ep, &orb).await;
         }
@@ -431,7 +441,25 @@ impl Core {
                 change_pool,
                 reply,
             } => {
-                let start = self.start_move(amp_orb_id, to, lose_processes, change_pool, reply);
+                let stores = self.backups.as_ref().is_some_and(|b| b.is_configured());
+                let start = async {
+                    if !stores {
+                        let start =
+                            self.start_move(amp_orb_id, to, lose_processes, change_pool, reply);
+                        return start.await;
+                    }
+                    match self.orb_named(&amp_orb_id).await? {
+                        Ok(orb) => {
+                            let start =
+                                self.start_errand(orb, to, lose_processes, change_pool, reply);
+                            start.await
+                        }
+                        Err(status) => {
+                            let _ = reply.send(Err(status));
+                            Ok(())
+                        }
+                    }
+                };
                 // An error drops `reply`, which its caller sees.
                 if let Err(err) = start.await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
@@ -448,12 +476,24 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
             }
+            Msg::RestoreVetted(r, said, told) => {
+                if let Err(err) = self.restore(*r, said, told).await {
+                    tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
+                }
+            }
             Msg::CancelMove {
                 amp_orb_id,
                 old_copy,
                 reply,
             } => {
                 let r = match self.orb_named(&amp_orb_id).await {
+                    Ok(Ok(orb)) if self.errands.contains_key(&orb.id) => {
+                        let end = self.end_errand(orb.id, Err("it was cancelled".into()));
+                        let r = end.await;
+                        let m = format!("the move of {amp_orb_id} is over: it stays where it is");
+                        let _ = reply.send(Ok(m));
+                        r
+                    }
                     Ok(Ok(orb)) => self.cancel_move(orb, old_copy, reply).await,
                     Ok(Err(status)) => {
                         let _ = reply.send(Err(status));
@@ -856,6 +896,11 @@ impl Core {
             );
             return self.finish_plain(head, Status::Succeeded, &msg).await;
         }
+        if let Some(o) = &orb
+            && let Some(step) = self.job_on_errand(head, o).await?
+        {
+            return Ok(step);
+        }
         let state = orb.as_ref().map(|o| &o.observation.state);
         let stopped = |s: &OrbState| {
             matches!(
@@ -946,6 +991,17 @@ impl Core {
         {
             let r = refuse(FailureCode::BackendUnavailable, why);
             return self.finish_refused(head, None, r).await;
+        }
+
+        if head.action.starts()
+            && let Some(o) = &orb
+            && let Some(v) = o.location.stored()
+        {
+            match self.latest(o, v).await? {
+                Latest::Yes => {}
+                Latest::Asked => return Ok(Step::Waiting),
+                Latest::No(r) => return self.finish_refused(head, Some(o), r).await,
+            }
         }
 
         // An existing orb keeps the offering it was created as, whatever the job names
@@ -2773,6 +2829,7 @@ impl Core {
         self.tick_moves().await;
         self.tick_copies().await?;
         self.tick_trips().await?;
+        self.tick_errands().await?;
 
         // 5. Housekeeping and metrics.
         if self.ticks.is_multiple_of(600) {
@@ -3007,7 +3064,7 @@ impl Core {
     /// Queues a pause or delete request for `orb`, and only for this incarnation of it
     /// ([`store::by_operator`]), and starts it if the orb is free. With `tx`, the caller
     /// follows it like a dispatch.
-    async fn queue_job(
+    pub(super) async fn queue_job(
         &mut self,
         orb: &OrbRecord,
         action: ReqAction,
@@ -3039,11 +3096,7 @@ impl Core {
         if let Some(tx) = tx {
             self.subs.insert(inv, tx);
         }
-        self.evaluate(
-            orb.identity.amp_endpoint.as_str(),
-            orb.identity.amp_orb_id.as_str(),
-        )
-        .await;
+        self.evaluate_orb(orb).await;
         Ok(())
     }
 }

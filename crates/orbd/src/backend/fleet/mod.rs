@@ -1286,18 +1286,11 @@ impl ComputeBackend for FleetBackend {
     }
 
     fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
-        let restore = self.inner.backups.as_ref().map(|b| b.restore_progress(id));
-        self.inner
-            .transfers
-            .progress(id)
-            .unwrap_or((0, restore.unwrap_or_default()))
+        self.inner.transfers.progress(id).unwrap_or_default()
     }
 
     fn close_transfer(&self, id: crate::model::MoveId) {
         self.inner.transfers.close(id);
-        if let Some(b) = &self.inner.backups {
-            b.restore_over(id);
-        }
     }
 
     fn wake_releases(

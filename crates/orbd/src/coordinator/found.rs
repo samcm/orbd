@@ -58,6 +58,9 @@ fn doubt(k: Option<&Known>, at: &Location, u: &Unknown) -> Option<String> {
             _ => Some("the backup store has another state of the orb".into()),
         };
     }
+    if k.stored.is_some() && u.generation > k.generation {
+        return None; // it was started there from the store, which has yet to hear of it
+    }
     if k.home != name(at) {
         return Some(match &*k.home {
             "" if k.stored.is_some() => "an operator had the orb restored after that".into(),
@@ -221,7 +224,9 @@ impl Core {
                 if *orb.observation.state.last_known() == StableOrbState::Running {
                     store::reserve_running(&tx, orb.id, need)?;
                 }
-                backup::used_elsewhere(&tx, orb.id, said, now)?;
+                if copy.is_none() {
+                    backup::used_elsewhere(&tx, orb.id, said, now)?;
+                }
                 tx.commit()?;
                 Ok(Ok(()))
             })
@@ -319,7 +324,7 @@ impl Core {
             };
             return no(reply, why);
         };
-        match said {
+        match &said {
             // The store hears of it first, and then this is asked again.
             None => {
                 let (amp_orb_id, agent) = (amp.clone(), agent.clone());
@@ -333,10 +338,14 @@ impl Core {
                 });
                 return Ok(());
             }
-            Some(Err(why)) if !force => return no(reply, why + SAID_LATER),
+            Some(Err(why)) if !force => return no(reply, why.clone() + SAID_LATER),
             Some(_) => {}
         }
+        let (id, told) = (orb.id, matches!(said, Some(Ok(_))));
         let taken = self.take_over(&at, orb).await?;
+        if !told && taken.is_ok() {
+            self.db.call(move |c| backup::overrule(c, id)).await?;
+        }
         let taken = taken.map(|()| format!("{amp} is on {agent}: taken over from there"));
         let _ = reply.send(taken.map_err(GrpcStatus::failed_precondition));
         Ok(())

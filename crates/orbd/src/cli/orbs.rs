@@ -1170,7 +1170,9 @@ pub async fn move_to(
             .await
             .ok()
             .and_then(|r| r.into_inner().orb);
-        if let Some(o) = there.filter(|o| !o.wake_blockers.is_empty()) {
+        if there.as_ref().is_some_and(|o| o.state == "running") {
+            // It went there as it ran.
+        } else if let Some(o) = there.filter(|o| !o.wake_blockers.is_empty()) {
             let why: Vec<_> = o.wake_blockers.iter().map(|b| b.message.as_str()).collect();
             message += &format!(". It could not wake there now: {}", why.join("; "));
         } else {
@@ -1183,14 +1185,14 @@ pub async fn move_to(
 pub async fn restore(
     socket: &Path,
     orb: &str,
-    to: &str,
+    to: Option<String>,
     [lose_changes, old_host_off, deleted, change_pool]: [bool; 4],
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
     let ask = client.restore_orb(pb::RestoreOrbRequest {
         orb: orb.to_owned(),
-        to_agent: to.to_owned(),
+        to_agent: to.unwrap_or_default(),
         lose_changes,
         old_host_off,
         deleted,

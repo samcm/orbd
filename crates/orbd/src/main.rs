@@ -229,9 +229,11 @@ enum OrbCommand {
     /// until it is there. Its memory checkpoint moves too if the other agent can restore
     /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
     /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
-    /// agents of one architecture; pause a running one first. A job from Amp for the orb
-    /// cancels a move that is still copying: the orb then wakes where it was. The move
-    /// goes on if this command is interrupted.
+    /// agents of one architecture. The move goes on if this command is interrupted.
+    ///
+    /// With a store configured (`backup:`), the orb goes through that, also one that runs: it
+    /// is put to sleep, stored, fetched, and woken on the other agent. Without one, pause a
+    /// running orb first; a job from Amp cancels a move that is still copying.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Move {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
@@ -259,18 +261,19 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Bring an orb back from its last backup, on another agent than the one it was on, and
-    /// wait until it is there. For an orb whose agent is lost: its disk is as it was when the
-    /// orb last went to rest before the backup, and its processes are gone. Refused while an
-    /// agent has the orb, or the orb's own one may: one that is away must be off, and be
-    /// removed with `orbd agent remove --force` first.
+    /// Bring an orb back as the store last got it. For an orb that ran on an agent that is lost,
+    /// or that this coordinator does not know: it is as it was when it last went to rest before
+    /// that. Its next spawn wakes it. Refused while an agent has the orb, or the orb's own one
+    /// may: one that is away must be off, and be removed with `orbd agent remove --force`
+    /// first. Not needed for an orb that slept in the store: that wakes elsewhere by itself.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Restore {
         /// Amp orb id (`amp-<thread id>`), thread id (`T-<uuid>`) or internal id, exactly.
         orb: String,
-        /// The agent to restore it on (`orbd agent list`).
+        /// The agent that is to fetch it at once. Without it, its next spawn wakes it where there
+        /// is room.
         #[arg(long, value_name = "AGENT")]
-        to: String,
+        to: Option<String>,
         /// Though the orb was used after its last backup, or that is not known: what it did
         /// since is lost. The refusal without it says from when both are.
         #[arg(long)]
@@ -283,7 +286,7 @@ enum OrbCommand {
         #[arg(long)]
         deleted: bool,
         /// Also to an agent of another pool, which the orb then belongs to.
-        #[arg(long)]
+        #[arg(long, requires = "to")]
         change_pool: bool,
         #[command(flatten)]
         op: OperatorArgs,
@@ -800,7 +803,7 @@ fn main() -> anyhow::Result<()> {
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
             let though = [lose_changes, old_host_off, deleted, change_pool];
-            orbd::cli::orbs::restore(&socket, &orb, &to, though, op.json).await
+            orbd::cli::orbs::restore(&socket, &orb, to, though, op.json).await
         }),
         Command::Orb(OrbCommand::Backups { use_bucket, op }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;

@@ -941,6 +941,23 @@ pub fn meant_for_another(by: Option<&str>, orb: OrbId) -> bool {
         .is_some_and(|id| id.strip_suffix(GIVING_UP).unwrap_or(id) != orb.to_string())
 }
 
+/// How many jobs `by` are not over.
+pub fn jobs_by(c: &Connection, by: &str) -> Result<u64> {
+    let sql = "SELECT COUNT(*) FROM requests WHERE fingerprint = ?1 AND status <> 'finished'";
+    Ok(c.query_row(sql, [by], |r| u(r, 0))?)
+}
+
+/// How the last one ended that is over.
+pub fn last_result_by(c: &Connection, by: &str) -> Result<Option<String>> {
+    let sql = "SELECT result_json FROM requests WHERE fingerprint = ?1 AND status = 'finished'
+               ORDER BY seq DESC LIMIT 1";
+    let json: Option<Option<String>> = c.query_row(sql, [by], |r| r.get(0)).optional()?;
+    let Some(json) = json.flatten() else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str::<StoredResult>(&json)?.message))
+}
+
 /// What may be done about an orb whose delete failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteLeft {

@@ -19,15 +19,18 @@
 //!   store holds. After a move the orb is stored in full once.
 //! * What is found missing or damaged is stored again by the next backup ([`check`]).
 //! * One coordinator writes to a bucket ([`owner`]).
-//! * Where an orb is now, or that it was deleted, and whether it was used after its backup, is
-//!   one statement in the store ([`Place`]), numbered with the orb's records: the newest of all
-//!   these counts, and says on which agent the orb is. It is made anew, not changed. No use,
-//!   move or delete of an orb waits for it, and it follows within seconds of them once the store
-//!   is there: until then a new coordinator looks for the orb where it is no more, and asks (a
-//!   host that has yet to give up what it moved away says so itself). So
-//!   that nothing is said of a use does not mean that there was none.
-//! * Where an older copy of the orb may be left on an agent, the statement comes first: a
-//!   restore gets nothing, and `orbd orb locate` without `--force` changes nothing, before the store says where
+//! * Where an orb is now (on which agent, in the store as which version, or deleted), and whether
+//!   it was used after that version, is one statement in the store ([`Place`]), numbered with the
+//!   orb's records: the newest of all these counts, and a whole record says that the orb is in the
+//!   store as that. It is made anew, not changed. No use, move or delete of an orb waits for it, and
+//!   it follows within seconds of them once the store is there: until then a new coordinator looks
+//!   for the orb where it is no more, and asks. So that nothing is said of a use does not mean
+//!   that there was none.
+//! * A statement has the number of the orb's last command. A database that knows of no such
+//!   command is an old one: it neither overrides the statement ([`unsaid`]) nor starts the orb from
+//!   an earlier version ([`Handle::later`]).
+//! * Where an older copy of the orb may be left on an agent, the statement comes first: `orbd orb
+//!   restore`, and `orbd orb locate` without `--force`, change nothing before the store says where
 //!   the orb will be. If nothing comes of it, the next one says where it still is.
 //! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
 //!   longest first.
@@ -263,11 +266,16 @@ struct Place {
 /// A whole backup, and what became of the orb since, as far as the store says.
 pub struct Found {
     pub record: Record,
-    pub access: StoreAccess,
     pub used_ms: Option<u64>,
     pub deleted_ms: Option<u64>,
     /// There is a later record, which cannot be read.
     pub later_unreadable: bool,
+    /// The orb's last command by then: later ones are uses after it.
+    pub counts_from: u64,
+    /// The agent that the orb went to after that, which this database does not know of.
+    pub on: Option<String>,
+    /// The memory it slept with is there too, and this coordinator has its key.
+    pub memory: bool,
 }
 
 /// An orb in the store, for a host that is to have a copy.
@@ -358,7 +366,7 @@ struct Now {
     failed: HashMap<OrbId, Backoff>,
     /// Records that cannot be read.
     unreadable: Vec<String>,
-    /// Requests signed for each restore under way.
+    /// Requests signed for each trip under way.
     restores: HashMap<MoveId, u64>,
     checks: HashMap<String, check::Check>,
     /// Of these orbs the store says where they will be ([`Told`]): how often.
@@ -375,6 +383,8 @@ struct Now {
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
+    /// Orbs that are stored before any other, as soon as they are at rest.
+    hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
     trips: HashMap<MoveId, Arc<HashSet<String>>>,
 }
@@ -412,6 +422,9 @@ pub struct Row {
     /// As the store has it: see [`Found`].
     pub used_ms: Option<u64>,
     pub deleted_ms: Option<u64>,
+    /// An operator had it restored: the number of the statement that says so, and the orb's last
+    /// command by then. What was before that does not count.
+    again: Option<(u64, u64)>,
     /// When something of it was found missing or damaged.
     pub damaged_ms: Option<u64>,
     /// When all of it was last read and found right.
@@ -419,6 +432,10 @@ pub struct Row {
 }
 
 impl Row {
+    /// Commands of the orb after this one are uses after it.
+    fn counts_from(&self) -> u64 {
+        self.again.map_or(0, |(_, g)| g).max(self.generation)
+    }
     /// Whether `orb` is this, and nothing more. The store may know of a use that this
     /// coordinator, on an old database, does not.
     pub fn is_current(&self, orb: &OrbRecord) -> bool {
@@ -431,7 +448,10 @@ impl Row {
 const ROW: &str = "name, orb_id, amp_orb_id, agent, generation, rest_ms, used_bytes, used_ms, \
      (SELECT p.at_ms FROM places p WHERE p.orb_id = backups.orb_id AND p.seq > backups.seq \
          AND p.agent IS NULL AND p.version IS NULL), \
-     damaged_ms, checked_ms, version";
+     damaged_ms, checked_ms, version, \
+     (SELECT p.seq FROM places p WHERE p.orb_id = backups.orb_id AND p.version = backups.version), \
+     (SELECT p.generation FROM places p \
+         WHERE p.orb_id = backups.orb_id AND p.version = backups.version)";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
@@ -452,6 +472,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         damaged_ms: when(9)?,
         checked_ms: when(10)?,
         version: OrbVersion(r.get::<_, Option<String>>(11)?.unwrap_or_default()),
+        again: when(12)?.zip(when(13)?),
     })
 }
 
@@ -487,16 +508,6 @@ fn last_record(
     }
 }
 
-/// `at` has restored `orb` from the backup with this manifest (JSON), and so has checked it.
-pub(crate) fn restored(c: &Connection, orb: OrbId, manifest: &str, at: &Location) -> Result<()> {
-    let m: Ref = serde_json::from_str(manifest)?;
-    c.execute(
-        "UPDATE backups SET restored_on = ?3 WHERE orb_id = ?1 AND name LIKE '%-' || ?2 || '-full'",
-        params![orb.to_string(), hex::encode(m.id), host(at)],
-    )?;
-    Ok(())
-}
-
 /// What the store's last word on an orb is.
 pub(crate) struct Known {
     pub orb: OrbRecord,
@@ -507,6 +518,8 @@ pub(crate) struct Known {
     pub home: String,
     /// As which version it is in the store, if that is where it was last.
     pub stored: Option<OrbVersion>,
+    /// The orb's last command by then.
+    pub generation: u64,
     /// It was used after this command.
     pub used_after: Option<u64>,
 }
@@ -518,7 +531,7 @@ pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId
         "SELECT b.orb_json, b.rest_ms,
             p.seq IS NOT NULL AND p.agent IS NULL AND p.version IS NULL,
             iif(p.seq IS NULL, b.agent, coalesce(p.agent, '')),
-            iif(p.seq IS NULL, b.version, p.version),
+            iif(p.seq IS NULL, b.version, p.version), coalesce(p.generation, b.generation),
             (SELECT max(w.generation) FROM backups w
              WHERE w.orb_id = b.orb_id AND w.used_ms IS NOT NULL)
          FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id AND p.seq > b.seq
@@ -527,13 +540,14 @@ pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId
          ORDER BY b.seq",
     )?;
     let rows = st.query_map([amp], |r| {
-        let used: Option<i64> = r.get(5)?;
+        let used: Option<i64> = r.get(6)?;
         let known = |orb| Known {
             orb,
             rest_ms: r.get::<_, i64>(1).unwrap_or_default() as u64,
             deleted: r.get(2).unwrap_or_default(),
             home: r.get(3).unwrap_or_default(),
             stored: r.get(4).ok().flatten().map(OrbVersion),
+            generation: r.get::<_, i64>(5).unwrap_or_default() as u64,
             used_after: used.map(|n| n as u64),
         };
         Ok(serde_json::from_str(&r.get::<_, String>(0)?).map(known))
@@ -714,26 +728,37 @@ fn parse_name(name: &str) -> Option<(&str, u64, Kind)> {
 struct Word {
     at: At,
     generation: u64,
-    used: bool,
+    at_ms: u64,
+    used_ms: Option<u64>,
+    /// This database has a command of the orb from then, or a later one: it is not an old one.
+    known: bool,
 }
 
-/// What the newest statement says of each orb, or its newest record: whole, it is what the orb is.
-fn words(c: &Connection) -> Result<Vec<(OrbId, Word)>> {
+/// What the newest statement says of each orb (or only of `orb`), or its newest record: whole, it
+/// is what the orb is.
+fn words(c: &Connection, orb: Option<OrbId>) -> Result<HashMap<OrbId, Word>> {
     let mut st = c.prepare_cached(
-        "SELECT b.orb_id, p.seq > max(b.seq), b.agent, b.version, b.generation,
-            p.agent, p.version, p.generation, p.used_ms IS NOT NULL
-         FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id GROUP BY b.orb_id",
+        "SELECT b.orb_id, p.seq > max(b.seq), b.agent, b.version, b.generation, b.rest_ms,
+            p.agent, p.version, p.generation, p.at_ms, p.used_ms
+         FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id
+         WHERE ?1 IS NULL OR b.orb_id = ?1 GROUP BY b.orb_id",
     )?;
-    let rows = st.query_map([], |r| {
+    let mut known =
+        c.prepare_cached("SELECT 1 FROM commands WHERE orb_id = ?1 AND generation >= ?2")?;
+    let rows = st.query_map([orb.map(|o| o.to_string())], |r| {
         let said = r.get::<_, Option<bool>>(1)?.unwrap_or_default();
-        let at = if said { 5 } else { 2 };
+        let at = if said { 6 } else { 2 };
         let (agent, version): (Option<String>, Option<String>) = (r.get(at)?, r.get(at + 1)?);
+        let (orb, generation): (String, i64) = (r.get(0)?, r.get(at + 2)?);
+        let used: Option<i64> = r.get(10)?;
         let word = Word {
             at: At::columns(agent.filter(|_| said || version.is_none()), version),
-            generation: r.get::<_, i64>(at + 2)? as u64,
-            used: said && r.get(8)?,
+            generation: generation as u64,
+            at_ms: r.get::<_, i64>(at + 3)? as u64,
+            used_ms: used.filter(|_| said).map(|t| t as u64),
+            known: known.exists(params![orb, generation])?,
         };
-        Ok((r.get::<_, String>(0)?, word))
+        Ok((orb, word))
     })?;
     rows.map(|r| {
         let (id, word) = r?;
@@ -744,16 +769,10 @@ fn words(c: &Connection) -> Result<Vec<(OrbId, Word)>> {
 
 /// Since when `orb` was used after `whole`, its last whole backup, if it has one and was.
 fn used_after(c: &Connection, orb: OrbId, whole: Option<&Row>) -> Result<Option<u64>> {
-    let Some(row) = whole.filter(|r| r.used_ms.is_none()) else {
-        return Ok(whole.and_then(|r| r.used_ms));
-    };
-    // Or after it was made to count again.
-    let again = "SELECT generation FROM places WHERE orb_id = ?1 AND version = ?2";
-    let again: Option<i64> = c
-        .query_row(again, params![orb.to_string(), row.version.0], |r| r.get(0))
-        .optional()?;
-    let last = again.map_or(0, |g| g as u64).max(row.generation);
-    store::used_since(c, orb, last)
+    match whole {
+        Some(r) if r.used_ms.is_none() => store::used_since(c, orb, r.counts_from()),
+        row => Ok(row.and_then(|r| r.used_ms)),
+    }
 }
 
 /// What the store does not say yet of an orb that it has records of.
@@ -773,30 +792,29 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
          UNION SELECT 1 FROM commands WHERE orb_id = ?1 AND status IN ('pending', 'unknown')
             AND json_extract(action_json, '$.kind') IN ('spawn', 'resume') AND created_ms > ?2",
     )?;
+    let mut overruled = c.prepare_cached("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
     let now = unix_ms_now();
     let before = now.saturating_sub(MARK_AFTER.as_millis() as u64) as i64;
     let whole = last_backups(c)?;
     let mut out = Vec::new();
-    for (id, last) in words(c)? {
+    for (id, last) in words(c, None)? {
         let Some(orb) = store::get_orb(c, id)? else {
             continue;
         };
+        let at = At::of(&orb);
+        let ours = match at {
+            At::Deleted => orb.last_issued_generation >= last.generation,
+            _ => last.known,
+        };
         // The store knows of something later than this database, or a host may still refuse a
         // start that is new.
-        if orb.last_issued_generation < last.generation
+        if !ours && !overruled.exists([id.to_string()])?
             || busy.exists(params![id.to_string(), before])?
         {
             continue;
         }
-        let at = At::of(&orb);
         let elsewhere = last.at != at;
-        if elsewhere
-            && matches!((&last.at, &at), (At::Store(_), At::Store(_)))
-            && orb.last_issued_generation == last.generation
-        {
-            continue; // an operator chose, and this database does not know it
-        }
-        let used = matches!(at, At::Agent(_)) && !last.used;
+        let used = matches!(at, At::Agent(_)) && last.used_ms.is_none();
         if elsewhere || (used && used_after(c, id, whole.get(&id))?.is_some()) {
             out.push(Unsaid {
                 orb: id,
@@ -813,6 +831,37 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
     Ok(out)
 }
 
+/// An operator chose where `orb` is, and the store could not be told: it is to hear of that
+/// later, whatever it says now.
+pub(crate) fn overrule(c: &Connection, orb: OrbId) -> Result<()> {
+    let sql = "INSERT OR IGNORE INTO overruled(orb_id) VALUES (?1)";
+    c.execute(sql, [orb.to_string()])?;
+    Ok(())
+}
+
+/// What the store says of `orb` that is later than its version `v`, which this database takes for
+/// the last.
+fn later_than(c: &mut Connection, orb: OrbId, v: &OrbVersion) -> Result<Option<String>> {
+    let Some(word) = words(c, Some(orb))?.remove(&orb) else {
+        return Ok(None); // lost there: a host with a copy stores it again
+    };
+    let ago = |ms| format!("{} ago", crate::cli::age(unix_ms_now().saturating_sub(ms)));
+    if word.at == At::Store(v.clone()) {
+        let last = last_backups(c)?.remove(&orb).and_then(|r| r.used_ms);
+        return Ok(last.map(|t| format!("that it was used after that, {}", ago(t))));
+    }
+    if word.known {
+        return Ok(None); // a host refused the start, and the store hears of it soon
+    }
+    Ok(Some(match (word.at, word.used_ms) {
+        (At::Agent(a), _) if a.is_empty() => "something later that cannot be read".into(),
+        (At::Agent(a), Some(t)) => format!("that it was used on {a} after that, {}", ago(t)),
+        (At::Agent(a), None) => format!("that it went to {a} after that, {}", ago(word.at_ms)),
+        (At::Store(_), _) => format!("another state of it, from {}", ago(word.at_ms)),
+        (At::Deleted, _) => format!("that it was deleted {}", ago(word.at_ms)),
+    }))
+}
+
 /// A host refused to start `orb`, which is in the store as `v`: that was no use.
 pub(crate) fn not_used(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<()> {
     c.execute(
@@ -826,13 +875,15 @@ fn seq_of(name: &str) -> Option<u64> {
     parse_name(name).map(|p| p.1)
 }
 
-/// The orbs with a record here, and from when the last one is.
-fn recorded(c: &Connection) -> Result<Vec<(OrbId, u64)>> {
-    let mut st = c.prepare("SELECT orb_id, max(rest_ms) FROM backups GROUP BY orb_id")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+/// The orbs with a record here, from when the last one is, and the orb's last command by then.
+fn recorded(c: &Connection) -> Result<Vec<(OrbId, u64, u64)>> {
+    let mut st =
+        c.prepare("SELECT orb_id, max(rest_ms), max(generation) FROM backups GROUP BY orb_id")?;
+    let n = |r: &rusqlite::Row, i| r.get::<_, i64>(i).map(|n| n as u64);
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, n(r, 1)?, n(r, 2)?)))?;
     rows.map(|r| {
-        let (id, ms) = r?;
-        Ok((OrbId::parse(&id)?, ms as u64))
+        let (id, ms, generation) = r?;
+        Ok((OrbId::parse(&id)?, ms, generation))
     })
     .collect()
 }
@@ -870,7 +921,20 @@ fn remember_place(c: &mut Connection, orb: OrbId, name: &str, seq: u64, p: &Plac
     if let At::Store(v) = &p.at {
         not_used(&tx, orb, v)?;
     }
+    if p.at != At::Agent(String::new()) {
+        tx.execute("DELETE FROM overruled WHERE orb_id = ?1", [&id])?;
+    }
     tx.commit()?;
+    Ok(())
+}
+
+/// The memory of `orb` as `v` is not used any more: it boots from its disk.
+pub(crate) fn forget_memory(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<()> {
+    c.execute(
+        "UPDATE memories SET backup = NULL WHERE backup IN
+            (SELECT name FROM backups WHERE orb_id = ?1 AND version = ?2)",
+        params![orb.to_string(), v.0],
+    )?;
     Ok(())
 }
 
@@ -1105,7 +1169,7 @@ impl Backups {
             }
         }
         // Where they are: the newest says it.
-        for (orb, rest_ms) in db.call(|c| recorded(c)).await? {
+        for (orb, rest_ms, generation) in db.call(|c| recorded(c)).await? {
             let scope = format!("orb-{orb}");
             let of_it = listed.iter().filter_map(|(n, _)| Some((n, parse_name(n)?)));
             let places = of_it.filter(|(_, (s, _, k))| *k == Kind::Place && *s == scope);
@@ -1119,12 +1183,12 @@ impl Backups {
             let place = self.open_place(name, &sealed).unwrap_or_else(|e| {
                 tracing::error!(%orb, error = %format!("{e:#}"), "a record in the store cannot be read");
                 unreadable.push(name.clone());
-                // On some agent, and used, later than anything known here.
+                // On some agent, and used.
                 Place {
                     version: RECORD,
                     at_ms: rest_ms,
                     at: At::Agent(String::new()),
-                    generation: i64::MAX as u64,
+                    generation: generation + 1,
                     used_ms: Some(rest_ms),
                 }
             });
@@ -1137,10 +1201,11 @@ impl Backups {
     }
 
     /// Whether the store has a later record of the orb than this one, which cannot be read.
-    fn later_unreadable(&self, record: &str) -> bool {
-        let Some((scope, seq, _)) = parse_name(record) else {
+    fn later_unreadable(&self, record: &Row) -> bool {
+        let Some((scope, seq, _)) = parse_name(&record.name) else {
             return false;
         };
+        let seq = record.again.map_or(seq, |(again, _)| again.max(seq));
         let now = self.now();
         let mut others = now.unreadable.iter().filter_map(|n| parse_name(n));
         others.any(|(s, n, k)| s == scope && n > seq && matches!(k, Kind::Full | Kind::Part))
@@ -1188,7 +1253,7 @@ impl Backups {
     ) -> Result<()> {
         let on_agent = matches!(at, At::Agent(_));
         let known = db.call(move |c| {
-            let has = recorded(c)?.iter().any(|(o, _)| *o == orb);
+            let has = recorded(c)?.iter().any(|(o, ..)| *o == orb);
             let used = match on_agent {
                 true => used_after(c, orb, last_backups(c)?.get(&orb))?,
                 false => None,
@@ -1232,8 +1297,12 @@ impl Backups {
     /// The same, before the database says so.
     async fn will_be(&self, db: &Db, orb: OrbId, generation: u64, at: At) -> Result<()> {
         self.still_owns().await?;
-        let known = db.call(move |c| Ok(store::get_orb(c, orb)?.map(|o| o.last_issued_generation)));
-        let generation = known.await?.unwrap_or_default().max(generation);
+        let last = db.call(move |c| {
+            let known = store::get_orb(c, orb)?.map(|o| o.last_issued_generation);
+            let said = words(c, Some(orb))?.remove(&orb).map(|w| w.generation);
+            Ok(known.max(said))
+        });
+        let generation = last.await?.unwrap_or_default().max(generation);
         self.say_place(db, orb, at, generation, unix_ms_now()).await
     }
 
@@ -1302,15 +1371,6 @@ impl Backups {
         }
     }
 
-    /// How many requests a restore has asked for.
-    pub(super) fn restore_progress(&self, id: MoveId) -> u64 {
-        self.now().restores.get(&id).copied().unwrap_or_default()
-    }
-
-    pub(super) fn restore_over(&self, id: MoveId) {
-        self.now().restores.remove(&id);
-    }
-
     /// Without what only the caller can count.
     fn status(&self) -> pb::BackupStatus {
         let now = self.now();
@@ -1330,8 +1390,15 @@ impl Backups {
             return Ok(None);
         };
         // One that was not finished says so, too.
-        let later = any.filter(|(a, _)| a.generation > row.generation);
+        let later = any.filter(|(a, _)| a.generation > row.counts_from());
         let used_ms = row.used_ms.or(later.map(|(a, _)| a.rest_ms));
+        let word = db
+            .call(move |c| Ok(words(c, Some(orb))?.remove(&orb)))
+            .await?;
+        let on = word.and_then(|w| match w.at {
+            At::Agent(a) if !w.known => Some(a),
+            _ => None,
+        });
         let r = self.open_record(&row.name, &sealed)?;
         ensure!(r.complete, "an incomplete backup is not restored");
         let missing = self.missing(&r.scope, r.disk()).await?;
@@ -1340,12 +1407,23 @@ impl Backups {
             self.mark_bad(db, orb, missing).await?;
             bail!("the store lacks {n} of the backup's objects, or has them damaged");
         }
+        let memory = match self.stored(db, orb, &r.orb_version()).await?.memory {
+            Some(m) => {
+                let missing = self.absent(&r.scope, &m.manifest, &m.packs).await?;
+                let whole = missing.is_empty();
+                self.mark_bad(db, orb, missing).await?;
+                whole
+            }
+            None => false,
+        };
         Ok(Some(Found {
-            access: self.access(&r.scope, &r.key, self.download),
             record: r,
             used_ms,
             deleted_ms: row.deleted_ms,
-            later_unreadable: self.later_unreadable(&row.name),
+            later_unreadable: self.later_unreadable(&row),
+            counts_from: row.counts_from(),
+            on: on.filter(|a| !a.is_empty()),
+            memory,
         }))
     }
 
@@ -1753,6 +1831,8 @@ impl Inner {
             return Ok(());
         }
         let before = unix_ms_now().saturating_sub(b.after.as_millis() as u64);
+        let hurried = b.now().hurried.clone();
+        let first = hurried.clone();
         let mut due: Vec<OrbRecord> = self
             .db
             .call(move |c| {
@@ -1762,6 +1842,7 @@ impl Inner {
                     let last = last.get(&orb.id);
                     if last.is_some_and(|r| r.is_current(&orb))
                         || orb.observation.observed_at_unix_ms > before
+                            && !hurried.contains(&orb.id)
                     {
                         continue;
                     }
@@ -1787,7 +1868,7 @@ impl Inner {
             };
             due.retain(|o| obstacle(&st, o).is_none() && !waits(o));
         }
-        due.sort_by_key(|o| o.observation.observed_at_unix_ms);
+        due.sort_by_key(|o| (!first.contains(&o.id), o.observation.observed_at_unix_ms));
         for orb in due {
             let Location::Fleet { agent_id, .. } = orb.location.clone() else {
                 continue; // never: see `obstacle`
@@ -1903,34 +1984,6 @@ impl Inner {
             .ok_or_else(|| Status::unavailable("the backup store is not open"))
     }
 
-    /// The orb that `agent` is restoring by the move `id`.
-    async fn restoring(&self, agent: &AgentId, id: &str) -> Result<OrbId, Status> {
-        let over = || Status::failed_precondition("no such restore is under way");
-        let (b, id) = (self.store_open()?, MoveId::parse(id).map_err(|_| over())?);
-        let first = || b.restore_progress(id) == 0;
-        // One at a time: none that was given up says so after the next.
-        let _one = match first() {
-            true => Some(b.saving.lock().await),
-            false => None,
-        };
-        let at = self.location(agent);
-        let found = self
-            .db
-            .call(move |c| crate::coordinator::restoring(c, id, &at))
-            .await
-            .map_err(fine)?;
-        let orb = found.ok_or_else(over)?;
-        if first() {
-            // Without it the agent gets nothing, so there is no commit either.
-            let said = b
-                .will_be(&self.db, orb, 0, At::Agent(agent.to_string()))
-                .await;
-            said.map_err(|e| Status::failed_precondition(cannot_say(&e)))?;
-        }
-        *b.now().restores.entry(id).or_default() += 1;
-        Ok(orb)
-    }
-
     /// Signs one request of `agent`, for its backup, its restore or its check of a backup.
     pub(super) async fn sign_object(
         &self,
@@ -1991,7 +2044,7 @@ impl Inner {
         })
     }
 
-    /// Whether `agent`, by the restore or the trip `id`, may read the object `name`.
+    /// Whether `agent`, by the trip `id`, may read the object `name`.
     async fn may_read(
         &self,
         b: &Backups,
@@ -1999,34 +2052,23 @@ impl Inner {
         id: &str,
         name: &str,
     ) -> Result<bool, Status> {
-        match self.trip(agent, id).await? {
-            Some((id, orb, v)) => self.of_trip(b, id, orb, &v, name).await.map_err(fine),
-            None => {
-                let orb = self.restoring(agent, id).await?;
-                Ok(object(name, &format!("orb-{orb}")).is_some())
-            }
-        }
+        let (id, orb, v) = self.trip(agent, id).await?;
+        self.of_trip(b, id, orb, &v, name).await.map_err(fine)
     }
 
-    /// The trip `id` of `agent`, if there is one: which orb it fetches, and as which version.
-    async fn trip(
-        &self,
-        agent: &AgentId,
-        id: &str,
-    ) -> Result<Option<(MoveId, OrbId, OrbVersion)>, Status> {
-        let Ok(id) = MoveId::parse(id) else {
-            return Ok(None);
-        };
+    /// The trip `id` of `agent`: which orb it fetches, and as which version.
+    async fn trip(&self, agent: &AgentId, id: &str) -> Result<(MoveId, OrbId, OrbVersion), Status> {
+        let over = || Status::failed_precondition("the agent is not to fetch this now");
+        let id = MoveId::parse(id).map_err(|_| over())?;
         let a = agent.to_string();
         let t = self
             .db
             .call(move |c| crate::coordinator::trip(c, id, &a))
             .await
             .map_err(fine)?;
-        if t.is_some() {
-            *self.store_open()?.now().restores.entry(id).or_default() += 1;
-        }
-        Ok(t.map(|(orb, v)| (id, orb, v)))
+        let (orb, v) = t.ok_or_else(over)?;
+        *self.store_open()?.now().restores.entry(id).or_default() += 1;
+        Ok((id, orb, v))
     }
 
     /// Whether the object `name` is of the version of the orb that a trip fetches: its disk, or
@@ -2361,6 +2403,31 @@ impl Handle {
     pub fn is_ready(&self) -> bool {
         self.get().is_none_or(Backups::is_open)
     }
+    /// Why the store cannot be used, if so.
+    pub fn problem(&self) -> Option<String> {
+        self.get()?.now().problem.clone()
+    }
+    /// `orb`, at rest on its agent, is to be stored now. Why it cannot be, if so.
+    pub fn hurry(&self, orb: &OrbRecord) -> Option<String> {
+        let b = self.get()?;
+        if let Some(why) = obstacle(&self.0.lock(), orb) {
+            return Some(why);
+        }
+        let mut now = b.now();
+        if let Some(why) = &now.problem {
+            return Some(why.clone());
+        }
+        if now.hurried.insert(orb.id) {
+            now.failed.remove(&orb.id); // tried anew
+        }
+        let f = now.failed.get(&orb.id).filter(|f| !f.why.is_empty());
+        f.map(|f| f.why.clone())
+    }
+    pub fn no_hurry(&self, orb: OrbId) {
+        if let Some(b) = self.get() {
+            b.now().hurried.remove(&orb);
+        }
+    }
     /// See [`Backups::stored`].
     pub async fn stored(&self, orb: OrbId, v: &OrbVersion) -> Result<Stored> {
         let b = self.get().context("no backup store is configured")?;
@@ -2415,7 +2482,9 @@ impl Handle {
 
     /// How many objects the host of a trip has asked for.
     pub fn progress(&self, id: MoveId) -> u64 {
-        self.get().map_or(0, |b| b.restore_progress(id))
+        self.get()
+            .and_then(|b| b.now().restores.get(&id).copied())
+            .unwrap_or_default()
     }
 
     /// The trip is over.
@@ -2454,7 +2523,22 @@ impl Handle {
     }
     /// Whether the store has a later record of the orb than `row`, which cannot be read.
     pub fn later_unreadable(&self, row: &Row) -> bool {
-        self.get().is_some_and(|b| b.later_unreadable(&row.name))
+        self.get().is_some_and(|b| b.later_unreadable(row))
+    }
+    /// What the store has of `orb` that is later than `v`, the version that this database takes for
+    /// the last one.
+    pub async fn later(&self, orb: OrbId, v: &OrbVersion) -> Result<Option<String>> {
+        let v = v.clone();
+        let (row, why) = self
+            .0
+            .db
+            .call(move |c| Ok((last_backups(c)?.remove(&orb), later_than(c, orb, &v)?)))
+            .await?;
+        let unreadable = || {
+            let r = row.filter(|r| self.later_unreadable(r));
+            r.map(|_| "a later record of it, which cannot be read".into())
+        };
+        Ok(why.or_else(unreadable))
     }
     /// Reads the last whole backup of `orb` back, on `agent`.
     pub async fn check(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
@@ -2490,7 +2574,7 @@ impl Handle {
             Err(e) => {
                 // An orb that never had a backup is not in the store.
                 let none = self.0.db.call(move |c| {
-                    let has = recorded(c)?.iter().any(|(o, _)| *o == orb);
+                    let has = recorded(c)?.iter().any(|(o, ..)| *o == orb);
                     Ok(!has && store::get_orb(c, orb)?.is_some())
                 });
                 return match none.await {
