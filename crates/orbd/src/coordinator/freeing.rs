@@ -6,8 +6,9 @@
 //! version than the orb's last goes at once.
 //!
 //! From then on the store may have the only copy. So a host is told to delete one only when the
-//! store has just shown the orb's last version whole ([`Handle::prove`]). If it does not, the copy
-//! stays past its time, `orbd status` says so, and what needs the room is refused.
+//! store has just shown the orb's last version whole ([`Handle::prove`]), and if there still is no
+//! doubt about it ([`backup::doubt`]) as that is recorded. If there is, the copy stays past its
+//! time, `orbd status` says so, and what needs the room is refused.
 //!
 //! While a copy is on its way out no orb starts from it. Only its host's word ends that.
 //!
@@ -21,7 +22,7 @@ use crate::backend::CopyOrder;
 use crate::backend::fleet::backup;
 use crate::model::*;
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -105,7 +106,9 @@ fn kept(c: &Connection) -> Result<Vec<Kept>> {
             (_, None, None) => continue,
         };
         let there = orb.location.stored().is_none() && name(&orb.location) == agent;
-        if !deleted && (there || (!outdated && store::has_job(c, &orb)?)) {
+        if !deleted && (there || (!outdated && store::has_job(c, &orb)?))
+            || backup::doubt(c, id)?.is_some_and(|d| d.passes)
+        {
             continue;
         }
         out.push(Kept {
@@ -118,6 +121,38 @@ fn kept(c: &Connection) -> Result<Vec<Kept>> {
         });
     }
     Ok(out)
+}
+
+/// Records that `agent` is told to delete its copy of `was`, unless there is a doubt about the orb
+/// by now, or it is not as it was when the store was asked: then why. `version`: None if it is to
+/// fetch the orb over what it has.
+fn record_told(
+    c: &mut Connection,
+    was: &OrbRecord,
+    agent: &str,
+    version: Option<&OrbVersion>,
+) -> Result<std::result::Result<(), String>> {
+    let tx = c.transaction()?;
+    if let Some(d) = backup::doubt(&tx, was.id)? {
+        return Ok(Err(d.why.into()));
+    }
+    let orb = store::get_orb(&tx, was.id)?;
+    let same = |o: &OrbRecord| {
+        o.location == was.location && o.last_issued_generation == was.last_issued_generation
+    };
+    if !orb.as_ref().is_some_and(same) {
+        return Ok(Err("it was used meanwhile".into()));
+    }
+    let sql = "UPDATE copies SET told_ms = ?4
+               WHERE orb_id = ?1 AND agent = ?2 AND version = ?3";
+    if let Some(v) = version {
+        tx.execute(
+            sql,
+            params![was.id.to_string(), agent, v.0, unix_ms_now() as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Ok(()))
 }
 
 fn at_agent(orb: &OrbRecord, agent: &str) -> Location {
@@ -191,8 +226,8 @@ impl Core {
             _ => {}
         }
         let at = at_agent(&k.orb, &k.agent);
-        if !self.orb_host(&at, &k.orb).connected {
-            return Ok(()); // told when it is back
+        if !self.orb_host(&at, &k.orb).connected || self.fetches_to(k.orb.id, &at) {
+            return Ok(()); // told when it is back; or what it fetches replaces this
         }
         let told = self.freeing.going.contains_key(&key);
         let going = Going {
@@ -213,13 +248,11 @@ impl Core {
             Latest::Asked => Err("the store has yet to be read".to_owned()),
             Latest::No(r) => Err(r.message),
         };
-        let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
         let (store, tx, orb) = (self.backups.clone(), self.self_tx.clone(), orb.clone());
         tokio::spawn(async move {
             let shown = async {
                 latest?;
                 match store {
-                    _ if deleted => Ok(()),
                     Some(s) => s.prove(&orb).await.map_err(|e| format!("{e:#}")),
                     None => Err("no store is configured".into()),
                 }
@@ -249,12 +282,32 @@ impl Core {
             return Ok(());
         };
         let at = at_agent(&orb, &agent);
+        let key = (id, agent.clone());
+        let fetches = self.fetches_to(id, &at);
+        if fetches {
+            // That one replaces what is there.
+            self.freeing
+                .going
+                .retain(|k, g| *k != key || g.step == Step::Told);
+        }
+        let going = self.freeing.going.get(&key).filter(|_| !fetches);
+        let version = going.map(|g| g.version.clone());
+        let shown = match shown {
+            Ok(()) if self.backups.as_ref().is_some_and(|b| b.unreadable(id)) => {
+                Err("the store has a record of it that cannot be read".into())
+            }
+            Ok(()) => {
+                let (was, version) = (was.clone(), version.clone());
+                let told = move |c: &mut _| record_told(c, &was, &agent, version.as_ref());
+                self.db.call(told).await?
+            }
+            no => no,
+        };
         self.trip_proven(&orb, &at, &shown).await?;
         if shown.is_ok() {
             self.freeing.unproven.remove(&id);
         }
-        let key = (id, agent);
-        let Some(g) = self.freeing.going.get_mut(&key) else {
+        let (Some(version), Some(g)) = (version, self.freeing.going.get_mut(&key)) else {
             return Ok(());
         };
         if let Err(why) = shown {
@@ -266,18 +319,12 @@ impl Core {
             }
             return Ok(());
         }
-        let version = g.version.clone();
-        let mut sent = false;
-        // Else it was another version that the store has shown.
-        if orb.location == was.location && orb.last_issued_generation == was.last_issued_generation
-        {
-            let definition = self.definition(&orb);
-            let order = CopyOrder::Delete(&version);
-            let generation = orb.last_issued_generation;
-            let backend = self.backend_of(&at);
-            sent =
-                backend.is_some_and(|b| b.copy_order(&at, &definition, generation, order).is_ok());
-        }
+        let definition = self.definition(&orb);
+        let order = CopyOrder::Delete(&version);
+        let generation = orb.last_issued_generation;
+        let backend = self.backend_of(&at);
+        let sent =
+            backend.is_some_and(|b| b.copy_order(&at, &definition, generation, order).is_ok());
         match self.freeing.going.get_mut(&key) {
             Some(g) if sent => (g.step, g.since) = (Step::Told, Instant::now()),
             // Asked again later.

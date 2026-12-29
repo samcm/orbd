@@ -359,6 +359,11 @@ impl Core {
         self.pulls.trips.contains_key(&orb)
     }
 
+    /// Whether that is `at`.
+    pub(super) fn fetches_to(&self, orb: OrbId, at: &Location) -> bool {
+        self.pulls.trips.get(&orb).is_some_and(|t| t.at == *at)
+    }
+
     /// Why `at` could not fetch it as `v`, if it tried `since` then.
     pub(super) fn could_not_fetch(
         &self,

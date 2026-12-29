@@ -34,6 +34,10 @@ pub struct State {
     pub slow_put: Duration,
     /// Before the answer to each GET of data.
     pub slow_get: Duration,
+    /// GETs of what has this in its name wait.
+    pub hold: Option<String>,
+    /// Listings leave it out.
+    pub hide: Option<String>,
 }
 
 #[derive(Clone)]
@@ -127,7 +131,11 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
                 _ => Duration::ZERO,
             }
         };
-        while began.elapsed() < slow() {
+        let held = || {
+            let s = state.lock().unwrap();
+            method == "GET" && s.hold.as_ref().is_some_and(|h| target.contains(h.as_str()))
+        };
+        while began.elapsed() < slow() || held() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (status, body) = {
@@ -204,6 +212,7 @@ fn answer(
             let mut found = s
                 .objects
                 .iter()
+                .filter(|(k, _)| s.hide.as_ref() != Some(*k))
                 .filter(|(k, _)| k.starts_with(prefix) && after.is_none_or(|a| *k > a));
             let mut x = String::from("<ListBucketResult>");
             let mut last = String::new();

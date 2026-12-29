@@ -270,7 +270,7 @@ impl Core {
         let f = &r.found;
         let later = f.used_ms.is_some() || f.deleted_ms.is_some() || f.later_unreadable;
         let keeps = f.memory || f.record.memory.is_none();
-        if orb.location.stored() == Some(&f.record.orb_version()) && !later && keeps {
+        if orb.location.stored() == Some(&f.record.orb_version()) && !later && keeps && !deleted {
             return no(format!(
                 "nothing is to be restored: {amp} is in the store as it was {}, and nothing later \
                  is known of it. Its next spawn wakes it where there is room; `orbd orb move` \

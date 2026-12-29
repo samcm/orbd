@@ -54,7 +54,6 @@ mod clear;
 mod owner;
 
 pub use check::Checked;
-pub use clear::cleared;
 
 use super::{AgentSlot, Inner, State};
 use crate::config::coordinator::BackupConfig;
@@ -106,6 +105,8 @@ const RETRY_MAX: Duration = Duration::from_secs(1800);
 const COMPARE: Duration = Duration::from_secs(24 * 3600);
 /// How often the orbs' backups are counted for the metrics.
 const COUNT: Duration = Duration::from_secs(30);
+/// More than any record.
+const MAX_RECORD: u64 = 16 << 20;
 /// More than any object an agent stores.
 const MAX_OBJECT: u64 = 1 << 30;
 
@@ -393,6 +394,8 @@ struct Now {
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
     /// What the store held when it was last listed.
     bytes: u64,
+    /// Orbs that the store had nothing but records of then.
+    empty: HashSet<OrbId>,
     /// Why the credentials may not delete, if so.
     no_delete: Option<String>,
     /// Why the last try to clear the store failed, if it did.
@@ -544,7 +547,8 @@ pub(crate) struct Known {
 }
 
 /// Of all orbs, or of the thread `amp`: those that this database has backups of, but does not
-/// know, or not as they were by then: it is an old one.
+/// know, or not as they were by then: it is an old one. Also if it has one as deleted that was
+/// restored after that.
 pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId, Known>> {
     let mut st = c.prepare_cached(
         "SELECT b.orb_json, b.rest_ms,
@@ -554,9 +558,7 @@ pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId
             (SELECT max(w.generation) FROM backups w
              WHERE w.orb_id = b.orb_id AND w.used_ms IS NOT NULL)
          FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id AND p.seq > b.seq
-         WHERE (?1 IS NULL OR b.amp_orb_id = ?1)
-            AND NOT EXISTS (SELECT 1 FROM orbs o WHERE o.id = b.orb_id
-                AND o.last_issued_generation >= coalesce(p.generation, b.generation))
+         WHERE ?1 IS NULL OR b.amp_orb_id = ?1
          ORDER BY b.seq",
     )?;
     let rows = st.query_map([amp], |r| {
@@ -575,7 +577,14 @@ pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId
     let mut out = HashMap::new();
     for r in rows {
         let known = r??;
-        out.insert(known.orb.id, known);
+        let here = store::get_orb(c, known.orb.id)?.is_some_and(|o| {
+            let restored = At::of(&o) == At::Deleted && !known.deleted;
+            o.last_issued_generation >= known.generation + u64::from(restored)
+        });
+        match here {
+            true => out.remove(&known.orb.id),
+            false => out.insert(known.orb.id, known),
+        };
     }
     Ok(out)
 }
@@ -609,11 +618,70 @@ fn object<'a>(name: &'a str, scope: &str) -> Option<(&'a str, &'a str)> {
     (hex(task) && hex(id)).then_some((task, id))
 }
 
-/// The names of all records known here, and of what is said of places.
-fn known_records(c: &Connection) -> Result<HashSet<String>> {
-    let mut st = c.prepare("SELECT name FROM backups UNION SELECT name FROM places")?;
-    let names = st.query_map([], |r| r.get(0))?;
+/// The names of all records known here, and of what is said of places; and whether they are here
+/// as they are in the store.
+fn known_records(c: &Connection) -> Result<HashMap<String, bool>> {
+    let mut st = c.prepare(
+        "SELECT name, 1 FROM backups UNION ALL SELECT name, sealed IS NOT NULL FROM places",
+    )?;
+    let names = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Why it is not certain what of an orb is needed.
+pub(crate) struct Doubt {
+    pub why: &'static str,
+    /// It is to be expected, and over soon.
+    pub passes: bool,
+}
+
+/// Whether anything of `orb` may be deleted, in the store or on a host: only while this database
+/// and the store have the same of it, all is there, and nothing is under way.
+pub(crate) fn doubt(c: &Connection, id: OrbId) -> Result<Option<Doubt>> {
+    let doubt = |why, passes| Ok(Some(Doubt { why, passes }));
+    if store::open_command(c, id)?.is_some() {
+        return doubt("a command of it is under way", true);
+    }
+    let orb = id.to_string();
+    let has = |sql: &str| -> Result<bool> { Ok(c.prepare_cached(sql)?.exists([&orb])?) };
+    if has("SELECT 1 FROM backups WHERE orb_id = ?1 AND damaged_ms IS NOT NULL")? {
+        return doubt("something of it is damaged in the store", false);
+    }
+    let Some(word) = words(c, Some(id))?.remove(&id) else {
+        return doubt("the store has no record of it", false);
+    };
+    if word.at == At::Agent(String::new()) {
+        return doubt("what the store says of where it is cannot be read", false);
+    }
+    let Some(o) = store::get_orb(c, id)? else {
+        return match word.at {
+            At::Deleted => Ok(None),
+            _ => doubt("this coordinator does not know it", false),
+        };
+    };
+    if word.at != At::of(&o) || has("SELECT 1 FROM overruled WHERE orb_id = ?1")? {
+        // The store hears of it soon if this database has the later word.
+        let later = o.last_issued_generation > word.generation;
+        return doubt(
+            "this coordinator and the store have it in different places",
+            later,
+        );
+    }
+    if o.last_issued_generation < word.generation {
+        return doubt("the store knows of later commands of it", false);
+    }
+    if let Some(v) = o.location.stored()
+        && word.at != At::Deleted
+    {
+        let sql = "SELECT version = ?2 AND used_ms IS NULL FROM backups
+                   WHERE orb_id = ?1 AND complete = 1 ORDER BY seq DESC LIMIT 1";
+        let get = |r: &rusqlite::Row| r.get::<_, bool>(0);
+        let is = c.query_row(sql, params![orb, v.0], get).optional()?;
+        if is != Some(true) {
+            return doubt("the store's last record of it is of another state", false);
+        }
+    }
+    Ok(None)
 }
 
 /// Remembers a record that is in the store, and forgets here those it replaces.
@@ -822,11 +890,11 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
         };
         let at = At::of(&orb);
         let ours = match at {
-            At::Deleted => orb.last_issued_generation >= last.generation,
+            At::Deleted => orb.last_issued_generation > last.generation,
             _ => last.known,
         };
-        // The store knows of something later than this database, or a host may still refuse a
-        // start that is new.
+        // The store knows of something later than this database, as that a deleted orb was
+        // restored, or a host may still refuse a start that is new.
         if !ours && !overruled.exists([id.to_string()])?
             || busy.exists(params![id.to_string(), before])?
         {
@@ -918,8 +986,16 @@ fn recorded(c: &Connection) -> Result<Vec<(OrbId, u64, u64)>> {
     .collect()
 }
 
-/// Remembers the newest statement in the store of where `orb` is.
-fn remember_place(c: &mut Connection, orb: OrbId, name: &str, seq: u64, p: &Place) -> Result<()> {
+/// Remembers the newest statement in the store of where `orb` is. `sealed`: as it is there, if
+/// that is known.
+fn remember_place(
+    c: &mut Connection,
+    orb: OrbId,
+    name: &str,
+    seq: u64,
+    p: &Place,
+    sealed: Option<&[u8]>,
+) -> Result<()> {
     let tx = c.transaction()?;
     let (agent, version) = match &p.at {
         At::Agent(a) => (Some(a), None),
@@ -928,8 +1004,9 @@ fn remember_place(c: &mut Connection, orb: OrbId, name: &str, seq: u64, p: &Plac
     };
     let id = orb.to_string();
     tx.execute(
-        "INSERT OR REPLACE INTO places(orb_id, name, seq, agent, version, generation, at_ms, used_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR REPLACE INTO places(orb_id, name, seq, agent, version, generation, at_ms,
+            used_ms, sealed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id,
             name,
@@ -938,7 +1015,8 @@ fn remember_place(c: &mut Connection, orb: OrbId, name: &str, seq: u64, p: &Plac
             version,
             p.generation as i64,
             p.at_ms as i64,
-            p.used_ms.map(|t| t as i64)
+            p.used_ms.map(|t| t as i64),
+            sealed
         ],
     )?;
     if let Some(at) = p.used_ms {
@@ -1057,7 +1135,7 @@ impl Backups {
         // What there is now that nobody else adds to it.
         let listed = self.remote.list("records/").await?;
         let first = !others && listed.is_empty();
-        self.sync(db, listed).await?;
+        self.sync(db, listed, use_bucket).await?;
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
         }
@@ -1083,7 +1161,7 @@ impl Backups {
         let noted = note.iter().any(|(n, _)| n == NOTE);
         let used = noted || !listed.is_empty();
         let known = db.call(|c| known_records(c)).await?;
-        if !use_bucket && !known.is_empty() && !listed.iter().any(|(n, _)| known.contains(n)) {
+        if !use_bucket && !known.is_empty() && !listed.iter().any(|(n, _)| known.contains_key(n)) {
             return off(format!(
                 "the bucket has none of the {} backups that were made: it is another bucket, or \
                  was emptied. If it is the right one all the same, `orbd orb backups \
@@ -1125,7 +1203,7 @@ impl Backups {
             listed.sort_by_key(|(n, _)| std::cmp::Reverse(parse_name(n).map(|p| p.1)));
             let mut fits = false;
             for (name, _) in listed.iter().take(20) {
-                let sealed = self.remote.read(name, 16 << 20).await?;
+                let sealed = self.remote.read(name, MAX_RECORD).await?;
                 fits = fits || crypto::open_record(&key, name, &sealed).is_ok();
             }
             if !fits {
@@ -1145,22 +1223,26 @@ impl Backups {
         Ok(key)
     }
 
-    /// Makes the rows here say what the store's records do.
-    async fn sync(&self, db: &Db, listed: Vec<(String, u64)>) -> Result<()> {
+    /// Makes the rows here say what the store's records do, and has the store have again what it
+    /// lost of them. `anew`: an operator begins with a bucket that may have none of them.
+    async fn sync(&self, db: &Db, listed: Vec<(String, u64)>, anew: bool) -> Result<()> {
+        let listed: Vec<String> = listed.into_iter().map(|(n, _)| n).collect();
         let have = db.call(|c| known_records(c)).await?;
-        for n in &have {
-            if listed.iter().any(|(l, _)| l == n) {
+        let there: HashSet<&String> = listed.iter().collect();
+        let anew = anew && !have.keys().any(|n| there.contains(n));
+        for (n, whole) in &have {
+            if there.contains(n) || (*whole && !anew) {
                 continue;
             }
             // A listing may leave something out.
-            match self.remote.read(n, 16 << 20).await {
+            match self.remote.read(n, MAX_RECORD).await {
                 Ok(_) => continue,
                 Err(e) if e.is::<Damage>() => {}
                 Err(e) => return Err(e),
             }
             tracing::warn!(
                 record = n,
-                "a backup recorded here is not in the store any more"
+                "a record known here is not in the store: forgotten"
             );
             let n = n.clone();
             db.call(move |c| {
@@ -1169,9 +1251,52 @@ impl Backups {
             })
             .await?;
         }
+        let unreadable = self.read_in(db, &listed).await?;
+        self.now().unreadable = unreadable;
+        // But what was replaced since.
+        for n in db.call(|c| known_records(c)).await?.keys() {
+            if !there.contains(n) {
+                self.keep_record(db, n).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the store have the record `name` as it was written, which this database knows: if it
+    /// got lost there, or cannot be read, it is written again. It may be all that there is to
+    /// know of an orb.
+    async fn keep_record(&self, db: &Db, name: &str) -> Result<()> {
+        let n = name.to_owned();
+        let sealed = db.call(move |c| {
+            let sql = "SELECT sealed FROM backups WHERE name = ?1
+                       UNION ALL SELECT sealed FROM places WHERE name = ?1";
+            let sealed = c.query_row(sql, [n], |r| r.get::<_, Option<Vec<u8>>>(0));
+            Ok(sealed.optional()?.flatten())
+        });
+        let Some(sealed) = sealed.await? else {
+            return Ok(()); // replaced, or whether it got there is not known
+        };
+        for again in [false, true] {
+            match self.remote.read(name, MAX_RECORD).await {
+                Ok(b) if b == sealed => return Ok(()),
+                Err(e) if !e.is::<Damage>() => return Err(e),
+                _ if again => break,
+                _ => {}
+            }
+            self.owns().await?;
+            tracing::error!(record = %name, "the store has lost or damaged a record: it is written again");
+            self.remote.put(name, sealed.clone().into()).await?;
+        }
+        bail!("the store does not keep its record {name}")
+    }
+
+    /// Reads those of the records `listed`, all that there are of some orbs, that are not known
+    /// here, and are needed. Returns which of them cannot be read.
+    async fn read_in(&self, db: &Db, listed: &[String]) -> Result<Vec<String>> {
+        let have = db.call(|c| known_records(c)).await?;
         // Of each orb the last whole one that can be read, and what is newer.
         let mut scopes: BTreeMap<&str, Vec<(u64, Kind, &String)>> = BTreeMap::new();
-        for (name, _) in &listed {
+        for name in listed {
             if let Some((scope, seq, kind @ (Kind::Full | Kind::Part))) = parse_name(name) {
                 scopes.entry(scope).or_default().push((seq, kind, name));
             }
@@ -1181,8 +1306,8 @@ impl Backups {
             names.sort_by_key(|(seq, ..)| std::cmp::Reverse(*seq));
             let mut new = Vec::new();
             for (seq, kind, name) in names {
-                if !have.contains(&**name) {
-                    let read = self.remote.read(name, 16 << 20).await;
+                if !have.contains_key(&**name) {
+                    let read = self.remote.read(name, MAX_RECORD).await;
                     let opened = match read {
                         Err(e) if !e.is::<Damage>() => return Err(e),
                         read => {
@@ -1214,16 +1339,20 @@ impl Backups {
         // Where they are: the newest says it.
         for (orb, rest_ms, generation) in db.call(|c| recorded(c)).await? {
             let scope = format!("orb-{orb}");
-            let of_it = listed.iter().filter_map(|(n, _)| Some((n, parse_name(n)?)));
+            let of_it = listed.iter().filter_map(|n| Some((n, parse_name(n)?)));
             let places = of_it.filter(|(_, (s, _, k))| *k == Kind::Place && *s == scope);
             let Some((name, (_, seq, _))) = places.max_by_key(|(_, (_, seq, _))| *seq) else {
                 continue;
             };
-            if have.contains(name) {
+            let mine = have.keys().filter_map(|n| parse_name(n));
+            let mut mine = mine.filter(|(s, _, k)| *k == Kind::Place && *s == scope);
+            if have.get(name) == Some(&true) || mine.any(|(_, n, _)| n > seq) {
                 continue;
             }
             let sealed = self.remote.read(name, 1 << 16).await?;
-            let place = self.open_place(name, &sealed).unwrap_or_else(|e| {
+            let read = self.open_place(name, &sealed);
+            let sealed = read.is_ok().then(|| sealed.to_vec());
+            let place = read.unwrap_or_else(|e| {
                 tracing::error!(%orb, error = %format!("{e:#}"), "a record in the store cannot be read");
                 unreadable.push(name.clone());
                 // On some agent, and used.
@@ -1236,11 +1365,10 @@ impl Backups {
                 }
             });
             let name = name.clone();
-            db.call(move |c| remember_place(c, orb, &name, seq, &place))
+            db.call(move |c| remember_place(c, orb, &name, seq, &place, sealed.as_deref()))
                 .await?;
         }
-        self.now().unreadable = unreadable;
-        Ok(())
+        Ok(unreadable)
     }
 
     /// Whether the store has a later record of the orb than this one, which cannot be read.
@@ -1330,10 +1458,10 @@ impl Backups {
             used_ms: None,
         };
         let to = name.clone();
-        db.call(move |c| remember_place(c, orb, &to, seq, &unsure))
+        db.call(move |c| remember_place(c, orb, &to, seq, &unsure, None))
             .await?;
-        self.remote.put(&name, sealed.into()).await?;
-        db.call(move |c| remember_place(c, orb, &name, seq, &place))
+        self.remote.put(&name, sealed.clone().into()).await?;
+        db.call(move |c| remember_place(c, orb, &name, seq, &place, Some(&sealed)))
             .await
     }
 
@@ -1402,26 +1530,37 @@ impl Backups {
     }
 
     /// Has the store show now that `orb`, which is not deleted, can be brought back from it as it
-    /// was last stored: that it is still this coordinator's, that the record is there, and all
-    /// that it names. With its memory, unless that was used. What is in the packs was read back
-    /// when they were stored ([`Self::read_back`]), or as they were fetched.
+    /// was last stored: that it is still this coordinator's, that the record is there as it was
+    /// written, and all that it names. With its memory, unless that was used. What is in the packs
+    /// was read back when they were stored ([`Self::read_back`]), or as they were fetched. Of a
+    /// deleted one, that the store says so.
     async fn prove(&self, db: &Db, orb: &OrbRecord) -> Result<()> {
         self.owns().await?;
         let id = orb.id;
-        let row = db.call(move |c| Ok(last_backups(c)?.remove(&id))).await?;
+        let (row, place) = db
+            .call(move |c| {
+                let sql = "SELECT name FROM places WHERE orb_id = ?1";
+                let place = c.query_row(sql, [id.to_string()], |r| r.get(0));
+                Ok((last_backups(c)?.remove(&id), place.optional()?))
+            })
+            .await?;
+        self.sure(db, id).await?;
         let row = row.context("the store has no record of it")?;
+        {
+            let _one = self.saving.lock().await;
+            for name in std::iter::once(row.name.clone()).chain::<Option<String>>(place) {
+                self.keep_record(db, &name).await?;
+            }
+        }
+        if At::of(orb) == At::Deleted {
+            return Ok(());
+        }
         let stored = orb.location.stored();
         ensure!(
             stored.is_none_or(|v| *v == row.version),
             "the store's last record of it is of another version"
         );
-        ensure!(row.damaged_ms.is_none(), "it is damaged in the store");
         let (scope, ..) = parse_name(&row.name).context("a record without a name")?;
-        let there = self.remote.list(&format!("records/{scope}/")).await?;
-        ensure!(
-            there.iter().any(|(n, _)| *n == row.name),
-            "its record is not in the store any more"
-        );
         let s = self.stored(db, id, &row.version).await?;
         let key = &s.access.key;
         let mut all = vec![(key, &s.record.disk().manifest)];
@@ -1440,6 +1579,25 @@ impl Backups {
             );
         }
         Ok(())
+    }
+
+    /// Fails if there is any [`doubt`] about `orb`.
+    async fn sure(&self, db: &Db, orb: OrbId) -> Result<()> {
+        if let Some(d) = db.call(move |c| doubt(c, orb)).await? {
+            bail!("{}", d.why);
+        }
+        ensure!(
+            !self.unreadable(orb),
+            "the store has a record of it that cannot be read"
+        );
+        Ok(())
+    }
+
+    /// Whether the store has a record of `orb` that cannot be read.
+    fn unreadable(&self, orb: OrbId) -> bool {
+        let (now, scope) = (self.now(), format!("orb-{orb}"));
+        let mut all = now.unreadable.iter().filter_map(|n| parse_name(n));
+        all.any(|(s, ..)| s == scope)
     }
 
     /// Waits a while as long as agents fetch orbs, unless `orb` is about to be moved.
@@ -2605,6 +2763,14 @@ impl Handle {
         let b = self.get().filter(|b| b.is_open());
         let b = b.context("the store is not open")?;
         b.prove(&self.0.db, orb).await
+    }
+    /// Whether the store has nothing but records of `orb`, by its last listing.
+    pub fn is_empty(&self, orb: OrbId) -> bool {
+        self.get().is_some_and(|b| b.now().empty.contains(&orb))
+    }
+    /// Whether the store has a record of `orb` that cannot be read.
+    pub fn unreadable(&self, orb: OrbId) -> bool {
+        self.get().is_some_and(|b| b.unreadable(orb))
     }
 
     /// What a host needs to fetch it; `orb` as it is now, and the room it needs to wake.

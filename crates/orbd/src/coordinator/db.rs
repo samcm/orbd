@@ -196,7 +196,9 @@ CREATE TABLE places (
     generation INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
     -- Since when it was used after its last whole backup, if it was.
-    used_ms INTEGER
+    used_ms INTEGER,
+    -- As it is in the store. NULL: whether it got there is not known, or it cannot be read.
+    sealed BLOB
 );
 -- Orbs whose place an operator chose while the store could not be told: it hears of that later,
 -- whatever it says now.
@@ -209,6 +211,8 @@ CREATE TABLE copies (
     -- Since when, and whether it was fetched there.
     since_ms INTEGER NOT NULL,
     fetched INTEGER NOT NULL DEFAULT 0,
+    -- When the host was told to delete it.
+    told_ms INTEGER,
     PRIMARY KEY (orb_id, agent)
 );
 -- Orbs that hosts fetch from the store: who may read which version of what.

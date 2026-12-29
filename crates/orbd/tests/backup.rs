@@ -5,6 +5,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "backup/deletions.rs"]
+mod deletions;
 #[path = "backup/model.rs"]
 mod model;
 #[path = "../../orbd-store/tests/s3/mod.rs"]
@@ -511,7 +513,7 @@ mod real_stores {
         let store = Store::new("cleared");
         let mut c = asleep(&store, &[A, B], 24);
         wait_backup(&c);
-        restart(&mut c, "coordinator::clear::times=return(1/3600)", 2);
+        restart(&mut c, "coordinator::clear::times=return(1/2)", 2);
         let first = store.names("data/");
         assert_eq!(
             tasks(&store).len(),
@@ -533,11 +535,11 @@ mod real_stores {
         store.put(&stray);
         restart(
             &mut c,
-            "coordinator::clear::times=return(1/3600);coordinator::clear::deleted=1*return",
+            "coordinator::clear::times=return(1/2);coordinator::clear::deleted=1*return",
             0,
         );
         c.wait_coordinator_crash(LONG);
-        restart(&mut c, "coordinator::clear::times=return(1/3600)", 2);
+        restart(&mut c, "coordinator::clear::times=return(1/2)", 2);
         wait_until(LONG, "what is replaced to go", || {
             let records = store.names("records/");
             let full = records.iter().filter(|n| n.ends_with("-full")).count();
@@ -919,7 +921,7 @@ fn a_deleted_orb_is_cleared() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
-    restart(&mut c, "coordinator::clear::times=return(1/8)", 2);
+    restart(&mut c, "coordinator::clear::times=return(1/6)", 2);
     let disk_of = || store.names("data/").len();
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     wait_until(LONG, "that it is deleted, in the store", || {
@@ -967,7 +969,7 @@ fn what_is_not_cleared() {
     };
     store.put(&stray);
     store.fake.as_ref().unwrap().with(|s| s.keeps_all = true);
-    let times = "coordinator::clear::times=return(1/3600)";
+    let times = "coordinator::clear::times=return(1/2)";
     restart(&mut c, times, 1);
     store.check_status(&c, true);
     std::thread::sleep(Duration::from_secs(4));

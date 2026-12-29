@@ -366,8 +366,14 @@ pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
         bail!("orb {orb} was used meanwhile");
     }
     bury(&tx, &rec, now)?;
+    // Later than anything that the store was told before.
+    let generation = rec.last_issued_generation + 1;
+    tx.execute(
+        "UPDATE orbs SET last_issued_generation = ?2 WHERE id = ?1",
+        params![orb.to_string(), generation as i64],
+    )?;
     let deleted = OrbState::known(StableOrbState::Deleted);
-    observe(&tx, orb, &deleted, rec.observation.generation, now)?;
+    observe(&tx, orb, &deleted, generation, now)?;
     tx.commit()?;
     Ok(())
 }

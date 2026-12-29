@@ -58,7 +58,7 @@ const COORDINATOR_CRASHES: [&str; 14] = [
     "coordinator::result_committed=20%return",
 ];
 /// Clears the store all the time, and asks it soon again after it did not show an orb.
-const OFTEN: &str = "coordinator::clear::times=return(1/3600);coordinator::freeing::again=return(1)";
+const OFTEN: &str = "coordinator::clear::times=return(1/2);coordinator::freeing::again=return(1)";
 
 struct Orb {
     amp: &'static str,
@@ -77,6 +77,7 @@ struct World<'a> {
     moves: Vec<std::thread::JoinHandle<Job>>,
     up: [bool; 3],
     log: Vec<String>,
+    begun: Instant,
 }
 
 impl World<'_> {
@@ -105,6 +106,7 @@ impl World<'_> {
             moves: Vec::new(),
             up: [true; 3],
             log: vec![format!("copies stay {keep} s")],
+            begun: Instant::now(),
         };
         for amp in ORBS {
             assert_ok(&w.c.dispatch("spawn", amp, &[]), "the first spawn");
@@ -120,6 +122,11 @@ impl World<'_> {
             w.write(i);
         }
         w
+    }
+
+    fn note(&mut self, what: String) {
+        let at = self.begun.elapsed().as_secs_f32();
+        self.log.push(format!("{at:5.1} {what}"));
     }
 
     fn file(&self, agent: &str, id: OrbId) -> PathBuf {
@@ -182,18 +189,18 @@ impl World<'_> {
             o.may.clear();
         }
         o.may.push(self.written);
-        self.log
-            .push(format!("write {} to {} on {on}", self.written, o.amp));
+        let amp = o.amp;
+        self.note(format!("write {} to {amp} on {on}", self.written));
     }
 
     fn restart_crashed(&mut self) {
         if !self.c.coordinator_runs() {
-            self.log.push("the coordinator crashed".into());
+            self.note("the coordinator crashed".into());
             self.c.start_coordinator(OFTEN);
         }
         for (i, a) in AGENTS.iter().enumerate() {
             if self.up[i] && !self.c.agent_runs(a) {
-                self.log.push(format!("{a} crashed"));
+                self.note(format!("{a} crashed"));
                 self.c.start_agent(a, "");
             }
         }
@@ -201,7 +208,7 @@ impl World<'_> {
 
     /// Everything is there again.
     fn heal(&mut self) {
-        self.log.push("all is there again".into());
+        self.note("all is there again".into());
         let s = self.store.fake.as_ref().unwrap();
         s.with(|s| (s.fail, s.fail_data) = (None, false));
         self.up = [true; 3];
@@ -229,7 +236,7 @@ impl World<'_> {
         }
         let j = job.join().unwrap();
         let why = j.stderr.trim().lines().last().unwrap_or_default();
-        self.log.push(format!("{op} {amp}: {} {why}", j.code));
+        self.note(format!("{op} {amp}: {} {why}", j.code));
         assert!(j.code == 0 || !why.is_empty(), "{op} does not say why");
         j.code == 0
     }
@@ -241,8 +248,7 @@ impl World<'_> {
                 continue;
             }
             let j = m.join().unwrap();
-            self.log
-                .push(format!("a move ended: {} {}", j.code, said(&j).trim()));
+            self.note(format!("a move ended: {} {}", j.code, said(&j).trim()));
         }
     }
 
@@ -250,7 +256,7 @@ impl World<'_> {
         self.join_moves(false);
         let i = self.r.below(2) as usize;
         let mut agent = self.r.below(3) as usize;
-        let mut n = self.r.below(20);
+        let mut n = self.r.below(24);
         // What is away comes back soon, as most of the time all is there.
         if self.r.below(2) == 0 {
             let fails = |s: &mut s3::State| s.fail.is_some() || s.fail_data;
@@ -310,13 +316,36 @@ impl World<'_> {
                 s.with(|s| (s.fail, s.fail_data) = (fail, fail_data));
                 format!("the store fails: {fail:?}, takes no data: {fail_data}")
             }
+            // It wakes on another agent, if it gets to the store first.
+            19..=22 => {
+                self.job("pause", i);
+                let (begun, id) = (Instant::now(), self.orbs[i].id);
+                let on = AGENTS.iter().position(|a| has_orb(&self.c, a, id));
+                let mut stored = false;
+                while begun.elapsed() < Duration::from_secs(6) && !stored {
+                    std::thread::sleep(Duration::from_millis(100));
+                    // It may have crashed.
+                    self.restart_crashed();
+                    let l = self.c.admin(&["orb", "list", "--json"]);
+                    let l: serde_json::Value = serde_json::from_str(&l.stdout).unwrap_or_default();
+                    let mut all = l["orbs"].as_array().into_iter().flatten();
+                    stored = all.any(|o| o["amp_orb_id"] == amp && o["stored"] == true);
+                }
+                if let Some(on) = on.filter(|_| self.r.below(3) > 0) {
+                    self.c.kill_agent(AGENTS[on]);
+                    self.up[on] = false;
+                }
+                self.restart_crashed();
+                self.job("spawn", i);
+                format!("{amp}, stored: {stored}, was on {on:?}")
+            }
             _ => {
                 let ms = 200 * (1 + self.r.below(15));
                 std::thread::sleep(Duration::from_millis(ms));
                 format!("wait {ms} ms")
             }
         };
-        self.log.push(did.clone());
+        self.note(did.clone());
         self.restart_crashed();
         self.check(&did);
         let i = self.r.below(2) as usize;
@@ -378,11 +407,11 @@ fn random_orbs_through_the_store() {
                         "seed {seed} holds: {} wakes, {} sleeps, {} moves done, {} crashes",
                         w.log
                             .iter()
-                            .filter(|l| l.starts_with("spawn") && l.contains(": 0 "))
+                            .filter(|l| l.contains(" spawn ") && l.contains(": 0 "))
                             .count(),
                         w.log
                             .iter()
-                            .filter(|l| l.starts_with("pause") && l.contains(": 0 "))
+                            .filter(|l| l.contains(" pause ") && l.contains(": 0 "))
                             .count(),
                         n("a move ended: 0"),
                         n("crashed"),

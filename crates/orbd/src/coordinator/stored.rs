@@ -22,9 +22,10 @@ use std::collections::HashMap;
 pub(crate) fn add_copy(c: &Connection, orb: OrbId, at: &Location, v: &OrbVersion) -> Result<()> {
     c.execute(
         "INSERT INTO copies(orb_id, agent, version, since_ms) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(orb_id, agent) DO UPDATE
-            SET version = excluded.version, since_ms = excluded.since_ms, fetched = 0
-            WHERE version <> excluded.version",
+         ON CONFLICT(orb_id, agent) DO UPDATE SET told_ms = NULL,
+            since_ms = iif(version = excluded.version, since_ms, excluded.since_ms),
+            fetched = iif(version = excluded.version, fetched, 0),
+            version = excluded.version",
         params![
             orb.to_string(),
             super::hosts::name(at),
@@ -88,10 +89,12 @@ fn replace(
     Ok(())
 }
 
-/// The agents with a copy of `orb` as `v`.
+/// The agents with a copy of `orb` as `v`, but those that were told to delete it.
 pub(crate) fn holders(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<Vec<String>> {
-    let mut st =
-        c.prepare_cached("SELECT agent FROM copies WHERE orb_id = ?1 AND version = ?2 ORDER BY 1")?;
+    let mut st = c.prepare_cached(
+        "SELECT agent FROM copies WHERE orb_id = ?1 AND version = ?2 AND told_ms IS NULL
+             ORDER BY 1",
+    )?;
     let rows = st.query_map(params![orb.to_string(), v.0], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

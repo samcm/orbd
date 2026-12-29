@@ -145,7 +145,9 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
         if fetch.is_some() && now.get(&id).is_some_and(|(v, _)| *v == version) {
             return Ok(()); // said again
         }
-        if let Some((_, cancel)) = now.remove(&id) {
+        // To delete an older copy says nothing of the version that is just arriving.
+        let ends = fetch.is_some() || now.get(&id).is_some_and(|(v, _)| *v == version);
+        if ends && let Some((_, cancel)) = now.remove(&id) {
             cancel.cancel();
         }
         fetch.map(|f| {

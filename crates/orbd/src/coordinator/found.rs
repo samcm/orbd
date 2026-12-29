@@ -582,6 +582,10 @@ impl Core {
                 let mut any = false;
                 for (_, k) in backup::unknown(&tx, Some(&thread))? {
                     let mut orb = k.orb;
+                    // Later than what the store says.
+                    let last = k.generation.max(orb.last_issued_generation) + 1;
+                    orb.last_issued_generation = last;
+                    orb.observation.generation = last;
                     orb.observation.state = OrbState::known(StableOrbState::Deleted);
                     orb.observation.observed_at_unix_ms = now;
                     if !k.deleted {

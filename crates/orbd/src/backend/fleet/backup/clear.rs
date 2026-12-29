@@ -2,40 +2,45 @@
 //!
 //! An orb needs its last whole record and what came after that, all that these name, and its
 //! newest statement of place. It needs its memory only while it is in the store as the version
-//! that the memory belongs to: once it woke, that is used. An orb that the store says was deleted
-//! needs nothing after a day ([`KEEP_DELETED`]). Its record and the statement stay for a month, so
-//! that a host that comes back with a copy is not taken for its owner.
+//! that the memory belongs to: once it woke, that is used. A deleted orb needs nothing but its
+//! record and the statement, and these for a month, so that a host that comes back with a copy is
+//! not taken for its owner.
 //!
-//! * Once an hour the store is listed and compared with the rows here, orb by orb. Only what the
-//!   listing before that had, and was not needed then either, is deleted, and only if it is still
-//!   not needed right then. By that time the signed requests of anybody who read it are over.
-//! * Nothing is touched of an orb that a host is just storing, fetching or checking, whose last
-//!   record is damaged, or of which the store has something that cannot be read or is not known
-//!   here: it says what it needs, or may.
-//! * Nor of any orb before an operator said that all hosts are back (`confirm-hosts`): the
+//! Space is cheap here, and orbs are not:
+//!
+//! * Once an hour the store is listed and compared with the rows here, orb by orb. Only what no
+//!   listing of a whole day ([`KEEP`]) showed to be needed is deleted, by the clock of this
+//!   process alone: after a restart the day begins anew, whatever a database or a record says.
+//! * With any doubt about an orb ([`super::doubt`]) nothing of it is touched, and its day begins
+//!   anew. Nor is anything of one that a host is just storing, fetching or checking.
+//! * A record that a listing lacks is read, and written again if it is lost. One that is not known
+//!   here is read in, and until then the orb may need anything.
+//! * Nor does anything go before an operator said that all hosts are back (`confirm-hosts`): the
 //!   database that has the memory's keys may be lost only for now.
 //! * Records go before what they name, and memory's key before the memory.
 //! * It never holds up a sleep or a wake: a failure is told and tried again an hour later.
 
 use super::super::Inner;
-use super::{Backups, Kind, object, objects, parse_name};
+use super::{At, Backups, Kind, object, objects, parse_name};
+use crate::coordinator::db::Db;
 use crate::coordinator::store;
 use crate::model::*;
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// How long the store keeps the disk of a deleted orb, and then what says that it was deleted.
-pub const KEEP_DELETED: Duration = Duration::from_secs(24 * 3600);
+/// How long nothing may have needed what is deleted.
+const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// How long the store keeps what says that an orb was deleted, before it is not needed.
 const KEEP_WORD: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Requests at a time.
 const AT_ONCE: usize = 16;
 /// How many objects go before the coordinator looks after the backups again.
 const IN_A_ROW: usize = 200;
 
-/// How often, and [`KEEP_DELETED`].
+/// How often, and [`KEEP`].
 fn times() -> (Duration, Duration) {
     // Seconds, `every,keep`.
     fail::fail_point!("coordinator::clear::times", |v| {
@@ -44,12 +49,7 @@ fn times() -> (Duration, Duration) {
         let mut next = || Duration::from_secs(v.next().expect("two numbers"));
         (next(), next())
     });
-    (Duration::from_secs(3600), KEEP_DELETED)
-}
-
-/// Whether nothing is left of the disk of an orb that was deleted at `ms`, or may be.
-pub fn cleared(ms: u64) -> bool {
-    unix_ms_now().saturating_sub(ms) > times().1.as_millis() as u64
+    (Duration::from_secs(3600), KEEP)
 }
 
 /// How far it is.
@@ -59,9 +59,8 @@ pub(super) struct Clearing {
     listed: Option<Instant>,
     /// What was listed of each orb and is still to be looked at.
     left: BTreeMap<OrbId, Vec<String>>,
-    /// What was not needed the last time, and this time.
-    before: HashSet<String>,
-    now: HashSet<String>,
+    /// What no listing showed to be needed, since the one from then.
+    since: HashMap<String, Instant>,
 }
 
 impl Clearing {
@@ -82,12 +81,15 @@ struct Needs {
     place: Option<String>,
     /// The orb sleeps with the memory of this record.
     memory: Option<String>,
-    /// Since when it is deleted.
+    /// When it was deleted, by the store.
     deleted_ms: Option<u64>,
 }
 
 /// None: nothing of the orb may be touched now.
 fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
+    if super::doubt(c, orb)?.is_some() {
+        return Ok(None);
+    }
     let id = orb.to_string();
     if c.prepare_cached("SELECT 1 FROM trips WHERE orb_id = ?1")?
         .exists([&id])?
@@ -95,50 +97,29 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
         return Ok(None);
     }
     let mut st = c.prepare_cached(
-        "SELECT name, sealed, version, seq, damaged_ms IS NOT NULL FROM backups
-         WHERE orb_id = ?1 ORDER BY seq",
+        "SELECT name, sealed, version FROM backups WHERE orb_id = ?1 ORDER BY seq",
     )?;
     struct Kept {
         name: String,
         sealed: Vec<u8>,
         version: Option<String>,
-        seq: i64,
-        damaged: bool,
     }
     let row = |r: &rusqlite::Row| {
         Ok(Kept {
             name: r.get(0)?,
             sealed: r.get(1)?,
             version: r.get(2)?,
-            seq: r.get(3)?,
-            damaged: r.get(4)?,
         })
     };
     let rows = st
         .query_map([&id], row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let place: Option<(String, i64, bool, i64)> = {
-        let mut st = c.prepare_cached(
-            "SELECT name, seq, agent IS NULL AND version IS NULL, at_ms FROM places
-             WHERE orb_id = ?1",
-        )?;
-        let mut all = st.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        all.next().transpose()?
-    };
-    let known = store::get_orb(c, orb)?;
-    let here =
-        known.filter(|o| !matches!(o.observation.state.last_known(), StableOrbState::Deleted));
-    let last = rows.iter().map(|r| r.seq).max().unwrap_or(0);
-    let deleted_ms = place
-        .as_ref()
-        .filter(|p| p.2 && p.1 > last)
-        .map(|p| p.3 as u64);
-    // The store says that it was deleted, and this database has it: not decided here.
-    if deleted_ms.is_some() && here.is_some()
-        || deleted_ms.is_none() && rows.iter().any(|r| r.damaged)
-    {
-        return Ok(None);
-    }
+    let mut st = c.prepare_cached("SELECT name FROM places WHERE orb_id = ?1")?;
+    let place = st.query_map([&id], |r| r.get(0))?.next().transpose()?;
+    // By both, as there is no doubt.
+    let word = super::words(c, Some(orb))?.remove(&orb);
+    let deleted_ms = word.filter(|w| w.at == At::Deleted).map(|w| w.at_ms);
+    let here = store::get_orb(c, orb)?.filter(|_| deleted_ms.is_none());
     let at = here.as_ref().and_then(|o| o.location.stored());
     let memory = rows
         .iter()
@@ -147,7 +128,7 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
     Ok(Some(Needs {
         memory,
         records: rows.into_iter().map(|r| (r.name, r.sealed)).collect(),
-        place: place.map(|p| p.0),
+        place,
         deleted_ms,
     }))
 }
@@ -156,18 +137,15 @@ impl Backups {
     /// Which of the objects `listed` of `orb` nothing needs, records first.
     fn unneeded(&self, orb: OrbId, listed: &[String], n: &Needs) -> Result<Vec<String>> {
         let scope = format!("orb-{orb}");
-        let old = |keep: Duration| {
-            let since = n.deleted_ms.map(|t| unix_ms_now().saturating_sub(t));
-            since.is_some_and(|s| s > keep.as_millis() as u64)
-        };
-        let (mut keep, mut last) = (HashSet::new(), 0);
+        let since = n.deleted_ms.map(|t| unix_ms_now().saturating_sub(t));
+        let word_is_old = since.is_some_and(|s| s > KEEP_WORD.as_millis() as u64);
+        let mut keep = HashSet::new();
         for (name, sealed) in &n.records {
-            last = last.max(super::seq_of(name).unwrap_or(0));
-            if old(KEEP_WORD) {
+            if word_is_old {
                 continue;
             }
             keep.insert(name.clone());
-            if old(times().1) {
+            if since.is_some() {
                 continue;
             }
             let r = self.open_record(name, sealed)?;
@@ -180,31 +158,87 @@ impl Backups {
                 keep.extend(objects(&r.scope, &m.manifest, &m.packs).map(|(n, _)| n));
             }
         }
-        keep.extend(n.place.clone().filter(|_| !old(KEEP_WORD)));
-        let place = n.place.as_deref().and_then(super::seq_of).unwrap_or(0);
-        let mut out = Vec::new();
-        for name in listed.iter().filter(|n| !keep.contains(*n)) {
-            let known = match parse_name(name) {
-                Some((s, seq, Kind::Place)) => s == scope && seq <= place.max(last),
-                Some((s, seq, _)) => s == scope && seq <= last,
-                None => object(name, &scope).is_some(),
-            };
-            if !known {
-                return Ok(Vec::new()); // it may need anything
-            }
-            out.push(name.clone());
+        keep.extend(n.place.clone().filter(|_| !word_is_old));
+        let strange =
+            |n: &String| parse_name(n).is_none_or(|p| p.0 != scope) && object(n, &scope).is_none();
+        if listed.iter().any(strange) {
+            return Ok(Vec::new()); // it may need anything
         }
+        let mut out: Vec<String> = listed.to_vec();
+        out.retain(|n| !keep.contains(n));
         out.sort_by_key(|n| !n.starts_with("records/"));
         Ok(out)
+    }
+
+    /// Which of `listed`, all that the store has of `orb`, nothing needs. With any doubt, none.
+    /// The caller holds `saving`.
+    async fn of_no_use(&self, db: &Db, orb: OrbId, listed: &[String]) -> Result<Vec<String>> {
+        let scope = format!("orb-{orb}");
+        {
+            let mut now = self.now();
+            let of_it = |n: &String| parse_name(n).is_some_and(|p| p.0 == scope);
+            now.unreadable.retain(|n| !of_it(n) || listed.contains(n));
+            if now.no_delete.is_some()
+                || now.tasks.iter().any(|t| t.orb.id == orb)
+                || now.settling.contains_key(&orb)
+                || now.checks.values().any(|c| c.of(&scope))
+                || now.unreadable.iter().any(of_it)
+            {
+                return Ok(Vec::new());
+            }
+        }
+        let names = db.call(move |c| {
+            let sql = "SELECT name FROM backups WHERE orb_id = ?1
+                       UNION ALL SELECT name FROM places WHERE orb_id = ?1";
+            let mut st = c.prepare_cached(sql)?;
+            let names = st.query_map([orb.to_string()], |r| r.get::<_, String>(0))?;
+            Ok(names.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        let here = names.await?;
+        // Of each kind the newest here. One that is newer may be all that there is: so is a whole
+        // one after which only a part was read.
+        let newest = |kinds: &[Kind]| {
+            let all = here.iter().filter_map(|n| parse_name(n));
+            all.filter(|p| kinds.contains(&p.2)).map(|p| p.1).max()
+        };
+        let whole = newest(&[Kind::Full]);
+        let last = newest(&[Kind::Full, Kind::Part]);
+        let new = listed.iter().filter(|n| !here.contains(n)).any(|n| {
+            parse_name(n).is_some_and(|(_, seq, kind)| match kind {
+                Kind::Full => Some(seq) > whole,
+                Kind::Part => Some(seq) > last,
+                Kind::Place => Some(seq) > last.max(newest(&[Kind::Place])),
+            })
+        });
+        if new {
+            let unreadable = self.read_in(db, listed).await?;
+            self.now().unreadable.extend(unreadable);
+            return Ok(Vec::new());
+        }
+        let mut lacks = here;
+        lacks.retain(|n| !listed.contains(n));
+        if !lacks.is_empty() {
+            for n in lacks {
+                self.keep_record(db, &n).await?;
+            }
+            return Ok(Vec::new());
+        }
+        let needs = db.call(move |c| {
+            let ready = store::hosts_unconfirmed(c)?.is_none();
+            Ok(if ready { needs(c, orb)? } else { None })
+        });
+        match needs.await? {
+            Some(needs) => self.unneeded(orb, listed, &needs),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
 impl Inner {
     /// Goes on with clearing the store, for about a second.
     pub(super) async fn clear(&self, b: &Backups, state: &mut Clearing) -> Result<()> {
-        let (every, _) = times();
+        let (every, keep) = times();
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
-            state.before = std::mem::take(&mut state.now);
             state.listed = Some(Instant::now());
             let mut bytes = 0;
             for what in ["records/", "data/"] {
@@ -219,35 +253,31 @@ impl Inner {
                 }
             }
             b.now().bytes = bytes;
+            let there: HashSet<&String> = state.left.values().flatten().collect();
+            state.since.retain(|n, _| there.contains(n));
         }
+        let at = state.listed.unwrap_or_else(Instant::now);
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(1)
             && let Some((orb, listed)) = state.left.pop_first()
         {
+            let is_data = |n: &String| n.starts_with("data/");
+            match listed.iter().any(is_data) {
+                true => b.now().empty.remove(&orb),
+                false => b.now().empty.insert(orb),
+            };
             // Nobody writes a record or a statement, or has an orb restored, meanwhile.
             let _one = b.saving.lock().await;
-            let kept = {
-                let now = b.now();
-                let scope = format!("orb-{orb}");
-                let unreadable = |n: &String| parse_name(n).is_some_and(|p| p.0 == scope);
-                now.no_delete.is_some()
-                    || now.tasks.iter().any(|t| t.orb.id == orb)
-                    || now.settling.contains_key(&orb)
-                    || now.checks.values().any(|c| c.of(&scope))
-                    || now.unreadable.iter().any(unreadable)
-            };
-            if kept {
-                continue;
+            let mut due = b.of_no_use(&self.db, orb, &listed).await?;
+            for n in &listed {
+                if !due.contains(n) {
+                    state.since.remove(n);
+                }
             }
-            let read = self.db.call(move |c| {
-                let ready = store::hosts_unconfirmed(c)?.is_none();
-                Ok(if ready { needs(c, orb)? } else { None })
+            due.retain(|n| {
+                let since = state.since.entry(n.clone()).or_insert(at);
+                at.duration_since(*since) >= keep
             });
-            let Some(needs) = read.await? else { continue };
-            let unneeded = b.unneeded(orb, &listed, &needs)?;
-            let known = |n: &&String| state.before.contains(*n);
-            let due: Vec<String> = unneeded.iter().filter(known).cloned().collect();
-            state.now.extend(unneeded);
             if due.is_empty() {
                 continue;
             }
@@ -257,7 +287,9 @@ impl Inner {
             let gone = part.clone();
             // Its key first: no memory is then something that got lost.
             let names = part.clone();
-            self.db.call(move |c| forget(c, orb, &names)).await?;
+            if !self.db.call(move |c| forget(c, orb, &names)).await? {
+                continue;
+            }
             let (records, data): (Vec<_>, Vec<_>) =
                 part.into_iter().partition(|n| n.starts_with("records/"));
             for names in [records, data] {
@@ -289,10 +321,14 @@ impl Inner {
                     Ok(tx.commit()?)
                 })
                 .await?;
+            let part: HashSet<String> = gone.into_iter().collect();
+            let left = listed.into_iter().filter(|n| !part.contains(n));
+            let left: Vec<String> = left.collect();
+            if !left.iter().any(is_data) {
+                b.now().empty.insert(orb);
+            }
             if !all {
-                let part: HashSet<String> = gone.into_iter().collect();
-                let left = listed.into_iter().filter(|n| !part.contains(n));
-                state.left.insert(orb, left.collect());
+                state.left.insert(orb, left);
             }
         }
         Ok(())
@@ -300,15 +336,19 @@ impl Inner {
 }
 
 /// The keys of the memory of `orb` that is among `names`, and of what never was all there: no
-/// backup of it is under way.
-fn forget(c: &mut Connection, orb: OrbId, names: &[String]) -> Result<()> {
+/// backup of it is under way. False if there is a doubt about it by now.
+fn forget(c: &mut Connection, orb: OrbId, names: &[String]) -> Result<bool> {
     let (id, scope) = (orb.to_string(), format!("orb-{orb}"));
     let tx = c.transaction()?;
+    if super::doubt(&tx, orb)?.is_some() {
+        return Ok(false);
+    }
     let tasks = names.iter().filter_map(|n| object(n, &scope));
     for task in tasks.map(|(t, _)| t).collect::<HashSet<_>>() {
         tx.execute("DELETE FROM memories WHERE task = ?1", [task])?;
     }
     let half = "DELETE FROM memories WHERE orb_id = ?1 AND backup IS NULL";
     tx.execute(half, [id])?;
-    Ok(tx.commit()?)
+    tx.commit()?;
+    Ok(true)
 }
