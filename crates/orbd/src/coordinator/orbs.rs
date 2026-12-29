@@ -70,7 +70,7 @@ struct Snapshot {
     failed_deletes: HashMap<OrbId, DeleteLeft>,
     /// Where orbs being moved are going.
     moving_to: HashMap<OrbId, String>,
-    /// What only an agent that was removed has.
+    /// Started, and on an agent that was removed.
     lost: HashSet<OrbId>,
 }
 
@@ -588,6 +588,8 @@ impl OrbsService {
             if let Some(v) = views.get(&orb.id).filter(|v| doubt(v)) {
                 wake_blockers.push(blocker(FailureCode::BackendUnavailable, v.problem.clone()));
             }
+            // With a move that is not over, or a copy elsewhere, there may be one to go back to.
+            let lost = snap.lost.contains(&orb.id) && !views.contains_key(&orb.id);
             drop(views);
             let mut failures = failing(&outcomes(orb, *created, commands, &snap.requests));
             let failures_since_success = failures.len() as u32;
@@ -618,7 +620,7 @@ impl OrbsService {
                 agent_id,
                 state: if *tombstoned {
                     "deleting".into()
-                } else if snap.lost.contains(&orb.id) {
+                } else if lost {
                     "lost".into()
                 } else {
                     state_label(state)

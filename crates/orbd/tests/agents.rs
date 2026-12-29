@@ -1401,7 +1401,7 @@ fn orbs_of_an_agent_removed_by_force_are_lost() {
     assert!(status.contains(counted), "{status}");
     let show = c.admin(&["orb", "show", "amp-1"]).stdout;
     assert!(
-        show.contains("start a new one"),
+        show.contains("no other agent has said that it has a copy"),
         "{show}"
     );
 }
