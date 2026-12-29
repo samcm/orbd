@@ -1261,6 +1261,21 @@ fn an_agent_whose_certificate_expired_comes_back() {
     assert!(c.logs().contains("agent certificate renewed"));
 }
 
+/// So does one whose certificate expires while it waits, as by its host's suspension.
+#[test]
+fn an_agent_notices_that_its_certificate_expired_meanwhile() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "agent::renew_check_ms=return(500)");
+    c.wait_connected(1);
+    let (old, _) = expire_certificate(&c, "agent-a");
+    let file = c.root().join("agents/agent-a/state/identity/agent.pem");
+    wait_until(Duration::from_secs(15), "a new certificate", || {
+        std::fs::read_to_string(&file).unwrap() != old
+    });
+    c.wait_connected(1);
+}
+
 /// An expired certificate opens nothing by itself, and only the key that the agent is
 /// registered with renews it, until the agent is removed.
 #[test]
@@ -1306,7 +1321,7 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
         .map_err(|s| s.code())
     };
     let identity = |cert: &str| Some(Identity::from_pem(cert, &key));
-    use tonic::Code::{InvalidArgument, PermissionDenied, Unauthenticated};
+    use tonic::Code::{InvalidArgument, PermissionDenied, ResourceExhausted, Unauthenticated};
     assert_eq!(fetch(None), Unauthenticated);
     let refused = fetch(identity(&cert));
     assert!(
@@ -1318,7 +1333,22 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
     assert_eq!(renew("agent-a", &other), Err(PermissionDenied), "a key");
     assert_eq!(renew("agent-b", &key), Err(PermissionDenied), "an agent");
     assert_eq!(renew("agent-c", &key), Err(PermissionDenied), "no agent");
+    // As often as they ask, others neither use up the agent's renewals nor fill the log.
+    for _ in 0..100 {
+        assert_eq!(renew("agent-a", &other), Err(PermissionDenied));
+        assert_eq!(renew("agent-c", &other), Err(PermissionDenied));
+    }
+    let b = c.root().join("agents/agent-b/state/identity");
+    let read = |f: &str| std::fs::read(b.join(f)).unwrap();
+    let b = Identity::from_pem(read("agent.pem"), read("agent.key"));
+    let old = rt.block_on(async { client(Some(b)).renew(pb::RenewRequest::default()).await });
+    assert!(old.unwrap_err().message().contains("version is too old"));
     let new = renew("agent-a", &key).unwrap();
+    assert_eq!(renew("agent-a", &key), Err(ResourceExhausted), "again");
+    let logged = |what: &str| c.logs().matches(what).count();
+    assert_eq!(logged("not the key that the agent has"), 2, "a and b");
+    assert_eq!(logged("no such agent"), 1);
+    assert_eq!(logged("version is too old"), 1);
     let new = orbd::pki::der_to_pem("CERTIFICATE", &new[0]);
     let taken = fetch(identity(&new));
     assert_ne!(taken, Unauthenticated, "it is let in with the new one");
@@ -1370,7 +1400,10 @@ fn orbs_of_an_agent_removed_by_force_are_lost() {
     let counted = "1 orbs: 0 running, 0 asleep, 1 lost with a removed agent";
     assert!(status.contains(counted), "{status}");
     let show = c.admin(&["orb", "show", "amp-1"]).stdout;
-    assert!(show.contains("start a new one"), "{show}");
+    assert!(
+        show.contains("start a new one"),
+        "{show}"
+    );
 }
 
 /// `orbd status` names a provider whose token Amp rejects, until it takes one.

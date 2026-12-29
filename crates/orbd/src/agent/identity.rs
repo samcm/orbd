@@ -26,6 +26,9 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 const RENEW_RETRY: Duration = Duration::from_secs(600);
 /// The same once the certificate has expired, so that no session can be had.
 const RENEW_SOON: Duration = Duration::from_secs(10);
+/// How often to look whether it is time: sleeping does not count time that the host was
+/// suspended, nor a clock that is set.
+const RENEW_CHECK: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize)]
 struct Enrollment {
@@ -231,7 +234,8 @@ impl Identity {
 
     /// When to renew: two thirds into the certificate's life, ± 1/18 of it (about day 60 ± 5 of
     /// 90), or None: at once, as it has expired.
-    fn renew_at_ms(&self) -> Result<Option<u64>> {
+    /// `spot` in 0..1 is where in that spread.
+    fn renew_at_ms(&self, spot: f64) -> Result<Option<u64>> {
         let pem = std::fs::read_to_string(self.path("agent.pem"))?;
         let der = pki::pem_body(&pem)?;
         let info = pki::cert_info(&der)?;
@@ -241,7 +245,7 @@ impl Identity {
         }
         let life = info.not_after_ms.saturating_sub(info.not_before_ms);
         let spread = life / 9;
-        let jitter = rand::random::<u64>() % (spread + 1);
+        let jitter = (spread as f64 * spot) as u64;
         Ok(Some(
             info.not_before_ms + life * 2 / 3 - spread / 2 + jitter,
         ))
@@ -278,8 +282,13 @@ pub(crate) async fn renew_loop(sh: Arc<Shared>) {
             }
         }
     };
+    // `agent::renew_check_ms=return(<ms>)`, for tests.
+    let check = fail::eval("agent::renew_check_ms", |ms| ms?.parse().ok())
+        .flatten()
+        .map_or(RENEW_CHECK, Duration::from_millis);
+    let spot = rand::random();
     loop {
-        let at = match id.renew_at_ms() {
+        let at = match id.renew_at_ms(spot) {
             Ok(at) => at,
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "reading agent certificate");
@@ -295,8 +304,11 @@ pub(crate) async fn renew_loop(sh: Arc<Shared>) {
         };
         let now = crate::model::unix_ms_now();
         let wait = Duration::from_millis(at.unwrap_or_default().saturating_sub(now));
-        if !sleep(wait).await {
-            return;
+        if !wait.is_zero() {
+            if !sleep(wait.min(check)).await {
+                return;
+            }
+            continue;
         }
         match id.renew().await {
             Ok(()) => {

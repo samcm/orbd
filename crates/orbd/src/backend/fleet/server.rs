@@ -15,7 +15,7 @@ use futures::Stream;
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_server::{AgentControl, AgentControlServer};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
@@ -38,6 +38,11 @@ const SERVER_CERT_ROTATION: Duration = Duration::from_secs(30 * 24 * 3600);
 const ENROLL_BURST: usize = 30;
 const ENROLL_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CSR_BYTES: usize = 4096;
+/// The least time between two certificates for one agent, which tries again after ten seconds
+/// at the earliest. Only a request signed with its key counts, so nobody else can use it up.
+const RENEW_GAP: Duration = Duration::from_secs(5);
+/// Refused renewals are logged this often for each reason, by agent, all unknown ones together.
+const REFUSED_LOG_GAP: Duration = Duration::from_secs(60);
 
 fn tls_config(inner: &Inner, hosts: &[String]) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let provider = Arc::new(crate::pki::crypto_provider());
@@ -144,6 +149,7 @@ pub(super) async fn serve(inner: Arc<Inner>, config: &CoordinatorConfig) -> anyh
         .add_service(AgentControlServer::new(Service {
             inner,
             enrollments: Mutex::default(),
+            refusals: Mutex::default(),
         }));
     tracing::info!(listen = %config.listen, "AgentControl listening (TLS)");
     tokio::spawn(async move {
@@ -206,6 +212,8 @@ struct Service {
     inner: Arc<Inner>,
     /// Recent enrollment attempts, for rate limiting.
     enrollments: Mutex<VecDeque<Instant>>,
+    /// When a refused renewal was last logged, by agent ("" for any that is not known) and why.
+    refusals: Mutex<HashMap<(String, &'static str), Instant>>,
 }
 
 /// The verified client certificate of `request`, and the agent id it names.
@@ -257,6 +265,23 @@ impl Service {
 }
 
 impl Service {
+    /// Refuses a renewal. `known`: the registered agent it is for, whoever asks. Anyone can ask,
+    /// as often as they like, so not each one is logged, and they are not told which agents exist.
+    fn no_renewal(&self, known: Option<&str>, why: &'static str) -> Status {
+        metrics::counter!("orbd_fleet_auth_rejected_total").increment(1);
+        let mut logged = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (known.unwrap_or_default().to_owned(), why);
+        if logged
+            .get(&key)
+            .is_none_or(|t| t.elapsed() >= REFUSED_LOG_GAP)
+        {
+            logged.insert(key, Instant::now());
+            let agent_id = known.unwrap_or("unknown");
+            tracing::warn!(agent_id, reason = why, "certificate renewal refused");
+        }
+        Status::permission_denied("not an active agent with this key")
+    }
+
     /// The active agent that makes `request`: its certificate is current and for the key
     /// it is registered with.
     fn agent_of<T>(&self, request: &Request<T>) -> Result<AgentId, Status> {
@@ -430,20 +455,44 @@ impl AgentControl for Service {
         &self,
         request: Request<pb::RenewRequest>,
     ) -> Result<Response<pb::RenewResponse>, Status> {
+        // Agents up to v0.6 say who they are by their certificate only.
+        let before = client_cert(&request).ok().map(|(id, _)| id);
         let r = request.into_inner();
         let (agent, csr) = (r.agent_id, r.csr_der);
-        if csr.len() > MAX_CSR_BYTES || agent.len() > 64 {
-            return Err(Status::invalid_argument("malformed renewal request"));
+        if agent.is_empty() {
+            let why = "the agent's version is too old to renew its certificate: update it";
+            self.no_renewal(before.as_deref(), why);
+            return Err(Status::permission_denied(why));
         }
-        let csr_key =
-            pki::csr_key_sha256(&csr).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let slot = AgentId::new(agent.clone());
-        let active = |s: &AgentSlot| !s.removed && s.key_sha256 == csr_key;
-        if !self.inner.lock().agents.get(&slot).is_some_and(active) {
-            // Anyone can ask, as often as they like: not logged here, the agent does.
-            return Err(Status::permission_denied(format!(
-                "agent {agent} is not active with this key"
-            )));
+        // Cheapest first: what a stranger sends gets no signature verified.
+        let found = {
+            let st = self.inner.lock();
+            let known = st.agents.get(&slot);
+            known.map(|s| (s.removed, s.key_sha256.clone(), s.renewed))
+        };
+        let Some((removed, csr_key, renewed)) = found else {
+            return Err(self.no_renewal(None, "no such agent"));
+        };
+        if removed {
+            return Err(self.no_renewal(Some(&agent), "the agent was removed"));
+        }
+        if csr.len() > MAX_CSR_BYTES || !pki::csr_names_key(&csr, &csr_key) {
+            return Err(self.no_renewal(Some(&agent), "not the key that the agent has"));
+        }
+        let early = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < RENEW_GAP);
+        let too_often = || Status::resource_exhausted("renewed just now; retry later");
+        if early(renewed) {
+            return Err(too_often());
+        }
+        if !pki::csr_key_sha256(&csr).is_ok_and(|k| k == csr_key) {
+            return Err(self.no_renewal(Some(&agent), "not signed with the agent's key"));
+        }
+        if let Some(s) = self.inner.lock().agents.get_mut(&slot) {
+            if early(s.renewed) {
+                return Err(too_often());
+            }
+            s.renewed = Some(Instant::now());
         }
         let (der, _) = self.inner.ca.issue_agent(&agent, &csr).map_err(internal)?;
         let not_after = pki::cert_info(&der).map_err(internal)?.not_after_ms;

@@ -122,6 +122,8 @@ struct AgentSlot {
     missing_start: bool,
     /// Project snapshot keys the agent holds: from its Hello, plus later publications.
     snapshots: HashSet<String>,
+    /// When it last renewed its certificate.
+    renewed: Option<Instant>,
 }
 
 struct Session {
@@ -149,6 +151,7 @@ impl AgentSlot {
             refused: None,
             missing_start: false,
             snapshots: HashSet::new(),
+            renewed: None,
         }
     }
 
