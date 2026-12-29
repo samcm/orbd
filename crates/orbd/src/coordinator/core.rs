@@ -1019,7 +1019,7 @@ impl Core {
             .await?
         {
             Ok(p) => p,
-            Err(r) => return Ok(Err(Some(r).filter(|_| placed.kept_for_wakes))),
+            Err(r) => return Ok(Err(placed.kept_for_wakes.then_some(r))),
         };
         if p.new_orb
             .as_ref()
