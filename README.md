@@ -6,17 +6,17 @@
 
 Run [Amp orbs](https://ampcode.com/docs/orbs/self-hosted) on your own machines.
 
+Amp is a coding agent, and an orb is the computer that one of its threads works on. orbd's
+**coordinator** takes jobs from Amp. Its **agent**, one per host, runs each orb in a small VM.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/how-orbd-works-dark.svg">
     <img src="assets/how-orbd-works-light.svg" width="830" alt="orbd runs Amp orbs on your own machines. The coordinator puts a thread's orb on a host with room. A quiet orb sleeps in the optional object store, and a new message wakes it on any host with room. You can also move it to the host you choose.">
   </picture>
   <br>
-  <sub>The object store is still being built: today an orb sleeps and wakes on the host it started on.</sub>
+  <sub>Still being built: today an orb wakes only on the host it started on. The object store holds backups.</sub>
 </p>
-
-Amp is a coding agent, and an orb is the computer that one of its threads works on. orbd's
-**coordinator** takes jobs from Amp. Its **agent**, one per host, runs each orb in a small VM.
 
 - **Quiet orbs sleep** and free their memory. The next message wakes them, programs still running.
 - **Orbs are kept apart** from each other and from your home network. They do reach the internet.
@@ -64,7 +64,7 @@ docker run -d --name orbd-agent --network orbd --restart unless-stopped --stop-t
   -e ORBD_IMAGE_ALLOW='us-central1-docker.pkg.dev/amp-prod-0/amp-orb/*' ghcr.io/samcm/orbd agent
 ```
 
-**5. Wait for Amp's image,** several GB, then check:
+**5. Wait for Amp's image,** several GB. The log is silent meanwhile. Then check:
 
 ```sh
 docker logs -f orbd-agent       # until "image ready", then Ctrl-C

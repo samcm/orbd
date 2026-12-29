@@ -29,7 +29,7 @@ orb_types:
       domains:
         - ampcode.com
         - "*.ampcode.com"
-        - storage.googleapis.com          # tools that the Amp CLI fetches
+        - storage.googleapis.com          # the Amp CLI's tools; opens every Google bucket
         - github.com                      # your repository, if it is there
         - api.github.com
         - codeload.github.com
@@ -49,9 +49,10 @@ your projects install from, such as `registry.npmjs.org`.
 **Know the limits:**
 
 - The list opens addresses, not names. If one site on a CDN is open, others on it may be too.
-- An orb can send data to whatever is allowed.
+- An orb can send data to whatever is allowed, with `*` also in DNS lookups.
 
-**After you change a list,** an orb gets it the next time it wakes. To apply it now, pause the orb.
+**After you change a list,** restart the coordinator. An orb gets the list when it next wakes. To apply it
+now, pause the orb.
 
 **An orb that was created without `egress` stays unrestricted for life.** To end that, delete it.
 

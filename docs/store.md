@@ -36,7 +36,8 @@ A sleeping orb still wakes on its own host only.
    docker exec orbd orbd orb backups --use-bucket
    ```
 
-4. Check with `orbd status`. After an orb fell asleep, `orbd orb backups` lists it.
+4. Check with `docker exec orbd orbd status`. After an orb fell asleep, `docker exec orbd orbd orb backups`
+   lists it.
 
 ## Save the key
 
@@ -59,8 +60,8 @@ Never delete anything there by hand: it may be the only copy of an orb whose hos
 
 ## Check the backups
 
-Once a day, orbd compares what is there with what it needs. To read everything back, run
-`orbd orb check-backup --all`.
+`docker exec orbd orbd status` says which backups fail and why. Once a day, orbd compares what is
+there with what it needs. To read everything back, run `docker exec orbd orbd orb check-backup --all`.
 
 Use one coordinator per bucket. If a second one opens it, the first stops storing.
 

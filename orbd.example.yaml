@@ -66,7 +66,7 @@ orb_types:
 #  capacity: { vcpus: 4, memory_mib: 8192 }  # what may run at once: your spending limit
 #  auto_stop_secs: 86400                     # the default; 0: never. The free trial needs 7200
 #  api_url: https://boat.dev/api/v1
-# Where new orbs go, in this order. Boat counts only if it is set up.
+# Where new orbs go, in this order. Only together with `boat:`.
 #prefer: [local, boat]
 
 # Starts your hosts when an orb needs one, and stops them when none runs. One command for

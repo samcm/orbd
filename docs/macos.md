@@ -58,8 +58,9 @@ macOS cannot give an orb a network of its own. So orbs run with a group of their
    sudo pfctl -E
    ```
 
-6. Keep them loaded. Reboots, network changes and other software can drop them. Let a root LaunchDaemon
-   look every 30 seconds, and repeat step 5.
+6. Keep them loaded. Reboots, network changes and other software can drop them, and running orbs then
+   reach your network. Let a root LaunchDaemon look every 30 seconds. If the rules are gone, it loads
+   them. If `pf` is off, it runs `pfctl -E`.
 
 ## Check it
 

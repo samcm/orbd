@@ -23,7 +23,7 @@ boat:
 ## What it cannot do
 
 - Sleep keeps files, but not running programs.
-- **Boat may delete an orb that slept for 14 days.** So keep `idle_orb_ttl_days` below that.
+- **Boat may delete an orb that slept for 14 days.**
 - Orbs stay at Boat: they cannot be moved or backed up.
 - Orbs with `/dev/kvm`, `arm64`, `egress` or a `pool` never go there.
 - `disk_gib` does not count, and project snapshots do not work.
@@ -33,6 +33,6 @@ If a sandbox is gone, its orb does not wake. `orbd orb delete --force <orb>` let
 ## Stop using it
 
 1. Set `prefer: [local]`, so that no new orbs go there. Restart the coordinator.
-2. Delete the orbs at Boat. `orbd orb list` names them.
+2. Push their work, then delete the orbs that `orbd orb list` shows at `boat`. Go on when none is left.
 3. Remove `boat:`. **Not earlier:** without it, orbs there can neither wake nor be deleted, and may go on
    costing money.

@@ -1,6 +1,6 @@
 # Setup
 
-Start with the [quick start](../README.md#quick-start). This page is for what comes after it.
+What comes after the [quick start](../README.md#quick-start).
 
 ## Check a host
 
@@ -18,7 +18,7 @@ docker exec orbd-agent orbd doctor
 Add a line to `orb_types` in `orbd.yaml`, and the same name in Amp. Then run `docker restart orbd`.
 All fields are in [`orbd.example.yaml`](../orbd.example.yaml).
 
-An orb keeps its type. To change it, [swap the orb](operations.md#change-an-orbs-type).
+An orb keeps its type. To change it, [swap the orb](operations.md#change-an-orbs-size-or-type).
 
 ## Add a host
 
@@ -35,10 +35,17 @@ docker restart orbd
 docker exec orbd orbd join-token host-2 --url https://192.0.2.10:7443
 ```
 
-On the new host, run the agent as in the quick start, with this token and without `--network orbd`.
+On the new host, run step 4 of the quick start with `token='<this token>' &&` as its first line, and
+without `--network orbd`.
 Then `docker exec orbd orbd agent list` shows both.
 
 Give each host a name of its own. After you remove a host, its name cannot be used again.
+
+## Change an agent's settings
+
+They are environment variables, listed by `orbd agent --help`. Run
+`docker stop orbd-agent && docker rm orbd-agent`, then its `docker run` with the new `-e`, but without
+`ORBD_JOIN`.
 
 ## Allow `/dev/kvm`
 
@@ -56,11 +63,13 @@ New orbs go to the host with the most room.
 - **Pool:** an orb type with `pool: spot` goes only to hosts with `-e ORBD_POOL=spot`. The name is yours
   to choose. Hosts and types without one are in the pool `default`.
 
-Restart the hosts with their pool first, then change `orb_types`. Orbs that exist stay where they are.
+First [set the pool on the agents](#change-an-agents-settings), then change `orb_types`. Orbs that exist
+stay where they are.
 
 ## Put orb disks on XFS
 
-New orbs then share space with the image and start faster. On ext4, each is a full copy.
+New orbs then share space with the image and start faster. On ext4, each is a full copy. Do this for a new
+agent. One that has orbs loses them, so [empty it](operations.md#empty-a-host) first.
 
 - Mount an XFS disk, and start the agent with `-v /srv/orbd:/var/lib/orbd` instead of the volume.
 - On btrfs, use a subvolume. Run `chattr +C` on it while it is empty. Never defragment or snapshot it.
@@ -79,13 +88,13 @@ TimeoutStopSec=360
 
 Then run `systemctl daemon-reload`.
 
-## Collect metrics
+## Metrics and alerts
 
-Set `metrics_listen` in `orbd.yaml`, and `ORBD_METRICS_LISTEN=0.0.0.0:9465` for an agent. Both serve
-Prometheus metrics at `/metrics`, **without a password**. So publish the port only where your Prometheus
-reaches it, e.g. `-p 127.0.0.1:9465:9465`.
+Set `metrics_listen: 0.0.0.0:9464` in `orbd.yaml`, and `-e ORBD_METRICS_LISTEN=0.0.0.0:9465` for an agent.
+Both serve Prometheus metrics at `/metrics`, **without a password**. So publish the port only where your
+Prometheus reaches it: run the containers again with, for example, `-p 127.0.0.1:9464:9464`.
 
-For an alert, run `orbd status --check`. If something is wrong, it exits with 6.
+For alerts, run `docker exec orbd orbd status --check`. If something is wrong, it does not exit with 0.
 
 ## Stop idle hosts
 
@@ -103,7 +112,7 @@ unit:
 ExecStart=/usr/local/bin/orbd agent
 KillMode=process
 TimeoutStopSec=300
-ReadWritePaths=/var/lib/orbd /run/netns
+Restart=on-failure
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/net/tun rw
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
@@ -113,5 +122,3 @@ Without `KillMode=process`, a crash of the agent ends its orbs.
 
 The host's firewall now sees the orbs' traffic. If orbs have no internet, `orbd doctor` prints the rule
 to add. The same goes for a container with `--network host`.
-
-To build orbd, run `cargo build --release -p orbd`.

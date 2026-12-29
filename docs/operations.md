@@ -12,8 +12,8 @@ docker logs orbd         # the coordinator
 docker logs orbd-agent   # the agent, on its host
 ```
 
-If an orb does not wake, its host usually has no room. Pause one that you do not need:
-`orbd orb pause <orb>`.
+If an orb does not wake, its host usually lacks memory: run `orbd orb pause <orb>` on one that you do not
+need. If the host lacks disk, move or delete sleeping orbs.
 
 ## What survives what
 
@@ -24,7 +24,8 @@ If an orb does not wake, its host usually has no room. Pause one that you do not
 | Crash or power cut | kept, except the last writes | lost |
 | Host lost, with a [store](store.md) | as of the last backup | lost |
 | Host lost, without a store | lost | lost |
-| Orb deleted | lost | lost |
+| Orb deleted, with a store | last backup, by `orbd orb restore --deleted` | lost |
+| Orb deleted, without a store | lost | lost |
 
 Work that you pushed with Git is safe in every case.
 
@@ -32,8 +33,8 @@ Work that you pushed with Git is safe in every case.
 
 Start it. The agent connects by itself. Until then its orbs wait, and new ones go to other hosts.
 
-If a host or its disk leaves your hands, run `orbd agent remove <host> --force`. Its key works until
-then.
+Before a host leaves your hands, [empty it](#empty-a-host). If it is already gone, run
+`orbd agent remove <host> --force`: its key works until then.
 
 ## Replace a lost host
 
@@ -51,21 +52,29 @@ Without a backup, the orbs are gone and their threads cannot go on. Start new th
 
 Running orbs go on without it. None starts, wakes or sleeps until it is back.
 
-**With a [copy of its state](#back-up-the-coordinator):** unpack the copy on another machine. Start the
-coordinator there, at the same `public_url`. Connect all agents before you do anything else.
+**With a [copy of its state](#back-up-the-coordinator):**
+
+1. Make sure that the old coordinator stays off.
+2. Unpack the copy on another machine. Start the coordinator there at the same `public_url`, but without
+   `provider:`.
+3. If its address changed, start the agents with `-e ORBD_COORDINATOR_URL=<url>`, and list it in
+   `extra_urls`.
+4. Once all agents are connected, follow `orbd status`. Then put `provider:` back and restart. **Not
+   earlier:** a message to an orb that is newer than the copy starts an empty one.
 
 **Without a copy:**
 
 1. Make sure that the old coordinator stays off.
-2. Start a new one with the same `orbd.yaml`, but without `provider:`. With a store, first put its key
-   file in place.
+2. Start a new one with the same `orbd.yaml`, but without `provider:`. With a store, first put
+   `backup.key` into the new `orbd` volume.
 3. For each host, run `orbd join-token <host>` with its old name. Start its agent again with that token.
    It keeps its orbs.
 4. For each orb that `orbd status` calls unknown, run `orbd orb locate <orb> --on <host>`.
 5. With a store, run `orbd agent confirm-hosts` once all hosts are connected. Then, for orbs of dead
    hosts: `orbd orb restore <orb> --to <host> --old-host-off --lose-changes`.
-6. Put `provider:` back and restart the coordinator. **Not earlier:** a message to an orb that is not
-   known yet starts an empty one.
+6. Put `provider:` back and restart the coordinator, for the same reason not earlier.
+
+Orbs at Boat are lost: delete their sandboxes there.
 
 ## Move an orb
 
@@ -77,18 +86,18 @@ orbd orb move <orb> --to host-2
 If its programs would be lost on the other host, the move is refused. `--lose-processes` accepts that.
 Orbs with `/dev/kvm` and orbs on Macs cannot be moved.
 
+## Reboot a host
+
+Run `docker stop orbd-agent`, reboot, then `docker start orbd-agent`. Orbs and their programs
+are kept.
+
 ## Empty a host
 
-For a reboot or a repair:
+Before it leaves for good, or before you wipe its disk:
 
-1. Run `orbd agent close host-1`. It gets no new orbs, and you see what is on it.
-2. Pause what runs: `orbd orb pause <orb>`.
-3. Do the work, then run `orbd agent open host-1`.
-
-For good, or before you wipe its disk:
-
-1. Run `orbd agent close host-1`.
-2. Move each orb that it lists. If one cannot be moved, push its work, then run `orbd orb delete <orb>`.
+1. Run `orbd agent close host-1`: it gets no new orbs. `orbd agent open host-1` takes that back.
+2. Move each orb that it lists. If one cannot be moved, push its work, then run
+   `orbd orb delete --force <orb>`.
 3. Run `orbd agent remove host-1`, without `--force`. It refuses while an orb would be lost.
 4. Only then wipe the disk.
 
@@ -99,7 +108,7 @@ For good, or before you wipe its disk:
 after the other:
 
 ```sh
-docker pull ghcr.io/samcm/orbd
+docker pull ghcr.io/samcm/orbd                   # on every machine
 docker stop orbd && docker rm orbd               # then its `docker run` again
 docker stop orbd-agent && docker rm orbd-agent   # then its `docker run` again, without ORBD_JOIN
 ```
@@ -127,24 +136,21 @@ docker run --rm --entrypoint tar -v orbd:/state -v "$PWD:/backup:ro" ghcr.io/sam
   xzf /backup/orbd-state.tgz -C /state
 ```
 
-- Never run two coordinators from one copy.
 - Never put back an old copy of an agent's volume: its orbs lose what they did since.
 
 ## Delete old orbs
 
-**orbd deletes orbs that slept for 30 days, with all work that was not pushed.** To change that, set
-`idle_orb_ttl_days`. If you archive a thread, its orb stays until then.
-
-To delete orbs sooner:
+**orbd deletes orbs that slept for 30 days, with all work that was not pushed.** A message to the thread
+keeps its orb. To keep all, set `idle_orb_ttl_days: 0` and restart the coordinator.
 
 ```sh
-orbd orb list --asleep-days 7
-orbd orb delete <orb>            # refused if it was in use in the last hour
+orbd orb list --asleep-days 25   # those that go next
+orbd orb delete <orb>            # one now; refused if it was in use in the last hour
 ```
 
 If you turn on *Idle Orb Cleanup* for the provider in Amp, Amp saves the Git work first.
 
-## Change an orb's type
+## Change an orb's size or type
 
 In the thread's Orb menu, choose
 [Change Orb…](https://ampcode.com/docs/orbs/sizes-and-costs#swapping-an-orb). The thread gets a new orb,
