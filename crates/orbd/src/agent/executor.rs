@@ -84,8 +84,8 @@ pub(crate) enum Work {
 /// drain checkpointed (unless their own operations or later commands supersede that).
 pub(crate) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
     let defs = sh.db.call(|c| db::list_orb_definitions(c)).await?;
-    // Orbs whose type has kvm, which an agent with nested KVM off (the default since
-    // 0.4) never starts or wakes: say how many there are.
+    // Orbs whose type has kvm, which an agent with nested KVM off (the default)
+    // never starts or wakes: say how many there are.
     let kvm: Vec<OrbDefinition> = match sh.config.agent.refuse_nested_kvm {
         true => defs
             .iter()
@@ -112,7 +112,7 @@ pub(crate) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
             tracing::warn!(
                 orbs = n,
                 "{n} orb(s) here have a type with kvm, which this agent won't start or wake \
-                 (nested KVM is off by default since 0.4): run it with ORBD_NESTED_KVM=true \
+                 (nested KVM is off by default): run it with ORBD_NESTED_KVM=true \
                  to run them, or delete them"
             );
         }

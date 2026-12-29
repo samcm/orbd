@@ -611,8 +611,7 @@ impl OrbLimits {
 }
 
 impl Default for AgentSection {
-    /// [`AgentSection::new`]'s settings (VM-only, no nested KVM, VMMs jailed) with no
-    /// paths.
+    /// [`AgentSection::new`]'s settings (no nested KVM, VMMs jailed) with no paths.
     fn default() -> Self {
         Self {
             run_dir: PathBuf::new(),

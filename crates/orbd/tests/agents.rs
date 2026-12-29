@@ -1026,17 +1026,11 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
         assert_eq!(renew("agent-a", &other), Err(PermissionDenied));
         assert_eq!(renew("agent-c", &other), Err(PermissionDenied));
     }
-    let b = c.root().join("agents/agent-b/state/identity");
-    let read = |f: &str| std::fs::read(b.join(f)).unwrap();
-    let b = Identity::from_pem(read("agent.pem"), read("agent.key"));
-    let old = rt.block_on(async { client(Some(b)).renew(pb::RenewRequest::default()).await });
-    assert!(old.unwrap_err().message().contains("version is too old"));
     let new = renew("agent-a", &key).unwrap();
     assert_eq!(renew("agent-a", &key), Err(ResourceExhausted), "again");
     let logged = |what: &str| c.logs().matches(what).count();
     assert_eq!(logged("not the key that the agent has"), 2, "a and b");
     assert_eq!(logged("no such agent"), 1);
-    assert_eq!(logged("version is too old"), 1);
     let new = orbd::pki::der_to_pem("CERTIFICATE", &new[0]);
     let taken = ask(identity(&new));
     assert_ne!(taken, Unauthenticated, "it is let in with the new one");

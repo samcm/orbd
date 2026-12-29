@@ -198,22 +198,6 @@ pub(crate) fn recipe_bases(json: &[u8]) -> Option<Vec<String>> {
     Some(bases)
 }
 
-/// Where a QEMU orb's disk came from, by its `vm.json` (the source its recipe declares;
-/// one that does not parse counts as an image); None if `json` is not a QEMU recipe.
-pub(crate) fn recipe_origin(json: &[u8]) -> Option<super::vm::DiskOrigin> {
-    let recipe: VmRecipe = serde_json::from_slice(json).ok()?;
-    Some(super::vm::DiskOrigin {
-        project: match serde_json::from_str(&recipe.base.source) {
-            Ok(BaseSource::ProjectSnapshot { key }) => Some(key.0),
-            _ => None,
-        },
-        size: super::vm::OrbSize {
-            vcpus: recipe.vcpus,
-            memory_bytes: recipe.memory_bytes,
-        },
-    })
-}
-
 /// `checkpoints/<gen>/manifest.json`. Its presence in a `.tmp` directory marks the
 /// memory file complete (QMP `completed`, stream EOF, fsync).
 #[derive(Clone, Debug, Serialize, Deserialize)]

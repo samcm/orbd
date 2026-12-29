@@ -1004,8 +1004,7 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
 }
 
 /// Who asked for a delete or an operator's pause, kept in the `fingerprint` of its request
-/// and command (requests are pruned after about an hour). Commands of older versions have
-/// none.
+/// and command (requests are pruned after about an hour).
 pub const BY_AMP: &str = "amp";
 const BY_SPAWN: &str = "spawn:";
 const BY_OPERATOR: &str = "operator:";
@@ -1051,10 +1050,8 @@ pub enum DeleteLeft {
     Finish,
     /// It was paused since, so it was in use and may hold newer work.
     PausedSince,
-    /// An operator or the idle TTL asked for it, not Amp.
+    /// Amp did not ask for it, or nothing says so: an operator or the idle TTL did.
     NotAmps,
-    /// An older version sent it, without recording who asked.
-    Unknown,
 }
 
 /// An orb's failed delete.
@@ -1103,8 +1100,6 @@ pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
         DeleteLeft::Finish
     } else if since.is_empty() {
         DeleteLeft::PausedSince
-    } else if since.contains(&None) {
-        DeleteLeft::Unknown
     } else {
         DeleteLeft::NotAmps
     };

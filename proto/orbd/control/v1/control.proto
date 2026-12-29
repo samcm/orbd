@@ -147,7 +147,7 @@ message EgressPolicy {
   repeated string allow = 3;    // "<tcp|udp|any>:<address or CIDR>[:<port or range>]"
 }
 
-// CPU architecture of an orb or a host. UNSPECIFIED (older peers) is amd64.
+// CPU architecture of an orb or a host. Always set.
 enum Arch {
   ARCH_UNSPECIFIED = 0;
   ARCH_AMD64 = 1;
@@ -556,8 +556,7 @@ message RuntimeInfo {
   bool nested_state_qualified = 5;
   bool project_snapshots = 6;
   Arch arch = 7;                    // of the host's orbs
-  // Enforces OrbSpec.egress (Linux VM runtimes). Older agents leave it false and get no
-  // restricted orbs.
+  // Enforces OrbSpec.egress (Linux VM runtimes).
   bool egress_policy = 8;
   // How this runtime uses the store. Always set.
   StoreSupport store = 9;
@@ -590,7 +589,7 @@ message Hello {
   // Overflow agent (e.g. a laptop or workstation): a new orb goes here only when no other
   // agent fits it.
   bool overflow = 8;
-  // The highest controller epoch the agent has accepted (0: none, or an older agent). It
+  // The highest controller epoch the agent has accepted (0: none). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
   // The pool the agent is in (`ORBD_POOL`).

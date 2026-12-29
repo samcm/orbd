@@ -8,6 +8,7 @@
 use crate::config::agent::{AgentConfig, FirecrackerRuntimeConfig, QemuRuntimeConfig};
 use crate::model::{GIB, MIB, Resources};
 use anyhow::{Context, Result, bail};
+use std::path::Path;
 
 fn qemu_usable() -> Result<(), String> {
     crate::doctor::accel_usable()?;
@@ -18,17 +19,6 @@ fn qemu_usable() -> Result<(), String> {
         .map_err(|e| format!("{qemu}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{qemu} --version: {}", out.status));
-    }
-    Ok(())
-}
-
-fn firecracker_usable() -> Result<(), String> {
-    let out = std::process::Command::new("firecracker")
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("firecracker: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("firecracker --version: {}", out.status));
     }
     Ok(())
 }
@@ -50,8 +40,8 @@ pub(crate) async fn runtime(config: &mut AgentConfig) -> Result<()> {
             );
         }
         r.qemu = Some(QemuRuntimeConfig::default());
-        match firecracker_usable() {
-            Ok(()) => r.firecracker = Some(FirecrackerRuntimeConfig::default()),
+        match crate::runtime::firecracker::version(Path::new("firecracker")) {
+            Ok(_) => r.firecracker = Some(FirecrackerRuntimeConfig::default()),
             // Expected on macOS. On Linux, orb types without kvm run only in Firecracker:
             // without it this agent takes none of them.
             Err(why) if cfg!(target_os = "linux") && config.agent.refuse_nested_kvm => {

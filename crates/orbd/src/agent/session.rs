@@ -460,8 +460,8 @@ pub(super) fn refused_by_policy(
 }
 
 /// How many of the orbs here (`defs`, those `live` says are not deleted) have a type
-/// with `kvm` that this agent never starts or wakes (nested KVM off, the default since
-/// 0.4) until it runs with `ORBD_NESTED_KVM=true`.
+/// with `kvm` that this agent never starts or wakes (nested KVM off, the
+/// default) until it runs with `ORBD_NESTED_KVM=true`.
 pub(crate) fn kvm_orbs_held(
     agent: &crate::config::agent::AgentSection,
     defs: &[OrbDefinition],

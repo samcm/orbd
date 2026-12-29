@@ -397,9 +397,8 @@ fn a_spawn_queued_behind_a_delete_that_fails_sends_its_own() {
 }
 
 /// An orb that may still be in use is not deleted by its thread's next message: one paused
-/// since Amp's delete failed, one whose failed delete an operator asked for, and one whose
-/// delete an older version sent without recording who asked. The spawn is refused, says
-/// why, and the disk stays until a forced delete.
+/// since Amp's delete failed, and one whose failed delete an operator asked for. The spawn is
+/// refused, says why, and the disk stays until a forced delete.
 #[test]
 fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
     // The agent that returns late gets the delete, or before it the coordinator's cancel.
@@ -407,8 +406,7 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
     let injected = ["injected"; 2];
     for (case, why, causes) in [
         ("paused since", "it was paused after that", late),
-        ("operator", "did not come from Amp", injected),
-        ("unknown", "no record of who asked", injected),
+        ("operator", "nothing says that Amp asked", injected),
     ] {
         let failpoints = ["", "fake::delete=1*return"][usize::from(causes == injected)];
         let mut c = one_orb(failpoints);
@@ -429,21 +427,13 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
                 c.wait_connected(1);
                 delete.join().unwrap()
             }
-            "operator" => c.admin(&["orb", "delete", "amp-1", "--force"]),
-            _ => c.dispatch("delete", "amp-1", &[]),
+            _ => c.admin(&["orb", "delete", "amp-1", "--force"]),
         };
         assert_ne!(failed.code, 0, "{case}: delete fails");
-        match case {
-            "paused since" => {
-                assert!(c.only_orb("agent-a").running, "{}", failed.stderr);
-                assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-                assert_eq!(c.only_orb("agent-a").counters.checkpoints, 1);
-            }
-            "unknown" => {
-                let sql = "UPDATE commands SET fingerprint = NULL WHERE fingerprint = 'amp'";
-                assert_eq!(db(&c).execute(sql, []).unwrap(), 1);
-            }
-            _ => {}
+        if case == "paused since" {
+            assert!(c.only_orb("agent-a").running, "{}", failed.stderr);
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            assert_eq!(c.only_orb("agent-a").counters.checkpoints, 1);
         }
         let before = c.only_orb("agent-a");
         for _ in 0..2 {

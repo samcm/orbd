@@ -1233,8 +1233,7 @@ impl Core {
         let kept = match failed.left {
             DeleteLeft::Finish => None,
             DeleteLeft::PausedSince => Some("it was paused after that, so it may hold newer work"),
-            DeleteLeft::NotAmps => Some("that delete did not come from Amp"),
-            DeleteLeft::Unknown => Some("there is no record of who asked for that delete"),
+            DeleteLeft::NotAmps => Some("nothing says that Amp asked for that delete"),
         };
         let refusal = match kept {
             Some(kept) => Some(format!(
@@ -3363,7 +3362,7 @@ pub(super) fn choose(mut fitting: Vec<Fit>, wants_snapshot: bool) -> (PlacementC
                 .any(|f| !f.leaves_wake_room && f.cand.has_project_snapshot);
         fitting.retain(|f| f.leaves_wake_room);
     }
-    // v1: snapshots are host-local; a new orb elsewhere starts from the base image.
+    // Snapshots are host-local: a new orb elsewhere starts from the base image.
     if wants_snapshot && fitting.iter().any(|f| f.cand.has_project_snapshot) {
         fitting.retain(|f| f.cand.has_project_snapshot);
     }

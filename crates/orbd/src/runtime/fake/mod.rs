@@ -45,7 +45,6 @@ pub struct FakeCounters {
     pub deletes: u64,
     pub clones: u64,
     /// Woken without a bootstrap.
-    #[serde(default)]
     pub resyncs: u64,
 }
 
@@ -67,14 +66,11 @@ pub struct FakeOrbState {
     /// Checkpoint generations consumed (restored from, or invalidated by a cold boot).
     pub consumed: Vec<u64>,
     /// When each checkpoint generation was saved (unix ms), as a VM's manifest records.
-    #[serde(default)]
     pub checkpoint_saved_unix_ms: std::collections::BTreeMap<u64, u64>,
     /// Checkpoint generations saved without the guest syncing its disk first (as when a
     /// VM's guest does not answer PrepareSleep); tests set it.
-    #[serde(default)]
     pub checkpoints_unsynced: Vec<u64>,
     /// What each checkpoint generation would take on disk: the orb's memory size.
-    #[serde(default)]
     pub checkpoint_bytes: std::collections::BTreeMap<u64, u64>,
     /// Project snapshot keys cloned from this orb.
     pub snapshots: Vec<String>,
