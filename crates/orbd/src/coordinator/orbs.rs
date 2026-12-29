@@ -231,6 +231,7 @@ impl Orbs for OrbsService {
         if r.to_agent.is_empty() {
             return Err(Status::invalid_argument("which agent to move it to?"));
         }
+        ours(&self.live().await?, &r.amp_orb_id)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::MoveOrb {
             amp_orb_id,
@@ -247,6 +248,7 @@ impl Orbs for OrbsService {
         request: Request<pb::CancelMoveRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let r = request.into_inner();
+        ours(&self.live().await?, &r.amp_orb_id)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::CancelMove {
             amp_orb_id,
@@ -264,6 +266,7 @@ impl Orbs for OrbsService {
         if r.to_agent.is_empty() {
             return Err(Status::invalid_argument("on which agent?"));
         }
+        ours(&self.live().await?, &r.orb)?;
         let (orb, _) = self.stored_orb(&r.orb).await?;
         let found = Box::new(self.backups.find(orb).await?);
         self.ask(|reply| Msg::RestoreOrb {
@@ -377,6 +380,15 @@ fn amp_id(query: &str) -> Option<String> {
         .or_else(|| q.strip_prefix("amp-"))
         .unwrap_or(q);
     (!rest.is_empty()).then(|| format!("amp-{rest}"))
+}
+
+/// Refuses what is only done with orbs on agents if `query` names another.
+fn ours(live: &[Live], query: &str) -> Result<(), Status> {
+    let found = resolve_exact(live, query);
+    match found.and_then(|(o, ..)| super::moves::not_ours(o)) {
+        Some(why) => Err(Status::failed_precondition(why)),
+        None => Ok(()),
+    }
 }
 
 /// The live orb `query` names exactly: its internal id, Amp id or thread id.
@@ -1075,6 +1087,7 @@ impl OrbsService {
         r: pb::CopyRequest,
         delete: bool,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        ours(&self.live().await?, &r.amp_orb_id)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::Copy {
             amp_orb_id,

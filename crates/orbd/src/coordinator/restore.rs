@@ -249,7 +249,7 @@ impl Core {
             orb.last_issued_generation = r.record.orb.last_issued_generation + AHEAD;
         }
         let Location::Fleet { backend_id, .. } = &orb.location else {
-            return no(format!("{amp} is not on an agent"));
+            return no(moves::not_ours(&orb).unwrap_or_default());
         };
         let target = Location::Fleet {
             backend_id: backend_id.clone(),

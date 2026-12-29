@@ -1918,6 +1918,10 @@ impl Inner {
         let mut n = b.status();
         let (st, now) = (self.lock(), b.now());
         for o in orbs {
+            // Boat keeps its own disks: nothing is missing.
+            if let Location::External { .. } = o.location {
+                continue;
+            }
             if rows.get(&o.id).is_some_and(|r| r.is_current(o)) {
                 n.current += 1;
                 continue;
