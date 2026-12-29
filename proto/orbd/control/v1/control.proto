@@ -253,6 +253,8 @@ message OrbState {
 message SpawnResult {
   StartKind start = 1;
   uint64 bootstrap_generation = 2;
+  // What did not work, though the orb runs.
+  string warning = 3;
 }
 
 message PauseResult {

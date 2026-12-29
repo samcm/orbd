@@ -1647,6 +1647,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 4,
+            warning: None,
         });
         command(
             &c,
@@ -1994,6 +1995,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 1,
+            warning: None,
         });
         command(
             &c,
@@ -2066,6 +2068,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 1,
+            warning: None,
         });
         command(
             &c,

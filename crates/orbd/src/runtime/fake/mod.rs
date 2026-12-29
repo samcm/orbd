@@ -16,7 +16,7 @@
 //! orb to another agent, as a VM's disk does.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
-//! `clone_disk`, `delete`, `bootstrap`.
+//! `clone_disk`, `delete`, `bootstrap`, `resync`.
 
 use super::{
     BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, OpContext, Runtime,
@@ -605,6 +605,9 @@ impl Runtime for FakeRuntime {
 #[async_trait]
 impl GuestControl for FakeRuntime {
     async fn resync(&self, orb: &OrbDefinition, _ctx: &OpContext) -> Result<(), GuestError> {
+        fail::fail_point!("fake::resync", |a| Err(GuestError::BootstrapFailed(
+            injected(a)
+        )));
         self.update(orb.id, |st| {
             st.counters.resyncs += 1;
             Ok(())

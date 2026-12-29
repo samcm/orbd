@@ -344,6 +344,9 @@ impl OrbJson {
         if self.queued_requests > 0 {
             n.push(format!("{} queued", self.queued_requests));
         }
+        if let Some(m) = &self.r#move {
+            n.extend(m.note());
+        }
         if self.archived() {
             n.push("thread archived".into());
         }
@@ -926,6 +929,22 @@ impl MoveJson {
         })
     }
 
+    /// For `orb list`: the move that is under way, and what others have of the orb.
+    fn note(&self) -> Vec<String> {
+        let or = |s: &Option<String>| s.clone().unwrap_or_default();
+        let (from, to) = (or(&self.from), or(&self.to));
+        let mut n: Vec<String> = match self.phase.as_deref() {
+            None => self.problem.iter().map(|_| "move unclear".into()).collect(),
+            Some("waking") => vec![format!("being woken after a move to {to}")],
+            Some("releasing") => vec![format!("moved: {from} still has a copy")],
+            Some("aborting") => vec![format!("move to {to} being undone")],
+            Some(p) => vec![format!("moving to {to} ({p})")],
+        };
+        let stray = self.copies.iter().filter(|c| c.stray);
+        n.extend(stray.map(|c| format!("copy on {}", c.agent_id)));
+        n
+    }
+
     /// How far it is, in one line.
     pub fn line(&self, now: u64) -> String {
         let or = |s: &Option<String>| s.clone().unwrap_or_default();
@@ -1032,6 +1051,10 @@ pub async fn move_to(
     running: bool,
     json: bool,
 ) -> Result<String, CliError> {
+    let before = match running {
+        true => no_room_to_wake(socket, to).await,
+        false => None,
+    };
     let mut client = orbs_client(socket).await?;
     let ask = client.move_orb(pb::MoveOrbRequest {
         amp_orb_id: orb.to_owned(),
@@ -1068,16 +1091,42 @@ pub async fn move_to(
             None => message += ". It could wake there now",
         }
     }
+    let mut no_room = Vec::new();
+    if let Some(before) = before.filter(|_| runs) {
+        no_room = no_room_to_wake(socket, to).await.unwrap_or_default();
+        no_room.retain(|o| !before.contains(o));
+        if !no_room.is_empty() {
+            message += &format!(
+                ". It took the room of orbs asleep there: {} could not wake now",
+                no_room.join(", ")
+            );
+        }
+    }
     let what = if waiting { "moving" } else { "moved" };
     if json {
         return Ok(to_json(&serde_json::json!({
             "orb": orb,
             "result": what,
             "running": runs,
+            "no_room_to_wake": no_room,
             "message": message,
         })));
     }
     done(orb, what, message, false)
+}
+
+/// The orbs asleep on `agent` that it has no room to wake now; None if that is not known.
+async fn no_room_to_wake(socket: &Path, agent: &str) -> Option<Vec<String>> {
+    let now = unix_ms_now();
+    let orbs = fetch(socket).await.ok()?.orbs;
+    Some(
+        orbs.iter()
+            .map(|o| OrbJson::from_pb(o, now))
+            .filter(|o| o.asleep() && o.host() == agent)
+            .filter(|o| o.wake_blockers.iter().any(|b| is_capacity(&b.code)))
+            .map(|o| o.amp_orb_id)
+            .collect(),
+    )
 }
 
 /// Of `orbd orb move`. An orb that ran and does not now is a failure, also if it moved.

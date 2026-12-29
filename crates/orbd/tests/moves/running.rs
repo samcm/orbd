@@ -1128,3 +1128,59 @@ fn a_job_of_amp_decides_what_the_move_says() {
         },
     );
 }
+
+/// The orb's clock stood still. It is set whenever the orb was woken, however that went, and
+/// the command says it if that failed.
+#[test]
+fn the_clock_is_set_after_a_wake() {
+    let c = runs_on_a("", "fake::resync=1*return(no helper)");
+    let j = move_running(&c, B);
+    assert_ok(&j, "it runs");
+    let m = &j.stdout;
+    assert!(
+        m.contains("clock may be behind") && m.contains("no helper"),
+        "{m}"
+    );
+
+    // B dies between the wake and the setting, and is back only after the job's time.
+    let mut c = runs_on_a("", "agent::spawn::after_start=return");
+    let job = move_running_bg(&c, B);
+    c.wait_agent_crash(B, CRASH);
+    let db = rusqlite::Connection::open(recovery::db_of(&c, B)).unwrap();
+    let late = "UPDATE receipts SET work_deadline_unix_ms = 1, cleanup_deadline_unix_ms = 2 \
+                WHERE status = 'accepted'";
+    assert_eq!(db.execute(late, []).unwrap(), 1);
+    drop(db);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    let _ = job.join();
+    assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
+    assert!(c.fake_orb(B, "amp-1").counters.resyncs >= 1);
+}
+
+/// `orb list` names a move that is under way. One that takes the room of an orb asleep on the
+/// new agent says so.
+#[test]
+fn a_move_is_seen_in_the_list_and_names_whom_it_leaves_no_room() {
+    let mut c = Cluster::new(&[A, B], 4);
+    let one = ("ORBD_CAPACITY_MEMORY_MIB".into(), "2048".into());
+    c.agent_env.push(one);
+    let c = runs_on_a_with(c, "agent::move::part_ms=return(300)", "");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "on B");
+    assert!(c.fake_orb(B, "amp-2").running);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "asleep there");
+    give_payload(&c, 40);
+    let job = move_running_bg(&c, B);
+    wait_phase(&c, "copying");
+    wait_until(CRASH, "the move in the list", || {
+        let l = c.admin(&["orb", "list"]).stdout;
+        l.contains("moving to agent-b (copying)")
+    });
+    let j = job.join().unwrap();
+    assert_ok(&j, "move");
+    let m = &j.stdout;
+    assert!(
+        m.contains("the room of orbs asleep there: amp-2 could not wake now"),
+        "{m}"
+    );
+}

@@ -433,6 +433,12 @@ impl Core {
             .moves
             .values()
             .any(|l| l.checking && l.amp_orb_id == live.amp_orb_id);
+        let warning = job
+            .as_ref()
+            .and_then(|r| match &r.outcome.as_ref()?.result {
+                Ok(ActionResult::Spawned { warning, .. }) => warning.clone(),
+                _ => None,
+            });
         let failed = job.filter(|r| r.status != Status::Succeeded);
         if busy || holds || checking {
             live.answer_late();
@@ -458,13 +464,16 @@ impl Core {
                     let m = format!("it could not be put to sleep: {why}");
                     live.set(Err(GrpcStatus::aborted(m)));
                 }
-                let then = match live.outcome {
+                let mut then = match live.outcome {
                     Some(Ok(_)) if phase == Phase::Waking => format!(
                         "; it runs there again, {} s after it was put to sleep",
                         unix_ms_now().saturating_sub(row.created_ms) / 1000
                     ),
                     _ => format!("; it runs on {}", name(&orb.location)),
                 };
+                if let Some(w) = warning {
+                    then += &format!(". But {w}");
+                }
                 self.end_running(&row, &then, true).await
             }
             (

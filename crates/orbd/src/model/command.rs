@@ -205,6 +205,9 @@ pub enum ActionResult {
     Spawned {
         start: StartKind,
         bootstrap_generation: u64,
+        /// What did not work, though the orb runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Paused {
         checkpoint: Option<SleepCheckpointRef>,

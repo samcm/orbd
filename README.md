@@ -526,7 +526,9 @@ elsewhere are likely to be gone. No processes are ever lost to it: it is refused
 still running, if the new agent could not restore its memory or has no room to run it, if the
 old one has no room to write its memory to disk, or if the orb's type does not keep its memory
 in a pause. If its memory then cannot be written after all, or not within four minutes, it runs
-on where it is. Both agents need an orbd that has `--running`.
+on where it is. Both agents need an orbd that has `--running`. An old connection ends with an
+error once the orb sends on it, also if its type restricts egress; one on which it only listens
+stays silent. The orb's clock is set as it wakes; if that fails, the command says so.
 
 An agent writes the memory of one orb at a time. An orb whose turn comes too late for its size, or
 whose VM was started by another Firecracker than its agent has now, is not put to sleep at all.
@@ -540,6 +542,12 @@ says whether it `moved`, and `running` is `false`.
 - If the move fails or is given up (`--cancel`) before it is committed, the orb wakes where it
   was. After that it wakes on the new agent. Room to run it is kept on both until then; once
   the move is given up, only on the old one.
+- If the new agent is gone after the move was committed, but before it took the orb over, orbd
+  cannot know whether the orb ran there: it waits without end, the orb stands still, and its room
+  stays kept on both. Bring the agent back, or go back to the old copy with `--cancel --old-copy`,
+  or remove the agent (`orbd agent remove`).
+- The orb may take the last room that orbs asleep on the new agent need to wake: a move is not
+  refused for them. The command names those that could wake before and cannot now.
 - A message for the orb meanwhile wakes it, by the same rules as above: where it was while the
   copy still runs, which ends the move, else on its new agent. If Amp pauses the orb meanwhile,
   it stays asleep, and the command exits 1.
@@ -617,11 +625,11 @@ and before you remove an agent: each says what it has as it connects.
   'controller_epoch'"` in its state directory.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
   after a backup of the coordinator are not known to it, and stay on their agents.
-- *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`
-  and `orbd orb list` show none) and delete copies. An older agent does not know which copies
-  it set aside. An orb whose wake after a `--running` move was queued just then gets no commands
-  from an older coordinator, which does not know that kind: its messages and pauses time out until
-  the newer coordinator runs again.
+- *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd orb list`
+  names each in the orb's NOTE; `orbd status` only those that take long or are stuck) and delete
+  copies. An older agent does not know which copies it set aside. An orb whose wake after a
+  `--running` move was queued just then gets no commands from an older coordinator, which does not
+  know that kind: its messages and pauses time out until the newer coordinator runs again.
 
 orbd never moves an orb by itself.
 

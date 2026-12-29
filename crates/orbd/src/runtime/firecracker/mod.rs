@@ -90,7 +90,7 @@ use async_trait::async_trait;
 use orbd_vm::jail::{Access, Bind, Jail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Guest-side vsock port of `orbd-guest` (selected by `orbd.vsock=` on the cmdline).
@@ -1127,6 +1127,8 @@ impl FirecrackerRuntime {
 
     /// pause (unless `held_since`: a held sleep, paused then and dated then) → snapshot into a fresh `<gen>.tmp` → disk
     /// fsync → manifest. Leaves the VMM paused; the caller kills it and publishes.
+    /// `asked`: when Firecracker was asked for the write, if it came to that.
+    #[allow(clippy::too_many_arguments)]
     async fn save(
         &self,
         orb: OrbId,
@@ -1134,6 +1136,7 @@ impl FirecrackerRuntime {
         generation: u64,
         guest_boot_id: Option<String>,
         held_since: Option<u64>,
+        asked: &OnceLock<Instant>,
         ctx: &OpContext,
     ) -> Result<CheckpointManifest, RuntimeError> {
         let started = Instant::now();
@@ -1167,6 +1170,7 @@ impl FirecrackerRuntime {
         // a failed flush, so orbd checks its own fsync.
         let disk = std::fs::File::open(self.orb_paths(orb).disk).map_err(io_err)?;
         let request = async {
+            let _ = asked.set(Instant::now());
             if let Some(delay) = throttle(recipe.memory_bytes) {
                 tokio::time::sleep(delay).await;
             }
@@ -1657,8 +1661,8 @@ impl Runtime for FirecrackerRuntime {
             );
         }
         log(ctx, &format!("saving memory checkpoint {g}"));
-        let began = Instant::now();
-        let write = self.save(orb.id, &recipe, g, guest_boot_id, None, ctx);
+        let asked = OnceLock::new();
+        let write = self.save(orb.id, &recipe, g, guest_boot_id, None, &asked, ctx);
         // Kept to the end otherwise, that of a failed write included.
         let mut _permit = None;
         let saved = match sleep {
@@ -1676,8 +1680,11 @@ impl Runtime for FirecrackerRuntime {
                     Sleep::OrRunOn => {
                         // By now others may write.
                         self.run_on(orb.id, &proc, g).await;
-                        if matches!(e, RuntimeError::Cancelled | RuntimeError::DeadlineExceeded) {
-                            self.save_rate.note(recipe.memory_bytes, began.elapsed());
+                        // Given up before that, it says nothing of the disk.
+                        if let Some(asked) = asked.get()
+                            && matches!(e, RuntimeError::Cancelled | RuntimeError::DeadlineExceeded)
+                        {
+                            self.save_rate.note(recipe.memory_bytes, asked.elapsed());
                         }
                     }
                     _ => {
@@ -1955,6 +1962,7 @@ impl Runtime for FirecrackerRuntime {
                 g,
                 held.guest_boot_id,
                 Some(held.since_unix_ms),
+                &OnceLock::new(),
                 &wctx,
             )
             .await

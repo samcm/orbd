@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 const RECENT_ADMIT: Duration = Duration::from_secs(120);
 /// How often orbs holding a reservation are checked for a VMM that ended on its own.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a wake that came too late still tries to set the guest's clock.
+const LATE_RESYNC: Duration = Duration::from_secs(10);
 
 pub(crate) fn runtime_for(sh: &Shared, orb: &OrbDefinition) -> Option<Arc<dyn Runtime>> {
     match &orb.spec.template.target {
@@ -780,6 +782,20 @@ impl Run {
 
     /// Best-effort cleanup after cancellation/deadline, bounded by the cleanup deadline.
     async fn cleanup(&self) {
+        // The orb may run already, with the clock it went to sleep with.
+        if self.receipt.command.action == Action::Resume {
+            if let Ok(RuntimeObservation::Running) = self.rt.inspect(self.orb().id).await {
+                let cctx = OpContext {
+                    cancel: CancellationToken::new(),
+                    work_deadline: Instant::now() + LATE_RESYNC,
+                    ..self.ctx.clone()
+                };
+                if let Err(e) = self.rt.guest().resync(self.orb(), &cctx).await {
+                    tracing::warn!(orb = %self.orb().id, error = %e, "guest resync after a late wake");
+                }
+            }
+            return;
+        }
         let Action::Pause {
             keep_running: false,
             ..
@@ -1267,6 +1283,7 @@ impl Run {
             ActionResult::Spawned {
                 start: kind,
                 bootstrap_generation: self.receipt.command.generation,
+                warning: None,
             },
             processes,
         );
@@ -1357,20 +1374,26 @@ impl Run {
                 return Ok(self.fault_result(last_known, &reason));
             }
         };
-        if kind == StartKind::MemoryRestore {
-            match self.rt.guest().resync(self.orb(), &self.ctx).await {
-                Ok(()) => {}
-                Err(GuestError::Cancelled | GuestError::DeadlineExceeded) => {
-                    return Err(Flow::Interrupted);
-                }
-                // It runs, and a spawn sets both again.
-                Err(e) => tracing::warn!(orb = %orb_id, error = %e, "guest resync after a move"),
+        // Also if it ran already: whoever woke it may not have come this far.
+        let warning = match self.rt.guest().resync(self.orb(), &self.ctx).await {
+            Ok(()) => None,
+            Err(GuestError::Cancelled | GuestError::DeadlineExceeded) => {
+                return Err(Flow::Interrupted);
             }
-        }
+            // It runs, and a spawn sets both again.
+            Err(e) => {
+                tracing::warn!(orb = %orb_id, error = %e, "guest resync after a move");
+                Some(format!(
+                    "its clock and network could not be set ({e}): its clock may be behind until \
+                     its next message"
+                ))
+            }
+        };
         let mut f = Finished::ok(
             ActionResult::Spawned {
                 start: kind,
                 bootstrap_generation: 0,
+                warning,
             },
             ProcessDisposition::Preserved,
         );

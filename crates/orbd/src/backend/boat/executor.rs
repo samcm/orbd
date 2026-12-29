@@ -931,6 +931,7 @@ impl Executor {
             Ok(()) => Ok(ActionResult::Spawned {
                 start,
                 bootstrap_generation: r.command.generation,
+                warning: None,
             }),
             Err(message) => {
                 ctx.log(&message);
