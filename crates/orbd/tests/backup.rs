@@ -2331,6 +2331,36 @@ fn a_store_that_was_not_read() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "with the store away");
 }
 
+/// The store is away, and only it has the orb: its thread and `orb show` say so. It wakes once the
+/// store is back.
+#[test]
+fn a_wake_while_the_store_is_away() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A], 3, "  keep_copy_secs: 0\n");
+    let id = c.orb_id("amp-1");
+    wait_until(LONG, "no copy to be left", || {
+        info(&c)["stored"] == true && !has_orb(&c, A, id)
+    });
+    restart(&mut c, "", 1);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    let why = "it cannot be used now: ";
+    wait_until(2 * LONG, "the coordinator to find out", || {
+        c.admin(&["orb", "show", "amp-1"]).stdout.contains(why)
+    });
+    // 60 s: its work ends 20 s after its start.
+    let wake = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "60000")]);
+    let told = said(&wake);
+    assert_ne!(wake.code, 0, "{told}");
+    let why = "deadline exceeded: the orb is in the store, which cannot be used now: ";
+    assert!(told.contains(why), "{told}");
+    assert!(told.contains("503"), "{told}");
+    s.with(|s| s.fail = None);
+    wait_until(LONG, "it to wake, once the store is back", || {
+        c.dispatch("spawn", "amp-1", &[]).code == 0
+    });
+}
+
 /// An operator says that the bucket is to be used while it is being opened anyway.
 #[test]
 fn a_bucket_that_is_being_opened() {
