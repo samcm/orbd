@@ -3278,3 +3278,99 @@ fn a_stored_orb_heeds_pools_and_closed_agents() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!(on(&c), A);
 }
+
+/// The store's data is all there, only not for an agent that cannot get at it. Two wakes went there;
+/// one on another agent is none of their business, and then that one takes them, too.
+#[test]
+fn an_agent_cut_off_from_the_store_holds_up_no_others() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 2);
+    let orbs = ["amp-1", "amp-2", "amp-3"];
+    for orb in &orbs[1..] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), "spawn");
+        make_disk(&payload_file(&state_dir(&c, A), c.orb_id(orb)), 2);
+        assert_ok(&c.dispatch("pause", orb, &[]), "pause");
+    }
+    wait_until(LONG, "all stored", || {
+        orbs.iter().all(|o| info_of(&c, o)["stored"] == true)
+    });
+    lose(&mut c, A);
+    let cut = [
+        ("HTTP_PROXY", "http://127.0.0.1:1"),
+        ("http_proxy", "http://127.0.0.1:1"),
+    ];
+    c.start_agent_with_env(B, &cut);
+    c.wait_connected(1);
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "170000")];
+    let jobs = ["amp-1", "amp-2"].map(|o| c.dispatch_bg("spawn", o, &budget));
+    std::thread::sleep(Duration::from_secs(5));
+    c.start_agent(C, "");
+    c.wait_connected(2);
+    assert_ok(&c.admin(&["agent", "close", B]), "close");
+    let began = Instant::now();
+    assert_ok(&c.dispatch("spawn", "amp-3", &budget), "spawn on agent-c");
+    assert!(began.elapsed() < Duration::from_secs(30));
+    for (j, orb) in jobs.into_iter().zip(orbs) {
+        let j = j.join().unwrap();
+        assert_ok(&j, "spawn");
+        let why = "it got nothing from the store for";
+        assert!(said(&j).contains(why), "{}", said(&j));
+        assert_eq!(info_of(&c, orb)["agent_id"], C);
+    }
+}
+
+/// The agent took the wake and ran the orb, but the word that it did was lost with the connection.
+/// Then the agent is removed: only an operator gives up what the orb did.
+#[test]
+fn a_wake_that_was_taken_without_a_word() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 2);
+    stored_on(&c, A);
+    c.kill_agent(A);
+    c.start_agent(A, "agent::accepted_committed=return");
+    c.wait_connected(2);
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    let job = c.dispatch_bg("spawn", "amp-1", &budget);
+    c.wait_agent_crash(A, LONG);
+    c.kill_coordinator();
+    c.start_agent(A, "");
+    wait_until(LONG, "it to run", || {
+        c.fake_orbs(A).iter().any(|o| o.running)
+    });
+    c.kill_agent(A);
+    restart(&mut c, "", 1);
+    job.join().unwrap();
+    assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "remove");
+    wait_until(LONG, "the wake to end", || {
+        info(&c)["state"].as_str().unwrap() == "lost"
+    });
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    let delete = c.admin(&["orb", "delete", "amp-1", "--force"]);
+    refused(&delete, "`orbd orb restore amp-1`");
+    refused(&restore(&c, &[]), "--lose-changes");
+    assert_ok(&restore(&c, &["--lose-changes"]), "restore");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(info(&c)["agent_id"], B);
+}
+
+/// A sleep that its agent holds in RAM is no failed backup: it is stored when it is on disk.
+#[test]
+fn a_sleep_held_in_ram_is_stored_later() {
+    let store = Store::new("");
+    let mut c = asleep_in(Cluster::new(&[A], 2), &store, &[A], 2, "");
+    wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_agent(A);
+    c.start_agent(A, "agent::hold::left=1*return(8)");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn again");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let paused = Instant::now();
+    wait_until(LONG, "that it is held", || {
+        let s = c.admin(&["orb", "show", "amp-1"]).stdout;
+        s.contains("it sleeps in RAM")
+    });
+    wait_backup(&c);
+    assert!(paused.elapsed() > Duration::from_secs(7));
+}
