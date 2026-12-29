@@ -1,9 +1,10 @@
 //! The `AgentControl` gRPC server on TLS from the built-in CA.
 //!
 //! Client certificates are optional at the TLS layer (enrolling agents have none yet)
-//! but always chain-verified when presented. `Session` and `Renew` then require one
-//! naming an active agent with its registered key, as do `SendOrb` and `FetchOrb`;
-//! `Enroll` is the only call without.
+//! but always chain-verified when presented, and an expired one ends the handshake. `Session`,
+//! `SendOrb` and `FetchOrb` require one naming an active agent with its registered key.
+//! `Enroll` and `Renew` take none. `Renew` goes by its request, which is signed with the
+//! agent's key: whoever repeats it gets a certificate that is of no use without that key.
 
 use super::{AgentSlot, Inner, MISSED_HEARTBEATS, registry};
 use crate::config::coordinator::CoordinatorConfig;
@@ -429,23 +430,20 @@ impl AgentControl for Service {
         &self,
         request: Request<pb::RenewRequest>,
     ) -> Result<Response<pb::RenewResponse>, Status> {
-        let (agent, cert) = client_cert(&request)?;
-        let csr = request.into_inner().csr_der;
-        if csr.len() > MAX_CSR_BYTES {
-            return Err(Status::invalid_argument("CSR too large"));
+        let r = request.into_inner();
+        let (agent, csr) = (r.agent_id, r.csr_der);
+        if csr.len() > MAX_CSR_BYTES || agent.len() > 64 {
+            return Err(Status::invalid_argument("malformed renewal request"));
         }
         let csr_key =
             pki::csr_key_sha256(&csr).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let active = {
-            let st = self.inner.lock();
-            st.agents
-                .get(&AgentId::new(agent.clone()))
-                .is_some_and(|s| {
-                    !s.removed && s.key_sha256 == cert.key_sha256 && s.key_sha256 == csr_key
-                })
-        };
-        if !active {
-            return Err(denied(&agent, "not an active agent with this key"));
+        let slot = AgentId::new(agent.clone());
+        let active = |s: &AgentSlot| !s.removed && s.key_sha256 == csr_key;
+        if !self.inner.lock().agents.get(&slot).is_some_and(active) {
+            // Anyone can ask, as often as they like: not logged here, the agent does.
+            return Err(Status::permission_denied(format!(
+                "agent {agent} is not active with this key"
+            )));
         }
         let (der, _) = self.inner.ca.issue_agent(&agent, &csr).map_err(internal)?;
         let not_after = pki::cert_info(&der).map_err(internal)?.not_after_ms;
@@ -459,12 +457,7 @@ impl AgentControl for Service {
         if !ok {
             return Err(denied(&agent, "removed during renewal"));
         }
-        if let Some(s) = self
-            .inner
-            .lock()
-            .agents
-            .get_mut(&AgentId::new(agent.clone()))
-        {
+        if let Some(s) = self.inner.lock().agents.get_mut(&slot) {
             s.cert_not_after_ms = not_after;
         }
         tracing::info!(%agent, "agent certificate renewed");

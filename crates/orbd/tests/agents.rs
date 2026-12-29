@@ -1213,3 +1213,117 @@ fn a_refusal_does_not_move_an_orb_onto_an_overflow_agent() {
         "nothing on the overflow agent"
     );
 }
+
+/// Gives the agent a certificate as it had one, for its own key, that expired ten days ago.
+/// Returns it and the key.
+fn expire_certificate(c: &Cluster, agent: &str) -> (String, String) {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+    let pki = c.root().join("coordinator/pki");
+    let identity = c.root().join(format!("agents/{agent}/state/identity"));
+    let ca_key = rcgen::KeyPair::from_pem(&read(&pki.join("ca.key"))).unwrap();
+    let ca = rcgen::Issuer::from_ca_cert_pem(&read(&pki.join("ca.pem")), ca_key).unwrap();
+    let key = read(&identity.join("agent.key"));
+    let mut p = rcgen::CertificateParams::new(vec![agent.to_owned()]).unwrap();
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name
+        .push(rcgen::DnType::CommonName, agent.to_owned());
+    p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let now = time::OffsetDateTime::now_utc();
+    p.not_before = now - time::Duration::days(100);
+    p.not_after = now - time::Duration::days(10);
+    let cert = p
+        .signed_by(&rcgen::KeyPair::from_pem(&key).unwrap(), &ca)
+        .unwrap()
+        .pem();
+    std::fs::write(identity.join("agent.pem"), &cert).unwrap();
+    (cert, key)
+}
+
+/// An agent that was off until its certificate had expired renews it and has its orbs again,
+/// also if the coordinator is not there yet when it starts.
+#[test]
+fn an_agent_whose_certificate_expired_comes_back() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    c.wait_connected(0);
+    expire_certificate(&c, "agent-a");
+    c.kill_coordinator();
+    c.start_agent("agent-a", "");
+    wait_until(Duration::from_secs(20), "it tries", || {
+        c.logs().contains("certificate renewal failed")
+    });
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "its orb wakes");
+    assert!(c.logs().contains("agent certificate renewed"));
+}
+
+/// An expired certificate opens nothing by itself, and only the key that the agent is
+/// registered with renews it, until the agent is removed.
+#[test]
+fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
+    use orbd_proto::control::v1::{self as pb, agent_control_client::AgentControlClient};
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 1);
+    c.start_all();
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    c.wait_connected(1);
+    let (cert, key) = expire_certificate(&c, "agent-a");
+    let ca = std::fs::read(c.root().join("coordinator/pki/ca.pem")).unwrap();
+    let url = format!("https://localhost:{}", c.control_port());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = |with: Option<Identity>| {
+        let mut tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(&ca))
+            .domain_name("localhost");
+        if let Some(identity) = with {
+            tls = tls.identity(identity);
+        }
+        let to = Endpoint::from_shared(url.clone()).unwrap();
+        let channel = to.tls_config(tls).unwrap().connect_lazy();
+        AgentControlClient::new(channel)
+    };
+    let fetch = |with: Option<Identity>| {
+        rt.block_on(async {
+            let move_id = String::new();
+            let mut to = client(with);
+            let got = to.fetch_orb(pb::FetchOrbRequest { move_id }).await;
+            got.expect_err("refused").code()
+        })
+    };
+    let renew = |agent: &str, key: &str| {
+        let csr_der = orbd::pki::agent_csr(key, agent).unwrap();
+        let agent_id = agent.to_owned();
+        rt.block_on(async {
+            client(None)
+                .renew(pb::RenewRequest { csr_der, agent_id })
+                .await
+        })
+        .map(|r| r.into_inner().certificate_chain)
+        .map_err(|s| s.code())
+    };
+    let identity = |cert: &str| Some(Identity::from_pem(cert, &key));
+    use tonic::Code::{InvalidArgument, PermissionDenied, Unauthenticated};
+    assert_eq!(fetch(None), Unauthenticated);
+    let refused = fetch(identity(&cert));
+    assert!(
+        ![InvalidArgument, Unauthenticated].contains(&refused),
+        "{refused}"
+    );
+
+    let (other, _) = orbd::pki::new_agent_key("agent-a").unwrap();
+    assert_eq!(renew("agent-a", &other), Err(PermissionDenied), "a key");
+    assert_eq!(renew("agent-b", &key), Err(PermissionDenied), "an agent");
+    assert_eq!(renew("agent-c", &key), Err(PermissionDenied), "no agent");
+    let new = renew("agent-a", &key).unwrap();
+    let new = orbd::pki::der_to_pem("CERTIFICATE", &new[0]);
+    let taken = fetch(identity(&new));
+    assert_ne!(taken, Unauthenticated, "it is let in with the new one");
+    assert_ne!(taken, refused, "it is let in with the new one");
+
+    assert_ok(&c.admin(&["agent", "remove", "agent-a"]), "remove");
+    assert_eq!(renew("agent-a", &key), Err(PermissionDenied), "removed");
+}

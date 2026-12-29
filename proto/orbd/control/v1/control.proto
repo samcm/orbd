@@ -383,10 +383,11 @@ service AgentControl {
   // One long-lived session per agent process. (Named Session, not Connect, to avoid
   // clashing with the generated client constructor.)
   rpc Session(stream AgentEvent) returns (stream CoordinatorEvent);
-  // Redeems a single-use join token for this agent's first certificate. The only call
-  // accepted without a client certificate.
+  // Redeems a single-use join token for this agent's first certificate. Like Renew, taken
+  // without a client certificate; no other call is.
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
-  // Issues a fresh certificate for the calling agent's (unchanged) key.
+  // Issues a fresh certificate for an agent's (unchanged) key. The request, signed with that key,
+  // is what proves who asks, so that an agent whose certificate has expired can ask too.
   rpc Renew(RenewRequest) returns (RenewResponse);
   // Carry the contents of an orb being moved between two agents (see MoveOrder): the
   // source sends, the coordinator passes the parts on to the target as it takes them,
@@ -425,6 +426,7 @@ message EnrollResponse {
 
 message RenewRequest {
   bytes csr_der = 1;
+  string agent_id = 2;
 }
 
 message RenewResponse {

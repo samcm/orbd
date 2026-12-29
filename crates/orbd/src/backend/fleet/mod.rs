@@ -3,7 +3,8 @@
 //! The gRPC protocol is this backend's private transport.
 //!
 //! Identity: the coordinator's built-in CA ([`crate::pki`]) issues every agent
-//! certificate. Agents enroll once with a single-use join token and renew over mTLS.
+//! certificate. Agents enroll once with a single-use join token, and renew with a request
+//! that their key signs.
 //! The registry in the coordinator database decides who may connect: a session needs a
 //! certificate from the CA naming an active agent *and* the key recorded at enrollment.
 //! `orbd agent remove` revokes for good; the agent's orbs stay recorded on it.
