@@ -1045,8 +1045,7 @@ pub async fn move_to(
     };
     let mut message = r.map_err(|s| move_error(orb, &s))?.into_inner().message;
     let waiting = message.starts_with("committed");
-    // Only one that ran is woken, and if that fails, this is no success.
-    let runs = message.contains("; it runs ");
+    let mut runs = false;
     if !waiting {
         // As its new agent stands now.
         let get = pb::GetOrbRequest {
@@ -1058,7 +1057,8 @@ pub async fn move_to(
             .await
             .ok()
             .and_then(|r| r.into_inner().orb);
-        // One that ran needs no such word.
+        // One that ran, or that its next message woke meanwhile, needs no such word.
+        runs = there.as_ref().is_some_and(|o| o.state == "running");
         match there.filter(|o| !o.wake_blockers.is_empty()) {
             _ if runs => {}
             Some(o) => {

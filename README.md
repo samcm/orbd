@@ -542,7 +542,7 @@ says whether it `moved`, and `running` is `false`.
   the move is given up, only on the old one.
 - A message for the orb meanwhile wakes it, by the same rules as above: where it was while the
   copy still runs, which ends the move, else on its new agent. If Amp pauses the orb meanwhile,
-  it stays asleep.
+  it stays asleep, and the command exits 1.
 - A coordinator that restarts before the copy is committed gives the move up and wakes the orb.
   It does not if an orbd without `--running` ran in between, or if the orb's agent says that the
   orb had other commands since (a restored database): Amp may have paused it.

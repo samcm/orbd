@@ -192,7 +192,7 @@ impl Running {
         }
     }
 
-    /// `then`: what became of the orb. `fine`: it runs, or somebody else wanted otherwise.
+    /// `then`: what became of the orb. `fine`: it runs.
     fn answer(&mut self, then: &str, fine: bool) {
         let Some(reply) = self.reply.take() else {
             return;
@@ -394,21 +394,37 @@ impl Core {
         };
         live.hear();
         let Some(row) = row else {
-            // Another job took over. The move, if one goes on, has yet to say how it went.
-            let then = match live.outcome {
-                Some(_) => "",
-                None => ": another job for it came first",
-            };
-            if live.moving.is_none() {
-                live.answer(then, true);
+            // Another job took over. The move, if one goes on, has yet to say how it went, and
+            // then the job.
+            if live.moving.is_none() && live.outcome.is_none() {
+                live.set(Err(GrpcStatus::aborted("the orb was not moved")));
+            }
+            let over = live.outcome.is_some() && (!busy || live.reply.is_none());
+            let late = live.outcome.is_some() || live.interim.is_some();
+            if over || late && live.since.elapsed() >= ANSWER_WITHIN {
+                let (then, runs) = match orb.filter(|_| !tomb) {
+                    _ if !over => (" and is not done yet".into(), false),
+                    None => (", and it was deleted".into(), false),
+                    Some(o) => {
+                        let at = name(&o.location);
+                        live.is_on(&at);
+                        match &o.observation.state {
+                            OrbState::Known {
+                                state: StableOrbState::Running,
+                            } => (format!(", and it runs on {at}"), true),
+                            s => (format!(", and it is {} on {at}", state_label(s)), false),
+                        }
+                    }
+                };
+                live.answer(&format!("; another job for it came first{then}"), runs);
+            }
+            if over {
                 self.running.remove(&id);
-            } else if live.interim.is_some() && live.since.elapsed() >= ANSWER_WITHIN {
-                live.answer("", true);
             }
             return Ok(false);
         };
         let Some(orb) = orb.filter(|_| !tomb) else {
-            return self.end_running(&row, "; it was deleted", true).await;
+            return self.end_running(&row, "; it was deleted", false).await;
         };
         if row.generation != orb.last_issued_generation {
             return self.outdated(id).await;

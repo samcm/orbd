@@ -1088,3 +1088,43 @@ fn a_refused_wake_is_tried_again() {
         },
     );
 }
+
+/// Amp wants something else of the orb while it is on its way: the command waits for that, and
+/// says how the orb is then, not how it would have been.
+#[test]
+fn a_job_of_amp_decides_what_the_move_says() {
+    let slow = ("agent::move::part_ms=return(300)", "", "copying");
+    let taken = ("", "fake::publish_import=1*sleep(3000)", "committed");
+    each(
+        &[("pause", slow), ("delete", taken), ("spawn", taken)],
+        |(job, (a, b, phase))| {
+            let c = runs_on_a(a, b);
+            give_payload(&c, 40);
+            let moving = move_bg_with(&c, B, &["--running", "--json"]);
+            wait_phase(&c, phase);
+            assert_ok(&c.dispatch(job, "amp-1", &[]), job);
+            let j = moving.join().unwrap();
+            let said = format!("[{job}] {} {}{}", j.code, j.stdout, j.stderr);
+            assert!(said.contains("another job for it came first"), "{said}");
+            if *job == "spawn" {
+                assert_eq!(j.code, 0, "{said}");
+                let v: serde_json::Value = serde_json::from_str(&j.stdout).expect(&said);
+                assert_eq!(v["running"], true, "{said}");
+                assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
+                return;
+            }
+            assert_eq!(j.code, 1, "{said}");
+            let e = error_json(&j);
+            assert_eq!(
+                (&e["result"], &e["running"]),
+                (&"moved".into(), &false.into()),
+                "{said}"
+            );
+            if *job == "pause" {
+                assert!(said.contains("it is asleep on agent-b"), "{said}");
+                settle(&c, job);
+                assert_only_on(&c, B, true, None, "it stays asleep");
+            }
+        },
+    );
+}
