@@ -86,6 +86,10 @@ const NOTE: &str = "orbd.json";
 const TICK: Duration = Duration::from_secs(2);
 /// How long a start may go unanswered before the store is told that the orb was used.
 const MARK_AFTER: Duration = Duration::from_secs(60);
+/// How long a fetch may take from one request to the next, and still count as under way.
+const FETCHING: Duration = Duration::from_secs(30);
+/// How long an upload of one object waits for fetches. Not for ever: it is what orbs are safe by.
+const GIVE_WAY: Duration = Duration::from_secs(10);
 /// Backups under way in the fleet, of one orb on each agent. One can fill 1 Gbit/s, but most
 /// only read a disk of which little has changed.
 const AT_ONCE: usize = 4;
@@ -368,8 +372,8 @@ struct Now {
     failed: HashMap<OrbId, Backoff>,
     /// Records that cannot be read.
     unreadable: Vec<String>,
-    /// Requests signed for each trip under way.
-    restores: HashMap<FetchId, u64>,
+    /// Requests signed for each trip under way, and when the last was.
+    restores: HashMap<FetchId, (u64, Instant)>,
     checks: HashMap<String, check::Check>,
     /// Of these orbs the store says where they will be ([`Told`]): how often.
     settling: HashMap<OrbId, usize>,
@@ -380,6 +384,8 @@ struct Now {
     claim: Option<owner::Claim>,
     /// With it, this coordinator has read what the store has.
     open: bool,
+    /// Since when, first of all.
+    opened_ms: u64,
     /// The last one of this process, whatever became of it.
     claimed: Option<owner::Claim>,
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
@@ -1055,7 +1061,13 @@ impl Backups {
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
         }
-        self.now().open = true;
+        {
+            let mut now = self.now();
+            now.open = true;
+            if now.opened_ms == 0 {
+                now.opened_ms = unix_ms_now();
+            }
+        }
         tracing::info!(uploads_bound_by = ?by, "backup store open");
         Ok(())
     }
@@ -1428,6 +1440,23 @@ impl Backups {
             );
         }
         Ok(())
+    }
+
+    /// Waits a while as long as agents fetch orbs, unless `orb` is about to be moved.
+    async fn let_fetches_pass(&self, orb: OrbId) {
+        let until = Instant::now() + GIVE_WAY;
+        loop {
+            {
+                let now = self.now();
+                let mut all = now.restores.values();
+                let busy =
+                    all.any(|(_, asked)| asked.elapsed() < FETCHING) && !now.hurried.contains(&orb);
+                if !busy || Instant::now() >= until {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
@@ -1979,7 +2008,15 @@ impl Inner {
             };
             due.retain(|o| obstacle(&st, o).is_none() && !waits(o));
         }
-        due.sort_by_key(|o| (!first.contains(&o.id), o.observation.observed_at_unix_ms));
+        {
+            // Then those that just fell asleep: the others waited longer than anyone will notice.
+            let now = b.now();
+            due.sort_by_key(|o| {
+                let since = o.observation.observed_at_unix_ms;
+                let later = since < now.opened_ms || now.failed.contains_key(&o.id);
+                (!first.contains(&o.id), later, since)
+            });
+        }
         for orb in due {
             let Location::Fleet { agent_id, .. } = orb.location.clone() else {
                 continue; // never: see `obstacle`
@@ -2134,6 +2171,7 @@ impl Inner {
                     if d.length > MAX_OBJECT {
                         return no("too large");
                     }
+                    b.let_fetches_pass(t.orb.id).await;
                     let len = d.length;
                     signer.put(&r.name, &Digests { len, md5, sha256 }).await
                 }
@@ -2182,7 +2220,10 @@ impl Inner {
             .await
             .map_err(fine)?;
         let (orb, v) = t.ok_or_else(over)?;
-        *self.store_open()?.now().restores.entry(id).or_default() += 1;
+        let mut now = self.store_open()?.now();
+        let n = now.restores.get(&id).map_or(0, |(n, _)| *n);
+        now.restores.insert(id, (n + 1, Instant::now()));
+        drop(now);
         Ok((id, orb, v))
     }
 
@@ -2612,7 +2653,7 @@ impl Handle {
     /// How many objects the host of a trip has asked for.
     pub fn progress(&self, id: FetchId) -> u64 {
         self.get()
-            .and_then(|b| b.now().restores.get(&id).copied())
+            .and_then(|b| b.now().restores.get(&id).map(|(n, _)| *n))
             .unwrap_or_default()
     }
 

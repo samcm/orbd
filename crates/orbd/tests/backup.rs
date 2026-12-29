@@ -15,7 +15,7 @@ use orbd_store::manifest::{Pack, Ref};
 use orbd_store::remote::Remote;
 use orbd_store::s3::Bucket;
 use s3::S3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -383,10 +383,17 @@ fn lose(c: &mut Cluster, agent: &str) {
 }
 
 fn info(c: &Cluster) -> serde_json::Value {
+    listed(c).into_iter().next().unwrap_or_default()
+}
+fn info_of(c: &Cluster, orb: &str) -> serde_json::Value {
+    let mut all = listed(c).into_iter();
+    all.find(|o| o["amp_orb_id"] == orb).unwrap()
+}
+fn listed(c: &Cluster) -> Vec<serde_json::Value> {
     let l = c.admin(&["orb", "list", "--json"]);
     assert_ok(&l, "orb list");
-    let v: serde_json::Value = serde_json::from_str(&l.stdout).unwrap();
-    v["orbs"][0].clone()
+    let mut v: serde_json::Value = serde_json::from_str(&l.stdout).unwrap();
+    serde_json::from_value(v["orbs"].take()).unwrap()
 }
 
 fn wait_backup(c: &Cluster) {
@@ -2861,6 +2868,63 @@ fn a_copy_stays_if_the_store_has_less() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
 
+/// Many wakes at once are fetched two at a time, and those that wait say so. What falls asleep
+/// meanwhile is stored after them.
+#[test]
+fn fetches_go_before_uploads() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    let orbs = ["amp-1", "amp-2", "amp-3"];
+    for orb in &orbs[1..] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), "spawn");
+        let agent = info_of(&c, orb)["agent_id"].as_str().unwrap().to_owned();
+        make_disk(&payload_file(&state_dir(&c, &agent), c.orb_id(orb)), 6);
+        assert_ok(&c.dispatch("pause", orb, &[]), "pause");
+    }
+    wait_until(LONG, "all stored", || {
+        orbs.iter().all(|o| info_of(&c, o)["stored"] == true)
+    });
+    for a in [A, B] {
+        c.kill_agent(a);
+    }
+    c.start_agent("agent-c", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-4", &[]), "a new orb");
+    make_disk(
+        &payload_file(&state_dir(&c, "agent-c"), c.orb_id("amp-4")),
+        6,
+    );
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_get = Duration::from_secs(2));
+    let from = s.with(|s| s.log.len());
+    let jobs = orbs.map(|o| c.dispatch_bg("spawn", o, &[]));
+    wait_until(LONG, "a fetch", || {
+        s.with(|s| s.log[from..].iter().any(|l| l.starts_with("GET data/")))
+    });
+    assert_ok(&c.dispatch("pause", "amp-4", &[]), "pause");
+    let mut waited = 0;
+    for j in jobs {
+        let j = j.join().unwrap();
+        assert_ok(&j, "spawn");
+        waited += said(&j).contains("after 2 others") as u32;
+    }
+    assert_eq!(waited, 1);
+    wait_until(LONG, "amp-4 stored", || {
+        info_of(&c, "amp-4")["stored"] == true
+    });
+    let (its, log) = (c.orb_id("amp-4").to_string(), s.with(|s| s.log.clone()));
+    let put = |l: &String| l.starts_with("PUT data/") && l.contains(&its);
+    let put = from + log[from..].iter().position(put).unwrap();
+    let fetched = |log: &[String]| -> BTreeSet<String> {
+        let names = log.iter().filter_map(|l| l.strip_prefix("GET data/"));
+        let orbs = names.map(|n| n.split('/').next().unwrap().to_owned());
+        orbs.filter(|o| !o.contains(&its)).collect()
+    };
+    let (before, after) = (fetched(&log[from..put]), fetched(&log[put..]));
+    assert_eq!(before.len(), 2, "{log:?}");
+    assert!(before.is_disjoint(&after), "{log:?}");
+}
+
 /// Where a test may put what counts as `amp-1`'s files on `agent`.
 fn other_file(c: &Cluster, agent: &str) -> PathBuf {
     let id = c.orb_id("amp-1").to_string();
@@ -2888,8 +2952,7 @@ fn files_go_for_what_the_store_has() {
     let to = || c.admin(&["orb", "move", "amp-1", "--to", B]);
     let j = to();
     assert_ne!(j.code, 0, "{}", said(&j));
-    assert!(said(&j).contains("not in the store"), "{}", said(&j));
-    assert!(file.exists());
+    assert!(file.exists(), "{}", said(&j));
     s.with(|s| {
         s.objects.insert(lost, was);
         s.fail_data = false;

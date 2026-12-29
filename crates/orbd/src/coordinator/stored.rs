@@ -155,7 +155,11 @@ impl Core {
     }
 
     /// The agent that an operator sent it to, and whether also at the price of its programs.
-    async fn preferred(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Option<(String, bool)>> {
+    pub(super) async fn preferred(
+        &self,
+        orb: &OrbRecord,
+        v: &OrbVersion,
+    ) -> Result<Option<(String, bool)>> {
         let (id, version) = (orb.id, v.clone());
         let get = move |c: &mut Connection| {
             let sql = "SELECT prefer, prefer_loses FROM backups

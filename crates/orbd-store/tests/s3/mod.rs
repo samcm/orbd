@@ -32,6 +32,8 @@ pub struct State {
     pub rots: std::ops::Range<usize>,
     /// Before the answer to each PUT, also to those that wait already.
     pub slow_put: Duration,
+    /// Before the answer to each GET of data.
+    pub slow_get: Duration,
 }
 
 #[derive(Clone)]
@@ -117,7 +119,15 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
             return Ok(());
         }
         let began = std::time::Instant::now();
-        while method == "PUT" && began.elapsed() < state.lock().unwrap().slow_put {
+        let slow = || {
+            let s = state.lock().unwrap();
+            match method.as_str() {
+                "PUT" => s.slow_put,
+                "GET" if target.contains("/data/") => s.slow_get,
+                _ => Duration::ZERO,
+            }
+        };
+        while began.elapsed() < slow() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (status, body) = {

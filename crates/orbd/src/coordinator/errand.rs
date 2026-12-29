@@ -492,7 +492,10 @@ impl Core {
             return Ok(Next::Failed(format!("it could not be fetched: {why}")));
         }
         if self.fetches(orb.id) {
-            return Ok(Next::Wait("being fetched"));
+            return Ok(Next::Wait(match self.fetched_after(orb.id) {
+                Some(_) => "waiting for others that are fetched",
+                None => "being fetched",
+            }));
         }
         Ok(match self.could_not_fetch(orb.id, v, &e.to, e.since) {
             Some(why) => Next::Failed(format!("{its} could not fetch it: {why}")),
@@ -521,8 +524,8 @@ impl Core {
             Next::Failed(why) => return self.end_errand(id, Err(why)).await,
             Next::Fetch => {
                 e.phase = "being fetched";
-                let (to, lose) = (e.to.clone(), e.lose_processes);
-                return match self.fetch_to(&orb, &to, lose).await? {
+                let (to, lose, ran) = (e.to.clone(), e.lose_processes, e.ran);
+                return match self.fetch_to(&orb, &to, lose, ran).await? {
                     Ok(()) => Ok(()),
                     Err(r) => self.end_errand(id, Err(r.message)).await,
                 };
