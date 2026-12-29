@@ -611,14 +611,13 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
             } else {
                 (FailureCode::DeadlineExceeded, "work deadline exceeded")
             };
-            let observed = if res.is_none() {
-                run.faulted("runtime call did not return by the cleanup deadline")
-                    .await
+            let (woken, observed) = if res.is_none() {
+                let why = "runtime call did not return by the cleanup deadline";
+                (None, run.faulted(why).await)
             } else {
-                run.cleanup().await;
-                run.observe().await
+                (run.cleanup().await, run.observe().await)
             };
-            let fin = Finished {
+            let fin = woken.unwrap_or_else(|| Finished {
                 result: Err(CommandFailure {
                     code,
                     message: why.into(),
@@ -626,7 +625,7 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
                 processes: ProcessDisposition::Unknown,
                 snapshot: run.unpublished(why),
                 observed: None,
-            };
+            });
             (fin, observed)
         }
     };
@@ -781,33 +780,24 @@ impl Run {
     }
 
     /// Best-effort cleanup after cancellation/deadline, bounded by the cleanup deadline.
-    async fn cleanup(&self) {
-        // The orb may run already, with the clock it went to sleep with.
+    /// What came of the command after all, if it did what it was to do: a wake may have come
+    /// that far.
+    async fn cleanup(&self) -> Option<Finished> {
         if self.receipt.command.action == Action::Resume {
-            if let Ok(RuntimeObservation::Running) = self.rt.inspect(self.orb().id).await {
-                let cctx = OpContext {
-                    cancel: CancellationToken::new(),
-                    work_deadline: Instant::now() + LATE_RESYNC,
-                    ..self.ctx.clone()
-                };
-                if let Err(e) = self.rt.guest().resync(self.orb(), &cctx).await {
-                    tracing::warn!(orb = %self.orb().id, error = %e, "guest resync after a late wake");
-                }
-            }
-            return;
+            return self.woken_late().await;
         }
         let Action::Pause {
             keep_running: false,
             ..
         } = self.receipt.command.action
         else {
-            return;
+            return None;
         };
         let PausePolicy::MemoryPreserving {
             on_failure: CheckpointFailurePolicy::ColdStop,
         } = self.orb().spec.template.pause_policy
         else {
-            return;
+            return None;
         };
         let cctx = OpContext {
             cancel: CancellationToken::new(),
@@ -823,6 +813,44 @@ impl Run {
             }
         };
         let _ = tokio::time::timeout_at(self.ctx.cleanup_deadline.into(), fut).await;
+        None
+    }
+
+    /// The orb may run already, with the clock it went to sleep with.
+    async fn woken_late(&self) -> Option<Finished> {
+        let Ok(RuntimeObservation::Running) = self.rt.inspect(self.orb().id).await else {
+            return None;
+        };
+        let cctx = OpContext {
+            cancel: CancellationToken::new(),
+            work_deadline: Instant::now() + LATE_RESYNC,
+            ..self.ctx.clone()
+        };
+        let resync = self.rt.guest().resync(self.orb(), &cctx).await;
+        let start = self.progress.start.as_ref().map(|p| p.kind);
+        Some(self.woken(start.unwrap_or(StartKind::AlreadyRunning), resync))
+    }
+
+    /// The orb runs again, whether or not its guest could be told the time.
+    fn woken(&self, start: StartKind, resync: Result<(), GuestError>) -> Finished {
+        // A spawn sets both again.
+        let warning = resync.err().map(|e| {
+            tracing::warn!(orb = %self.orb().id, error = %e, "guest resync after a move");
+            format!(
+                "its clock and network could not be set ({e}): its clock may be behind until its \
+                 next message"
+            )
+        });
+        let mut f = Finished::ok(
+            ActionResult::Spawned {
+                start,
+                bootstrap_generation: 0,
+                warning,
+            },
+            ProcessDisposition::Preserved,
+        );
+        f.observed = Some(OrbState::known(StableOrbState::Running));
+        f
     }
 
     async fn action(&mut self) -> Result<Finished, Flow> {
@@ -1375,30 +1403,10 @@ impl Run {
             }
         };
         // Also if it ran already: whoever woke it may not have come this far.
-        let warning = match self.rt.guest().resync(self.orb(), &self.ctx).await {
-            Ok(()) => None,
-            Err(GuestError::Cancelled | GuestError::DeadlineExceeded) => {
-                return Err(Flow::Interrupted);
-            }
-            // It runs, and a spawn sets both again.
-            Err(e) => {
-                tracing::warn!(orb = %orb_id, error = %e, "guest resync after a move");
-                Some(format!(
-                    "its clock and network could not be set ({e}): its clock may be behind until \
-                     its next message"
-                ))
-            }
-        };
-        let mut f = Finished::ok(
-            ActionResult::Spawned {
-                start: kind,
-                bootstrap_generation: 0,
-                warning,
-            },
-            ProcessDisposition::Preserved,
-        );
-        f.observed = Some(OrbState::known(StableOrbState::Running));
-        Ok(f)
+        match self.rt.guest().resync(self.orb(), &self.ctx).await {
+            Err(GuestError::Cancelled | GuestError::DeadlineExceeded) => Err(Flow::Interrupted),
+            done => Ok(self.woken(kind, done)),
+        }
     }
 
     fn mark_fault(&self, last_known: &StableOrbState, reason: &str) {

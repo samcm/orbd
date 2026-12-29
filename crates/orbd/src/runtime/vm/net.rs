@@ -390,7 +390,7 @@ pub fn prepare_host(
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
         .map_err(|e| format!("enabling IPv4 forwarding: {e}"))?;
     ip(&["addr", "replace", &format!("{DNS_PROXY}/32"), "dev", "lo"])?;
-    nft(&host_table(egress, dns_servers, restricted))?;
+    load_table(&host_table(egress, dns_servers, restricted), nft)?;
     probe_forwarding_in_background(dns_servers);
     if let Err(e) = nft(&connections_table(limits.max_connections)) {
         tracing::warn!(
@@ -806,7 +806,7 @@ table inet orbd {{
 {log_drop}        drop
     }}
     chain egress_reset {{
-{log_drop}        reject with tcp reset
+{log_drop}        {RESET}
     }}
 {restricted_chains}    chain input {{
         type filter hook input priority filter; policy accept;
@@ -1503,6 +1503,27 @@ fn ip(args: &[&str]) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// What `egress_reset` does.
+const RESET: &str = "reject with tcp reset";
+
+/// Loads orbd's table. A kernel without `reject` (NFT_REJECT) gets one that drops instead, as
+/// strict: only the orb does not hear that a connection is gone. Whatever else is wrong with
+/// the table fails that one too.
+fn load_table(table: &str, mut nft: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+    let Err(e) = nft(table) else {
+        return Ok(());
+    };
+    if nft(&table.replacen(RESET, "drop", 1)).is_err() {
+        return Err(e);
+    }
+    tracing::warn!(
+        error = %e,
+        "restricted orbs wait for connections that are gone (kernel without NFT_REJECT?): their \
+         packets are dropped, not answered with a reset"
+    );
+    Ok(())
 }
 
 /// Applies an nftables script atomically.
@@ -2771,6 +2792,41 @@ mod tests {
         let cfg = att.guest_config(&[]);
         assert_eq!(cfg.ipv4_cidr, "192.168.240.15/20");
         assert_eq!(cfg.ipv4_gateway, "192.168.240.2");
+    }
+
+    /// Without `reject` in the kernel the agent starts, and lets nothing more through.
+    #[test]
+    fn a_kernel_without_reject_drops() {
+        let p = policy(&[], &[], &["tcp:34.0.0.0/8"]);
+        let r = Restricted {
+            index: 70,
+            policy: &p,
+            mark: 1,
+            opened: &[],
+        };
+        let t = host_table(&egress(&[]), &[], &[r]);
+        let load = |refused: &str| {
+            let mut loaded = None;
+            let r = load_table(&t, |s| match s.contains(refused) {
+                true => Err(format!("no {refused}")),
+                false => {
+                    loaded = Some(s.to_owned());
+                    Ok(())
+                }
+            });
+            (r, loaded)
+        };
+        assert_eq!(load("nothing").1.unwrap(), t);
+        let (r, loaded) = load("reject");
+        assert_eq!(r, Ok(()));
+        let loaded = loaded.unwrap();
+        assert_eq!(chain(&loaded, "egress_reset"), ["drop"]);
+        for c in ["egress70", "egress_drop", "forward", "input"] {
+            assert_eq!(chain(&loaded, c), chain(&t, c));
+        }
+        // Another reason stops the start, and is the one that is said.
+        let (r, loaded) = load("masquerade");
+        assert_eq!((r, loaded), (Err("no masquerade".into()), None));
     }
 
     /// Real kernel: an orb hears that a connection is gone which its policy no longer lets

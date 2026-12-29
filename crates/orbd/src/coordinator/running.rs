@@ -27,7 +27,7 @@
 
 use super::core::{Core, state_label};
 use super::moves::{How, MoveReply, Vetted, name};
-use super::store;
+use super::store::{self, CmdHistory};
 use super::types::*;
 use crate::model::*;
 use anyhow::Result;
@@ -363,7 +363,7 @@ impl Core {
 
     /// True if there may be more to do at once.
     async fn step_running(&mut self, id: OrbId) -> Result<bool> {
-        let (row, orb, tomb, busy, holds, job) = self
+        let (row, orb, tomb, busy, holds, job, last) = self
             .db
             .call(move |c| {
                 let row = get(c, id)?;
@@ -386,6 +386,7 @@ impl Core {
                         Some(j) => store::get_request(c, j)?.and_then(|r| r.result),
                         None => None,
                     },
+                    store::orb_commands(c, id, 1)?.pop(),
                 ))
             })
             .await?;
@@ -403,7 +404,7 @@ impl Core {
             let late = live.outcome.is_some() || live.interim.is_some();
             if over || late && live.since.elapsed() >= ANSWER_WITHIN {
                 let (then, runs) = match orb.filter(|_| !tomb) {
-                    _ if !over => (" and is not done yet".into(), false),
+                    _ if busy => (" and is not done yet".into(), false),
                     None => (", and it was deleted".into(), false),
                     Some(o) => {
                         let at = name(&o.location);
@@ -416,10 +417,13 @@ impl Core {
                         }
                     }
                 };
-                live.answer(&format!("; another job for it came first{then}"), runs);
-            }
-            if over {
-                self.running.remove(&id);
+                let then = format!("; another job for it came first{then}");
+                if !over {
+                    live.answer(&then, runs);
+                } else if let Some(mut live) = self.running.remove(&id) {
+                    self.show_moves().await;
+                    live.answer(&then, runs);
+                }
             }
             return Ok(false);
         };
@@ -433,12 +437,6 @@ impl Core {
             .moves
             .values()
             .any(|l| l.checking && l.amp_orb_id == live.amp_orb_id);
-        let warning = job
-            .as_ref()
-            .and_then(|r| match &r.outcome.as_ref()?.result {
-                Ok(ActionResult::Spawned { warning, .. }) => warning.clone(),
-                _ => None,
-            });
         let failed = job.filter(|r| r.status != Status::Succeeded);
         if busy || holds || checking {
             live.answer_late();
@@ -471,8 +469,17 @@ impl Core {
                     ),
                     _ => format!("; it runs on {}", name(&orb.location)),
                 };
-                if let Some(w) = warning {
-                    then += &format!(". But {w}");
+                // Of the command: its outcome may have come after the job was given up.
+                if let Some(CmdHistory {
+                    action: Action::Resume,
+                    outcome: Some(o),
+                    ..
+                }) = last
+                    && let Ok(ActionResult::Spawned {
+                        warning: Some(w), ..
+                    }) = o.result
+                {
+                    then += &format!(". But {}", plain(&w));
                 }
                 self.end_running(&row, &then, true).await
             }
@@ -636,6 +643,7 @@ impl Core {
         self.db.call(move |c| delete(c, id)).await?;
         if let Some(mut live) = self.running.remove(&id) {
             tracing::info!(orb = %id, outcome = ?live.outcome.as_ref().map(|o| o.is_ok()), "the move of a running orb is over{then}");
+            self.show_moves().await;
             live.answer(then, fine);
         }
         Ok(false)

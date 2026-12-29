@@ -1123,6 +1123,11 @@ anything else, keeping the addresses they had open, so a VMM that outlived it is
 unrestricted and keeps working; an unreadable record restricts its orb to nothing. A
 wake under an unchanged policy keeps the orb's open addresses too.
 
+A connection from before the orb was moved to the agent, or from before its policy changed, is
+ended with a reset once the orb sends on it, unless the policy lets it through. On a host kernel
+without nftables' `reject` (`nft_reject`) such packets are only dropped, and the agent's log
+says so.
+
 Edits of an orb type's lists reach its existing orbs at their next launch (a wake from
 sleep or a cold boot), not while they run: `orbd orb pause` one to apply them now. A
 connection a woken orb still has open is decided again by the new policy. An orb is

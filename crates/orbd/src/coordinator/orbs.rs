@@ -289,7 +289,7 @@ fn failure_pb(action: &str, f: &CommandFailure, at: u64, op: String) -> pb::OrbF
     pb::OrbFailure {
         action: action.into(),
         code: pb::FailureCode::from(f.code) as i32,
-        message: f.message.clone(),
+        message: super::types::plain(&f.message),
         unix_ms: at,
         operation_id: op,
     }

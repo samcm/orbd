@@ -1546,6 +1546,13 @@ impl Core {
         self.abort_move(m, &why).await
     }
 
+    /// The same at once: whoever hears that a move is over does not see it in the list still.
+    pub(super) async fn show_moves(&mut self) {
+        if let Err(e) = self.publish_moves().await {
+            tracing::warn!(error = %format!("{e:#}"), "the moves cannot be shown");
+        }
+    }
+
     /// Tells the operators' API how the moves are.
     async fn publish_moves(&mut self) -> Result<()> {
         let ids: Vec<OrbId> = self.strays.keys().copied().collect();

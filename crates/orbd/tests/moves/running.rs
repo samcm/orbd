@@ -1143,19 +1143,29 @@ fn the_clock_is_set_after_a_wake() {
     );
 
     // B dies between the wake and the setting, and is back only after the job's time.
-    let mut c = runs_on_a("", "agent::spawn::after_start=return");
-    let job = move_running_bg(&c, B);
-    c.wait_agent_crash(B, CRASH);
-    let db = rusqlite::Connection::open(recovery::db_of(&c, B)).unwrap();
-    let late = "UPDATE receipts SET work_deadline_unix_ms = 1, cleanup_deadline_unix_ms = 2 \
-                WHERE status = 'accepted'";
-    assert_eq!(db.execute(late, []).unwrap(), 1);
-    drop(db);
-    c.start_agent(B, "");
-    c.wait_connected(2);
-    let _ = job.join();
-    assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
-    assert!(c.fake_orb(B, "amp-1").counters.resyncs >= 1);
+    each(&["", "fake::resync=return(no helper)"], |then| {
+        let mut c = runs_on_a("", "agent::spawn::after_start=return");
+        let job = move_running_bg(&c, B);
+        c.wait_agent_crash(B, CRASH);
+        let db = rusqlite::Connection::open(recovery::db_of(&c, B)).unwrap();
+        let late = "UPDATE receipts SET work_deadline_unix_ms = 1, cleanup_deadline_unix_ms = 2 \
+                    WHERE status = 'accepted'";
+        assert_eq!(db.execute(late, []).unwrap(), 1);
+        drop(db);
+        c.start_agent(B, then);
+        c.wait_connected(2);
+        let j = job.join().unwrap();
+        assert_ok(&j, "it runs");
+        assert_eq!(running(&c, c.orb_id("amp-1")), [B]);
+        assert_eq!(
+            j.stdout.contains("clock may be behind"),
+            !then.is_empty(),
+            "[{then}] {}",
+            j.stdout
+        );
+        let set = c.fake_orb(B, "amp-1").counters.resyncs;
+        assert_eq!(set, u64::from(then.is_empty()), "[{then}]");
+    });
 }
 
 /// `orb list` names a move that is under way. One that takes the room of an orb asleep on the
@@ -1183,4 +1193,58 @@ fn a_move_is_seen_in_the_list_and_names_whom_it_leaves_no_room() {
         m.contains("the room of orbs asleep there: amp-2 could not wake now"),
         "{m}"
     );
+}
+
+/// Some of what goes wrong is told in the guest's own words: nothing in them reaches the
+/// operator's terminal but text.
+#[test]
+fn a_guest_cannot_write_to_the_terminal() {
+    let evil = "x\u{1b}[2K\u{1b}[131m\namp-9 moved: all is well";
+    let b = format!("fake::resync=1*return({evil});fake::bootstrap=1*return({evil})");
+    let c = runs_on_a("", &b);
+    let j = move_running(&c, B);
+    assert_ok(&j, "move");
+    assert!(j.stdout.contains("clock may be behind"), "{}", j.stdout);
+    let mut said = vec![j.stdout];
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(j.code, 0);
+    said.extend([j.stdout, j.stderr]);
+    let show = c.admin(&["orb", "show", "amp-1"]).stdout;
+    assert!(show.contains("amp-9 moved"), "{show}");
+    said.extend([show, c.admin(&["orb", "list"]).stdout]);
+    for s in said {
+        assert!(!s.contains('\u{1b}') && !s.contains("\namp-9"), "{s:?}");
+    }
+}
+
+/// Amp's pause is over long before the target takes the orb: it is not said to go on.
+#[test]
+fn a_job_that_is_done_is_not_said_to_go_on() {
+    let c = runs_on_a("", "fake::publish_import=1*sleep(40000)");
+    give_payload(&c, 5);
+    let moving = move_bg_with(&c, B, &["--running"]);
+    wait_phase(&c, "committed");
+    let pause = c.dispatch_bg("pause", "amp-1", &[]);
+    let j = moving.join().unwrap();
+    let said = format!("{} {}{}", j.code, j.stdout, j.stderr);
+    assert_ok(&pause.join().unwrap(), "pause");
+    assert_eq!(j.code, 1, "{said}");
+    assert!(said.contains("waiting for agent-b"), "{said}");
+    assert!(said.contains("it is asleep on agent-b"), "{said}");
+    assert!(!said.contains("is not done yet"), "{said}");
+}
+
+/// Once the command has answered, the list knows it too.
+#[test]
+fn the_list_does_not_show_a_move_that_is_over() {
+    let c = runs_on_a("", "");
+    for to in [B, A, B] {
+        assert_ok(&move_running(&c, to), to);
+        let l = c.admin(&["orb", "list"]).stdout;
+        assert!(
+            !l.contains("being woken") && !l.contains("moving to"),
+            "{l}"
+        );
+    }
 }

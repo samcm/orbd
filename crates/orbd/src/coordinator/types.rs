@@ -296,12 +296,16 @@ impl StoredResult {
 }
 
 pub fn failure_text(code: FailureCode, message: &str) -> String {
-    let msg: String = message
+    format!("{code:?}: {}", plain(message))
+}
+
+/// `message` as it may be printed: a guest may have written some of it.
+pub fn plain(message: &str) -> String {
+    message
         .chars()
         .filter(|c| !c.is_control())
         .take(1000)
-        .collect();
-    format!("{code:?}: {msg}")
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
