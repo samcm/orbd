@@ -1549,7 +1549,7 @@ impl Backups {
     /// written, and all that it names. With its memory, unless that was used. What is in the packs
     /// was read back when they were stored ([`Self::read_back`]), or as they were fetched. Of a
     /// deleted one, that the store says so.
-    async fn prove(&self, db: &Db, orb: &OrbRecord) -> Result<()> {
+    pub(super) async fn prove(&self, db: &Db, orb: &OrbRecord) -> Result<()> {
         self.owns().await?;
         let id = orb.id;
         let (row, place) = db

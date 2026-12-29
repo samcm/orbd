@@ -33,7 +33,7 @@ use super::{
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
-use crate::coordinator::removal::{self, Abilities, Ties};
+use crate::coordinator::removal::{self, Abilities, Shown, Ties};
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
@@ -98,6 +98,10 @@ fn store_host(r: &pb::RuntimeInfo) -> Option<super::StoreHost> {
 
 /// How long the core may take to say what agents have.
 const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the store may take to show all orbs of which an agent has a copy, and if the agent is
+/// removed whatever it says.
+const SHOW: Duration = Duration::from_secs(120);
+const SHOW_FORCED: Duration = Duration::from_secs(15);
 
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
@@ -493,6 +497,9 @@ impl Inner {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
         let mut can = self.all_abilities(agent).await;
         can.forced = force;
+        can.shown = self
+            .show(agent, if force { SHOW_FORCED } else { SHOW })
+            .await?;
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -529,6 +536,29 @@ impl Inner {
         can
     }
 
+    /// Has the store show each orb of which `agent` has a copy: only then nothing is lost with
+    /// that.
+    async fn show(&self, agent: &AgentId, within: Duration) -> anyhow::Result<Vec<Shown>> {
+        let id = agent.as_str().to_owned();
+        let orbs = self.db.call(move |c| removal::with_copy(c, &id)).await?;
+        let until = tokio::time::Instant::now() + within;
+        let store = self.backups.as_ref();
+        let all = futures::stream::iter(orbs).map(|orb| async move {
+            let whole = async {
+                match store {
+                    None => anyhow::bail!("no store is configured"),
+                    Some(b) => b.prove(&self.db, &orb).await,
+                }
+            };
+            let whole = match tokio::time::timeout_at(until, whole).await {
+                Ok(r) => r.map_err(|e| format!("{e:#}")),
+                Err(_) => Err("the store did not answer in time".into()),
+            };
+            Shown { orb, whole }
+        });
+        Ok(all.buffer_unordered(8).collect().await)
+    }
+
     /// Closes `agent` to new orbs, and says what ties orbs to it, those included that were just
     /// placed there or on their way. None: there is no such agent.
     async fn close(
@@ -549,7 +579,8 @@ impl Inner {
             return Ok(None);
         };
         tracing::info!(%agent, "agent closed: it gets no new orbs");
-        let (can, at) = (self.all_abilities(agent).await, self.location(agent));
+        let (mut can, at) = (self.all_abilities(agent).await, self.location(agent));
+        can.shown = self.show(agent, SHOW).await?;
         let ties = self.db.call(move |c| removal::ties(c, &at, &can, false));
         let ties = ties.await?;
         Ok(Some((closed, ties)))
@@ -627,6 +658,7 @@ impl Inner {
                 false => "orbs move only through the store, and the coordinator has none",
             },
             said: Vec::new(),
+            shown: Vec::new(),
             unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),
             moves: runtimes

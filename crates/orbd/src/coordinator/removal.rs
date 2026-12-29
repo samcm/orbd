@@ -4,8 +4,8 @@
 use super::core::state_label;
 use super::hosts::name;
 use super::store::{self, DeleteLeft, has_disk, live_orbs_created, never_started};
-use crate::backend::fleet::backup::last_backups;
-use crate::model::{Action, ExecutionTarget, Location, OrbRecord, OrbState};
+use crate::backend::fleet::backup::{doubt, last_backups};
+use crate::model::{Action, ExecutionTarget, Location, OrbId, OrbRecord, OrbState, StableOrbState};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use rusqlite::Connection;
@@ -20,10 +20,50 @@ pub(crate) struct Abilities {
     pub stays: &'static str,
     /// Orbs it says it has that the database does not have there: name and line.
     pub said: Vec<(String, String)>,
+    /// Whether the store has just shown each orb whole of which it has a copy, as the orb was then.
+    pub shown: Vec<Shown>,
     /// Why there may be more on it than is known.
     pub unknown: Option<String>,
     /// It is removed whatever is lost by that.
     pub forced: bool,
+}
+
+/// What the store has of an orb; Err: why it does not show it whole.
+pub(crate) struct Shown {
+    pub orb: OrbRecord,
+    pub whole: std::result::Result<(), String>,
+}
+
+/// The orbs of which `agent` has a copy, but those deleted.
+pub(crate) fn with_copy(c: &Connection, agent: &str) -> Result<Vec<OrbRecord>> {
+    let mut st = c.prepare("SELECT orb_id FROM copies WHERE agent = ?1 ORDER BY 1")?;
+    let ids: Vec<String> = st
+        .query_map([agent], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let orb = store::get_orb(c, OrbId::parse(&id)?)?;
+        let live =
+            |o: &OrbRecord| !matches!(o.observation.state.last_known(), StableOrbState::Deleted);
+        out.extend(orb.filter(live));
+    }
+    Ok(out)
+}
+
+/// Why nobody may have `orb` whole but the agent that is to go, which has a copy of it.
+fn only_here(c: &Connection, orb: &OrbRecord, can: &Abilities) -> Result<Option<String>> {
+    if let Some(d) = doubt(c, orb.id)? {
+        return Ok(Some(d.why.into()));
+    }
+    let same = |s: &&Shown| {
+        s.orb.id == orb.id
+            && s.orb.location == orb.location
+            && s.orb.last_issued_generation == orb.last_issued_generation
+    };
+    Ok(match can.shown.iter().find(same) {
+        Some(s) => s.whole.clone().err(),
+        None => Some("it was used just now".into()),
+    })
 }
 
 /// One line for each orb, naming it.
@@ -82,6 +122,26 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
                 true => format!("{id}: its move here is given up; it is on {from}"),
                 false => format!("{id}: it is on its way here from {from}"),
             });
+        }
+    }
+    for orb in with_copy(c, &its)? {
+        let id = &orb.identity.amp_orb_id;
+        if named.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(why) = only_here(c, &orb, can)? {
+            named.insert(id.to_string());
+            let next = match can.forced {
+                true => "",
+                false => {
+                    ". If something is lost there, it is stored again from here while this agent \
+                     is connected"
+                }
+            };
+            out.held.push(format!(
+                "{id}: this agent has a copy, and maybe the only whole one, as the store has not \
+                 shown that it has all of it: {why}{next}"
+            ));
         }
     }
     let said = can.said.iter().filter(|(id, _)| !named.contains(id));
