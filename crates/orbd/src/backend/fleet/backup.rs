@@ -373,7 +373,8 @@ struct Now {
     failed: HashMap<OrbId, Backoff>,
     /// Records that cannot be read.
     unreadable: Vec<String>,
-    /// Requests signed for each trip under way, and when the last was.
+    /// Requests signed for each trip under way whose agent gets what it asks for, and when the
+    /// last was.
     restores: HashMap<FetchId, (u64, Instant)>,
     checks: HashMap<String, check::Check>,
     /// Of these orbs the store says where they will be ([`Told`]): how often.
@@ -1620,7 +1621,7 @@ impl Backups {
                 let now = self.now();
                 let mut all = now.restores.values();
                 let busy =
-                    all.any(|(_, asked)| asked.elapsed() < FETCHING) && !now.hurried.contains(&orb);
+                    all.any(|(_, got)| got.elapsed() < FETCHING) && !now.hurried.contains(&orb);
                 if !busy || Instant::now() >= until {
                     return;
                 }
@@ -2317,7 +2318,10 @@ impl Inner {
         let its = match b.checking(agent, &r.id) {
             Some(scope) => Some(object(&r.name, &scope?).is_some()),
             // Tasks have no dashes in their ids, fetches do.
-            None if r.id.contains('-') => Some(self.may_read(b, agent, &r.id, &r.name).await?),
+            None if r.id.contains('-') => {
+                let gets = r.trouble.is_empty();
+                Some(self.may_read(b, agent, &r.id, gets, &r.name).await?)
+            }
             None => None,
         };
         let signed = if let Some(its) = its {
@@ -2366,15 +2370,22 @@ impl Inner {
         })
     }
 
-    /// Whether `agent`, by the trip `id`, may read the object `name`.
+    /// Whether `agent`, by the trip `id`, may read the object `name`. `gets`: what it asked for
+    /// before, it got.
     async fn may_read(
         &self,
         b: &Backups,
         agent: &AgentId,
         id: &str,
+        gets: bool,
         name: &str,
     ) -> Result<bool, Status> {
         let (id, orb, v) = self.trip(agent, id).await?;
+        if gets {
+            let mut now = b.now();
+            let (n, got) = now.restores.entry(id).or_insert((0, Instant::now()));
+            (*n, *got) = (*n + 1, Instant::now());
+        }
         self.of_trip(b, id, orb, &v, name).await.map_err(fine)
     }
 
@@ -2393,10 +2404,6 @@ impl Inner {
             .await
             .map_err(fine)?;
         let (orb, v) = t.ok_or_else(over)?;
-        let mut now = self.store_open()?.now();
-        let n = now.restores.get(&id).map_or(0, |(n, _)| *n);
-        now.restores.insert(id, (n + 1, Instant::now()));
-        drop(now);
         Ok((id, orb, v))
     }
 
@@ -2835,11 +2842,11 @@ impl Handle {
         }
     }
 
-    /// How many objects the host of a trip has asked for.
-    pub fn progress(&self, id: FetchId) -> u64 {
-        self.get()
-            .and_then(|b| b.now().restores.get(&id).map(|(n, _)| *n))
-            .unwrap_or_default()
+    /// How many objects the host of a trip has asked for, and when it did last, both only while it
+    /// gets them.
+    pub fn progress(&self, id: FetchId) -> (u64, Option<Instant>) {
+        let of_it = self.get().and_then(|b| b.now().restores.get(&id).copied());
+        of_it.map_or((0, None), |(n, got)| (n, Some(got)))
     }
 
     /// The trip is over.

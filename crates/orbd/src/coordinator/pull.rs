@@ -32,8 +32,13 @@ const RESTART: Duration = Duration::from_secs(150);
 const GONE: Duration = Duration::from_secs(30);
 /// How long a host that could not fetch an orb is not asked again.
 const AVOID: Duration = Duration::from_secs(600);
-/// How many orbs are fetched at a time: with more, all would be too late for the jobs that wait.
+/// How many orbs an agent fetches at a time: with more, all would be too late for the jobs that
+/// wait.
 const AT_ONCE: usize = 2;
+/// A fetch that gets nothing from the store for this long no longer counts among those.
+const STILL: Duration = Duration::from_secs(15);
+/// And after this long another agent is to try, if the store answers this coordinator.
+const IN_VAIN: Duration = Duration::from_secs(60);
 /// How often a job that waits is told how far it is.
 const TELL: Duration = Duration::from_secs(10);
 
@@ -66,12 +71,17 @@ struct Failed {
 }
 
 impl Pulls {
-    /// How many are fetched before that of `orb`, if it has yet to begin and to wait for them.
-    /// Those that a thread waits for go first, and one at a time of the others.
+    /// How many the same agent fetches before that of `orb`, if it has yet to begin and to wait
+    /// for them. Those that a thread waits for go first, and one at a time of the others.
     fn queued(&self, orb: OrbId) -> Option<usize> {
         let its = self.trips.get(&orb).filter(|t| !t.under_way())?;
         let before = self.trips.values().filter(|t| {
-            t.under_way() || t.away.is_none() && (!t.urgent, t.number) < (!its.urgent, its.number)
+            let first = (!t.urgent, t.number) < (!its.urgent, its.number);
+            t.at == its.at
+                && match t.under_way() {
+                    true => t.still.is_none(),
+                    false => t.away.is_none() && first,
+                }
         });
         let n = before.count();
         (n >= if its.urgent { AT_ONCE } else { 1 }).then_some(n)
@@ -89,6 +99,12 @@ struct Trip {
     /// What the orb will hold there once it runs.
     needs: Resources,
     ordered: Option<Instant>,
+    /// Since when it is under way, and counts as such.
+    begun: Option<Instant>,
+    /// Since when it gets nothing from the store, if that is too long.
+    still: Option<Instant>,
+    /// The store was asked whether it has all of the orb, as the host gets nothing.
+    doubted: bool,
     /// Since when the host is away.
     away: Option<Instant>,
     told: Option<Instant>,
@@ -99,6 +115,18 @@ struct Trip {
 impl Trip {
     fn under_way(&self) -> bool {
         self.ordered.is_some() || self.shown.is_some()
+    }
+
+    /// `got`: when its host last got something from the store.
+    fn look(&mut self, got: Option<Instant>) {
+        if !self.under_way() {
+            (self.begun, self.still, self.doubted) = (None, None, false);
+            return;
+        }
+        let begun = *self.begun.get_or_insert_with(Instant::now);
+        let last = got.map_or(begun, |g| g.max(begun));
+        self.still = (last.elapsed() > STILL).then_some(last);
+        self.doubted &= self.still.is_some();
     }
 }
 
@@ -198,6 +226,9 @@ impl Core {
         if !memory && asleep(orb) {
             m += &format!(". {}", boots_from_disk(&s));
         }
+        if let Some(f) = self.pulls.failed.get(&orb.id).and_then(|f| f.last()) {
+            m += &format!(". Before that, {} did not get it: {}", name(&f.at), f.why);
+        }
         self.send_progress(head.invocation_id, m);
         Ok(Ok(Step::Waiting))
     }
@@ -263,6 +294,9 @@ impl Core {
             memory,
             needs: demand(&self.policy, &orb.spec.template),
             ordered: None,
+            begun: None,
+            still: None,
+            doubted: false,
             away: None,
             told: None,
             shown: None,
@@ -413,9 +447,13 @@ impl Core {
             return;
         }
         t.told = Some(Instant::now());
-        let far = match queued {
-            Some(n) => format!("waits for {n} others"),
-            None => format!("{} objects so far", store.progress(t.id)),
+        let far = match (queued, t.still) {
+            (Some(n), _) => format!("waits for {n} others"),
+            (None, Some(since)) => {
+                let secs = since.elapsed().as_secs();
+                format!("it has got nothing for {secs} s")
+            }
+            (None, None) => format!("{} objects so far", store.progress(t.id).0),
         };
         let m = format!("{} fetches the orb from the store: {far}", name(&t.at));
         self.send_progress(head.invocation_id, m);
@@ -645,6 +683,16 @@ impl Core {
         let Some(t) = self.pulls.trips.get_mut(&orb.id) else {
             return Ok(());
         };
+        if t.at == *at && t.shown != Some(false) && t.doubted {
+            return match shown {
+                Ok(()) => self.try_another(orb).await,
+                // It is the store's fault.
+                Err(_) => {
+                    (t.begun, t.doubted) = (Some(Instant::now()), false);
+                    Ok(())
+                }
+            };
+        }
         if t.at != *at || t.shown != Some(false) {
             return Ok(());
         }
@@ -655,6 +703,41 @@ impl Core {
             }
             Err(why) => self.end_trip(orb.id, Some(why.clone())).await,
         }
+    }
+
+    /// The host that is to fetch `orb` gets nothing from the store, which has all of it: another
+    /// one does, if there is one with room that keeps as much of the orb.
+    async fn try_another(&mut self, orb: &OrbRecord) -> Result<()> {
+        let (Some(v), Some(store)) = (orb.location.stored(), self.backups.clone()) else {
+            return Ok(());
+        };
+        let Some((at, memory, still)) = self
+            .pulls
+            .trips
+            .get(&orb.id)
+            .and_then(|t| Some((t.at.clone(), t.memory, t.still?)))
+        else {
+            return Ok(());
+        };
+        let Ok(s) = store.stored(orb.id, v).await else {
+            return Ok(());
+        };
+        let hosts = self.hosts_for(orb, &s, self.settling()).await?;
+        let mut others = match (memory, hosts.able) {
+            (true, Able::Here(able)) => able,
+            (true, _) => Vec::new(),
+            (false, _) => hosts.there,
+        };
+        others.retain(|h| *h != at);
+        let room = self.room_to_fetch(orb, others, s.bytes(memory), hosts.pool);
+        if room.await?.is_ok() {
+            let why = format!(
+                "it got nothing from the store for {} s",
+                still.elapsed().as_secs()
+            );
+            self.end_trip(orb.id, Some(why)).await?;
+        }
+        Ok(())
     }
 
     /// `at` said which copies it has; `failure`: why it does not have that of `only`.
@@ -760,6 +843,9 @@ impl Core {
                 memory,
                 needs: demand(&self.policy, &orb.spec.template),
                 ordered: None,
+                begun: None,
+                still: None,
+                doubted: false,
                 away: None,
                 told: None,
                 shown: None,
@@ -783,6 +869,9 @@ impl Core {
                 continue;
             };
             let host = self.orb_host(&t.at, &orb);
+            let store = self.backups.clone();
+            // By an operator, to that host.
+            let sent = self.errands.contains_key(&id);
             let Some(t) = self.pulls.trips.get_mut(&id) else {
                 continue;
             };
@@ -796,7 +885,15 @@ impl Core {
                 }
             } else {
                 t.away = None;
-                if t.ordered.is_none_or(|o| o.elapsed() > RESEND) {
+                t.look(store.as_ref().and_then(|s| s.progress(t.id).1));
+                let in_vain = t.urgent && t.still.is_some_and(|s| s.elapsed() > IN_VAIN);
+                if in_vain && !t.doubted && t.shown != Some(false) && !sent {
+                    t.doubted = true;
+                    let at = name(&t.at);
+                    self.prove(&orb, at).await?;
+                }
+                let t = self.pulls.trips.get(&id);
+                if t.is_some_and(|t| t.ordered.is_none_or(|o| o.elapsed() > RESEND)) {
                     self.order_trip(&orb).await?;
                 }
             }
@@ -905,29 +1002,35 @@ fn also(mut r: Refusal, why: &str) -> Refusal {
 mod tests {
     use super::*;
 
+    fn trip_to(agent: &str, number: u64, urgent: bool) -> Trip {
+        Trip {
+            id: FetchId::generate(),
+            number,
+            urgent,
+            at: Location::Fleet {
+                backend_id: BackendId::new("fleet"),
+                agent_id: AgentId::new(agent),
+            },
+            version: OrbVersion("v".into()),
+            memory: true,
+            needs: Resources::default(),
+            ordered: None,
+            begun: None,
+            still: None,
+            doubted: false,
+            away: None,
+            told: None,
+            shown: None,
+        }
+    }
+
     /// Two at a time, one at a time of those that nobody waits for, and these last.
     #[test]
     fn fetches_go_in_turn() {
         let mut p = Pulls::default();
         let ids: Vec<OrbId> = (0..5).map(|_| OrbId::generate()).collect();
         for (n, id) in ids.iter().enumerate() {
-            let t = Trip {
-                id: FetchId::generate(),
-                number: n as u64,
-                urgent: n > 1,
-                at: Location::Fleet {
-                    backend_id: BackendId::new("fleet"),
-                    agent_id: AgentId::new("a"),
-                },
-                version: OrbVersion("v".into()),
-                memory: true,
-                needs: Resources::default(),
-                ordered: None,
-                away: None,
-                told: None,
-                shown: None,
-            };
-            p.trips.insert(*id, t);
+            p.trips.insert(*id, trip_to("a", n as u64, n > 1));
         }
         let queued = |p: &Pulls| [0, 1, 2, 3, 4].map(|n| p.queued(ids[n]));
         assert_eq!(queued(&p), [Some(3), Some(4), None, None, Some(2)]);
@@ -941,6 +1044,32 @@ mod tests {
         assert_eq!(p.queued(ids[0]), Some(1));
         p.trips.remove(&ids[2]);
         assert_eq!((p.queued(ids[0]), p.queued(ids[1])), (None, Some(1)));
+    }
+
+    /// An agent that fetches in vain holds up neither the others nor, for long, its own.
+    #[test]
+    fn fetches_in_vain_hold_up_nobody() {
+        let mut p = Pulls::default();
+        let ids: Vec<OrbId> = (0..4).map(|_| OrbId::generate()).collect();
+        for (n, id) in ids.iter().enumerate() {
+            let mut t = trip_to(["a", "a", "a", "b"][n], n as u64, true);
+            t.ordered = (n < 2).then(Instant::now);
+            p.trips.insert(*id, t);
+        }
+        assert_eq!((p.queued(ids[2]), p.queued(ids[3])), (Some(2), None));
+        let t = p.trips.get_mut(&ids[0]).unwrap();
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        t.look(None);
+        assert!(t.still.is_none(), "it only began");
+        t.begun = ago(20);
+        t.look(ago(3));
+        assert!(t.still.is_none(), "it got something 3 s ago");
+        t.look(ago(17));
+        assert!(t.still.is_some());
+        assert_eq!(p.queued(ids[2]), None);
+        let t = p.trips.get_mut(&ids[0]).unwrap();
+        t.look(ago(0));
+        assert_eq!(p.queued(ids[2]), Some(2), "it gets on again");
     }
 
     #[test]
