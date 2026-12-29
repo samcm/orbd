@@ -20,6 +20,10 @@ impl AdminService {
     pub fn into_server(self) -> pb::admin_server::AdminServer<Self> {
         pb::admin_server::AdminServer::new(self)
     }
+
+    pub(crate) fn backups(&self) -> super::backup::Handle {
+        super::backup::Handle(self.0.clone())
+    }
 }
 
 fn no_agent(id: &AgentId) -> Status {

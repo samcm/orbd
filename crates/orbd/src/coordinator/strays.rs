@@ -1213,6 +1213,7 @@ mod tests {
         assert!(e.contains("c does not run orbs of this type now"), "{e}");
 
         let host = |connected, runs, moves: bool| MoveHost {
+            restores: moves,
             removed: false,
             pool: None,
             connected,

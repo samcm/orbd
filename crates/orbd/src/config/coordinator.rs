@@ -105,6 +105,8 @@ pub struct CoordinatorConfig {
     /// Boat (boat.dev) sandboxes: offerings with `runtime: boat` (v1), or orb types of a
     /// Boat size that `prefer` allows on Boat (v2).
     pub boat: Option<BoatConfig>,
+    /// Backups of the agents' orbs in an S3-compatible store.
+    pub backup: Option<BackupConfig>,
     /// Commands that start and stop the agents' hosts.
     pub wake: Option<WakeConfig>,
     /// v1: each offering is one runtime and size. v2: generated from `orb_types`.
@@ -123,6 +125,39 @@ pub struct CoordinatorConfig {
     /// spawn has none.
     #[serde(default)]
     pub orb_types: Vec<OrbTypeConfig>,
+}
+
+/// `backup:`: where orbs at rest are backed up to (see `backend::fleet::backup`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// The store as the coordinator and every agent's host reach it, e.g.
+    /// `https://s3.example:443`: agents send to it themselves.
+    pub endpoint: String,
+    /// An existing bucket that nothing else uses.
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// They need to read, write and list; not to delete. Agents never get them.
+    pub access_key_id: String,
+    pub secret_access_key_file: PathBuf,
+    /// The key everything is encrypted with; made at the first start with an empty bucket.
+    /// Default `backup.key` in `state_dir`.
+    pub key_file: Option<PathBuf>,
+    /// The most an agent sends, in Mbit/s (one sends at a time); 0: no limit.
+    #[serde(default)]
+    pub upload_mbit: u64,
+    /// How long an orb has been at rest before it is backed up.
+    #[serde(default = "default_backup_after")]
+    pub after_secs: u64,
+}
+
+fn default_region() -> String {
+    "us-east-1".into()
+}
+
+fn default_backup_after() -> u64 {
+    120
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

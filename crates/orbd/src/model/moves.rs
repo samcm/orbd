@@ -77,6 +77,25 @@ pub struct Import {
     /// The source's name.
     #[serde(default)]
     pub from: String,
+    /// It comes from its backup, not from an agent. Not kept, since it has a key: a restore
+    /// that was interrupted starts over.
+    #[serde(skip)]
+    pub restore: Option<RestoreSource>,
+}
+
+/// A backup, for the agent that is to have the orb.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RestoreSource {
+    /// Where in the store it is, and its key.
+    pub scope: String,
+    pub key: orbd_store::crypto::Key,
+    pub manifest: orbd_store::manifest::Ref,
+}
+
+impl std::fmt::Debug for RestoreSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RestoreSource({})", self.manifest.name(&self.scope))
+    }
 }
 
 /// The most disk an orb of `r` may arrive with: a base image or project snapshot may be

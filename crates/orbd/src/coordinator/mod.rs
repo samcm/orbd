@@ -8,6 +8,7 @@
 //! * `core` — the single actor owning admission, queueing, delivery and results.
 //! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
 //!   say something else than this database.
+//! * `restore` — moves whose source is the orb's backup (`backend::fleet::backup`).
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
@@ -18,11 +19,15 @@ mod logs;
 mod moves;
 pub mod orbs;
 pub(crate) mod removal;
+mod restore;
 mod service;
 pub(crate) mod store;
 mod strays;
 mod types;
 mod wake;
+
+pub(crate) use moves::holding_move;
+pub(crate) use restore::restoring;
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;
@@ -260,6 +265,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         offerings: offerings_arc.clone(),
         threads,
         moves,
+        backups: admin.backups(),
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

@@ -46,6 +46,29 @@ CREATE TABLE IF NOT EXISTS closed_agents (
     agent_id TEXT PRIMARY KEY,
     since_ms INTEGER NOT NULL
 );
+-- Moves whose source is the orb's backup (`coordinator::restore`): which record.
+CREATE TABLE IF NOT EXISTS restores (
+    move_id TEXT PRIMARY KEY REFERENCES moves(id) ON DELETE CASCADE,
+    manifest TEXT NOT NULL
+);
+-- A copy of the records in the backup store (`backend::fleet::backup`), as they are there:
+-- each orb's last whole one and what is newer. Of orbs that are not in `orbs`, too.
+CREATE TABLE IF NOT EXISTS backups (
+    name TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL,
+    amp_orb_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    -- The orb's last command by then, and when it went to rest after it.
+    generation INTEGER NOT NULL,
+    rest_ms INTEGER NOT NULL,
+    used_bytes INTEGER NOT NULL,
+    sealed BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
+-- The backup under way, if any.
+CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

@@ -292,6 +292,8 @@ pub struct MoveHost {
     pub support: Option<crate::model::MoveSupport>,
     /// The pool it is in; None if it has not connected since this process started.
     pub pool: Option<PoolId>,
+    /// It can restore backups of such orbs.
+    pub restores: bool,
 }
 
 #[async_trait]

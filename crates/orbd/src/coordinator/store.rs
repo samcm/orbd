@@ -161,6 +161,37 @@ fn reserve_for(c: &Connection, orb: OrbId, state: &OrbState) -> Result<()> {
     Ok(())
 }
 
+/// Records an orb that this database does not know, from its backup: as it was then, where it
+/// was then.
+pub fn insert_found_orb(c: &Connection, orb: &OrbRecord, now: u64) -> Result<()> {
+    c.execute(
+        "INSERT INTO orbs(id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest,
+            location_json, last_issued_generation, observation_json, observation_generation,
+            created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            orb.id.to_string(),
+            orb.identity.amp_endpoint.as_str(),
+            orb.identity.amp_orb_id.as_str(),
+            orb.offering_id.as_str(),
+            js(&orb.spec),
+            orb.spec_digest.0,
+            js(&orb.location),
+            orb.last_issued_generation as i64,
+            js(&orb.observation),
+            orb.observation.generation as i64,
+            now as i64,
+        ],
+    )?;
+    let pool = super::moves::name(&orb.location);
+    c.execute(
+        "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind)
+         VALUES (?1, ?2, ?3, 0, 0, 0, 'stopped')",
+        params![orb.id.to_string(), orb.location.backend_id().as_str(), pool],
+    )?;
+    Ok(())
+}
+
 /// Records what an orb is as its move, or an agent that is ahead of this database, says.
 pub fn observe(
     c: &Connection,

@@ -1241,6 +1241,13 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .map(|b| not_configured(b, &orbs)),
     );
     problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
+    if let Some(b) = listed.backups.as_ref().filter(|b| !b.problem.is_empty()) {
+        problems.push(Problem::new(
+            Severity::Warning,
+            "no_backups",
+            format!("orbs are not backed up: {}", b.problem),
+        ));
+    }
     for w in listed
         .wake_rooms
         .iter()
@@ -1420,6 +1427,9 @@ mod tests {
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
             moving_to: None,
+            backup_unix_ms: None,
+            backup_current: None,
+            no_backup: None,
             r#move: None,
             backend_id: None,
             overflow_agent: false,

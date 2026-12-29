@@ -250,6 +250,36 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
+    /// Bring an orb back from its last backup, on another agent than the one it was on, and
+    /// wait until it is there. For an orb whose agent is lost: its disk is as it was when the
+    /// orb last went to rest before the backup, and its processes are gone. Refused while an
+    /// agent has the orb, or the orb's own one may: one that is away must be off, and be
+    /// removed with `orbd agent remove --force` first.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Restore {
+        /// Amp orb id (`amp-<thread id>`), thread id (`T-<uuid>`) or internal id, exactly.
+        orb: String,
+        /// The agent to restore it on (`orbd agent list`).
+        #[arg(long, value_name = "AGENT")]
+        to: String,
+        /// Though the orb was used after its last backup, or that is not known: what it did
+        /// since is lost.
+        #[arg(long)]
+        lose_changes: bool,
+        /// Though the coordinator does not know the agent that had the orb: it is off, and
+        /// will not run the orb again.
+        #[arg(long)]
+        old_host_off: bool,
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
+    /// List the orbs that have a backup, also those the coordinator does not know (a new one
+    /// with the bucket and the key of the last).
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Backups {
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
     /// Delete a copy of an orb on another agent than the orb's (`orbd status` names them:
     /// an agent whose state was restored from a backup can still have an orb that moved
     /// away). Refused unless the orb's own agent confirms that it has the orb, and, without
@@ -691,6 +721,19 @@ fn main() -> anyhow::Result<()> {
                 }
                 None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
             }
+        }),
+        Command::Orb(OrbCommand::Restore {
+            orb,
+            to,
+            lose_changes,
+            old_host_off,
+            op,
+        }) => run_cli(&rt, op.json, async {
+            let socket = socket(&op.coordinator)?;
+            orbd::cli::orbs::restore(&socket, &orb, &to, lose_changes, old_host_off, op.json).await
+        }),
+        Command::Orb(OrbCommand::Backups { op }) => run_cli(&rt, op.json, async {
+            orbd::cli::orbs::backups(&socket(&op.coordinator)?, op.json).await
         }),
         Command::Orb(OrbCommand::DeleteCopy { orb, on, force, op }) => {
             run_cli(&rt, op.json, async {

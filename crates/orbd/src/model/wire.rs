@@ -666,6 +666,13 @@ pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireErr
             m.bytes = i.bytes;
             m.spare_bytes = i.spare;
             m.peer = i.from.clone();
+            m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
+                store: Some(pb::StoreKey {
+                    scope: r.scope.clone(),
+                    key: r.key.to_vec(),
+                }),
+                manifest: serde_json::to_string(&r.manifest).expect("serializes"),
+            });
         }
         MoveStep::Release { leftover } => {
             m.leftover = leftover.is_some();
@@ -719,6 +726,7 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
                     bytes: m.bytes,
                     spare: m.spare_bytes,
                     from: m.peer.clone(),
+                    restore: m.restore.as_ref().map(restore_source).transpose()?,
                 }),
                 MoveStepKind::Activate => MoveStep::Activate,
                 MoveStepKind::Release => MoveStep::Release {
@@ -730,6 +738,25 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
             },
         })
     }
+}
+
+/// Where in the store an orb's backups are, and their key.
+pub fn store_key(k: Option<&pb::StoreKey>) -> Result<(String, orbd_store::crypto::Key), WireError> {
+    let k = k.ok_or_else(|| WireError("no store key".into()))?;
+    orbd_store::check_scope(&k.scope).map_err(|e| WireError(e.to_string()))?;
+    let key = <[u8; 32]>::try_from(k.key.as_slice())
+        .map_err(|_| WireError("a store key is 32 bytes".into()))?;
+    Ok((k.scope.clone(), key.into()))
+}
+
+fn restore_source(r: &pb::RestoreSource) -> Result<RestoreSource, WireError> {
+    let (scope, key) = store_key(r.store.as_ref())?;
+    Ok(RestoreSource {
+        scope,
+        key,
+        manifest: serde_json::from_str(&r.manifest)
+            .map_err(|e| WireError(format!("manifest: {e}")))?,
+    })
 }
 
 const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [

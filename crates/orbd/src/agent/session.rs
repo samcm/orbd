@@ -107,16 +107,16 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), r.moves()))
+        .map(|r| (r.capabilities(), r.moves(), r.backs_up()))
         .collect();
-    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, moves)| pb::RuntimeInfo {
+            .map(|(c, moves, backs_up)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -129,6 +129,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                     format: crate::bundle::VERSION,
                     restore_identity,
                 }),
+                backs_up,
             })
             .collect(),
         capacity: Some(sh.capacity.into()),
@@ -332,6 +333,7 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Cancel(c)) => handle_cancel(sh, c).await?,
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
         Some(E::Move(m)) => super::moves::handle(sh, m).await?,
+        Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;

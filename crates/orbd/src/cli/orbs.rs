@@ -32,6 +32,12 @@ pub struct OrbJson {
     pub agent_id: Option<String>,
     /// Agent it is being moved to.
     pub moving_to: Option<String>,
+    /// When it went to rest in the state its last backup has; null if there is none.
+    pub backup_unix_ms: Option<u64>,
+    /// Whether it has not been used since then.
+    pub backup_current: Option<bool>,
+    /// Why it gets no backup now.
+    pub no_backup: Option<String>,
     /// An unfinished move of it, or what one left behind.
     pub r#move: Option<MoveJson>,
     /// Backend of an orb outside the agent fleet (e.g. boat).
@@ -183,6 +189,9 @@ impl OrbJson {
             state_for_secs: now.saturating_sub(o.observed_unix_ms) / 1000,
             agent_id: some(&o.agent_id),
             moving_to: some(&o.moving_to),
+            backup_unix_ms: o.backup.as_ref().map(|b| b.unix_ms),
+            backup_current: o.backup.as_ref().map(|b| b.current),
+            no_backup: some(&o.no_backup),
             r#move: o.r#move.as_ref().map(MoveJson::from_pb),
             backend_id: some(&o.backend_id),
             overflow_agent: o.overflow_agent,
@@ -1119,6 +1128,74 @@ pub async fn move_to(
         }
     }
     done(orb, if waiting { "moving" } else { "moved" }, message, json)
+}
+
+pub async fn restore(
+    socket: &Path,
+    orb: &str,
+    to: &str,
+    lose_changes: bool,
+    old_host_off: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let mut client = orbs_client(socket).await?;
+    let ask = client.restore_orb(pb::RestoreOrbRequest {
+        orb: orb.to_owned(),
+        to_agent: to.to_owned(),
+        lose_changes,
+        old_host_off,
+    });
+    let r = tokio::select! {
+        r = ask => r,
+        () = progress(socket, orb) => unreachable!("it never ends"),
+    };
+    let r = r.map_err(|s| CliError::from_status(&s, Some(&format!("{orb} not restored"))))?;
+    done(orb, "restored", r.into_inner().message, json)
+}
+
+/// `orbd orb backups`.
+pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
+    let now = unix_ms_now();
+    let r = orbs_client(socket)
+        .await?
+        .list_backups(pb::ListBackupsRequest {})
+        .await
+        .map_err(|s| CliError::from_status(&s, None))?;
+    let orbs = r.into_inner().orbs;
+    if json {
+        let orbs: Vec<_> = orbs
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "amp_orb_id": o.amp_orb_id,
+                    "orb_id": o.orb_id,
+                    "agent_id": o.agent_id,
+                    "backup_unix_ms": o.unix_ms,
+                    "used_bytes": o.used_bytes,
+                    "known": o.known,
+                })
+            })
+            .collect();
+        return Ok(to_json(&serde_json::json!({
+            "now_unix_ms": now,
+            "backups": orbs,
+        })));
+    }
+    if orbs.is_empty() {
+        return Ok("no backups\n".into());
+    }
+    let mut out = String::new();
+    for o in orbs {
+        out += &format!(
+            "{}  as it was {} ago on {}, {:.1} GiB{}\n",
+            o.amp_orb_id,
+            super::age(now.saturating_sub(o.unix_ms)),
+            o.agent_id,
+            o.used_bytes as f64 / (1u64 << 30) as f64,
+            if o.known { "" } else { ", not an orb here now" },
+        );
+    }
+    Ok(out)
 }
 
 fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, CliError> {

@@ -10,6 +10,7 @@ use super::core::{
 use super::db::Db;
 use super::store::{self, CmdHistory, DeleteLeft};
 use super::types::{Req, ReqStatus, Status as ReqResult};
+use crate::backend::fleet::backup::last_backups;
 use crate::backend::{
     Availability, ComputeBackend, OrbDiskUse, PlacementCandidate, PlacementRequest,
 };
@@ -36,6 +37,7 @@ pub struct OrbsService {
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
     pub(super) providers_down: crate::amp::provider::Down,
+    pub(super) backups: crate::backend::fleet::backup::Handle,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -72,6 +74,8 @@ struct Snapshot {
     moving_to: HashMap<OrbId, String>,
     /// Started, and on an agent that was removed.
     lost: HashSet<OrbId>,
+    /// The last backup of each orb that has one.
+    backups: HashMap<OrbId, crate::backend::fleet::backup::Row>,
 }
 
 #[tonic::async_trait]
@@ -104,6 +108,7 @@ impl Orbs for OrbsService {
                 .as_ref()
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
+            backups: self.backups.status(),
         }))
     }
 
@@ -227,6 +232,66 @@ impl Orbs for OrbsService {
             reply,
         })
         .await
+    }
+
+    async fn restore_orb(
+        &self,
+        request: Request<pb::RestoreOrbRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        if r.to_agent.is_empty() {
+            return Err(Status::invalid_argument("on which agent?"));
+        }
+        let live = self.live().await?;
+        let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
+        let amp = amp_id(&r.orb);
+        // The orb it is now, else the last one its thread had.
+        let orb = resolve_exact(&live, &r.orb).map(|l| l.0.id).or_else(|| {
+            stored
+                .values()
+                .filter(|b| b.orb.to_string() == r.orb || Some(&b.amp_orb_id) == amp.as_ref())
+                .max_by_key(|b| b.rest_ms)
+                .map(|b| b.orb)
+        });
+        let Some(orb) = orb else {
+            return Err(Status::not_found(format!(
+                "no orb and no backup is named {:?} (`orbd orb backups` lists them)",
+                r.orb
+            )));
+        };
+        let record = Box::new(self.backups.find(orb).await?);
+        self.ask(|reply| Msg::RestoreOrb {
+            record,
+            to: crate::model::AgentId::new(r.to_agent),
+            lose_changes: r.lose_changes,
+            old_host_off: r.old_host_off,
+            reply,
+        })
+        .await
+    }
+
+    async fn list_backups(
+        &self,
+        _: Request<pb::ListBackupsRequest>,
+    ) -> Result<Response<pb::ListBackupsResponse>, Status> {
+        if self.backups.status().is_none() {
+            return Err(Status::failed_precondition("no backup store is configured"));
+        }
+        let live = self.live().await?;
+        let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
+        let mut orbs: Vec<_> = stored
+            .into_values()
+            .map(|b| pb::StoredOrb {
+                known: live.iter().any(|(o, ..)| o.id == b.orb),
+                amp_orb_id: b.amp_orb_id,
+                orb_id: b.orb.to_string(),
+                agent_id: b.agent,
+                unix_ms: b.rest_ms,
+                used_bytes: b.used_bytes,
+            })
+            .collect();
+        orbs.sort_by_key(|o| std::cmp::Reverse(o.unix_ms));
+        Ok(Response::new(pb::ListBackupsResponse { orbs }))
     }
 
     async fn delete_copy(
@@ -477,6 +542,7 @@ impl OrbsService {
                     own: store::running_reservations(c)?,
                     failed_deletes,
                     moving_to: super::moves::moving_to(c)?,
+                    backups: last_backups(c)?,
                 })
             })
             .await
@@ -492,7 +558,13 @@ impl OrbsService {
         let mut hosts: HashMap<Location, Result<PlacementCandidate, pb::CommandFailure>> =
             HashMap::new();
         let mut out = Vec::with_capacity(orbs.len());
+        let records: Vec<OrbRecord> = orbs.iter().map(|(o, ..)| o.clone()).collect();
+        let without = self.backups.without_backup(&records);
         for (orb, created, tombstoned) in orbs {
+            let backup = snap.backups.get(&orb.id).map(|b| pb::OrbBackup {
+                unix_ms: b.rest_ms,
+                current: b.generation == orb.last_issued_generation,
+            });
             let backend = self.backends.get(orb.location.backend_id());
             if !disk.contains_key(&orb.location) {
                 let d = backend
@@ -663,6 +735,11 @@ impl OrbsService {
                     .failed_deletes
                     .get(&orb.id)
                     .map(|left| *left == DeleteLeft::Finish),
+                no_backup: match &backup {
+                    Some(b) if b.current => String::new(),
+                    _ => without.get(&orb.id).cloned().unwrap_or_default(),
+                },
+                backup,
                 moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
                 r#move: self
                     .moves

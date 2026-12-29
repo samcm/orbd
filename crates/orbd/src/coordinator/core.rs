@@ -89,6 +89,14 @@ pub enum Msg {
         old_copy: bool,
         reply: super::moves::MoveReply,
     },
+    /// `orbd orb restore` (see `super::restore`).
+    RestoreOrb {
+        record: Box<crate::backend::fleet::backup::Record>,
+        to: AgentId,
+        lose_changes: bool,
+        old_host_off: bool,
+        reply: super::moves::MoveReply,
+    },
     /// `orbd orb locate`, or `delete-copy`.
     Copy {
         amp_orb_id: AmpOrbId,
@@ -360,6 +368,18 @@ impl Core {
                 // An error drops `reply`, which its caller sees.
                 if let Err(err) = start.await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
+                }
+            }
+            Msg::RestoreOrb {
+                record,
+                to,
+                lose_changes,
+                old_host_off,
+                reply,
+            } => {
+                let r = self.start_restore(*record, to, lose_changes, old_host_off, reply);
+                if let Err(err) = r.await {
+                    tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
             }
             Msg::CancelMove {
