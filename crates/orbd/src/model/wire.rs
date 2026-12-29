@@ -667,10 +667,7 @@ pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireErr
             m.spare_bytes = i.spare;
             m.peer = i.from.clone();
             m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
-                store: Some(pb::StoreKey {
-                    scope: r.scope.clone(),
-                    key: r.key.to_vec(),
-                }),
+                store: Some((&r.store).into()),
                 manifest: serde_json::to_string(&r.manifest).expect("serializes"),
             });
         }
@@ -740,20 +737,33 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
     }
 }
 
-/// Where in the store an orb's backups are, and their key.
-pub fn store_key(k: Option<&pb::StoreKey>) -> Result<(String, orbd_store::crypto::Key), WireError> {
-    let k = k.ok_or_else(|| WireError("no store key".into()))?;
+impl From<&StoreAccess> for pb::StoreAccess {
+    fn from(a: &StoreAccess) -> Self {
+        Self {
+            scope: a.scope.clone(),
+            key: a.key.to_vec(),
+            ca: a.ca.clone(),
+            bytes_per_sec: a.bytes_per_sec,
+        }
+    }
+}
+
+pub fn store_access(k: Option<&pb::StoreAccess>) -> Result<StoreAccess, WireError> {
+    let k = k.ok_or_else(|| WireError("no access to the store".into()))?;
     orbd_store::check_scope(&k.scope).map_err(|e| WireError(e.to_string()))?;
     let key = <[u8; 32]>::try_from(k.key.as_slice())
         .map_err(|_| WireError("a store key is 32 bytes".into()))?;
-    Ok((k.scope.clone(), key.into()))
+    Ok(StoreAccess {
+        scope: k.scope.clone(),
+        key: key.into(),
+        ca: k.ca.clone(),
+        bytes_per_sec: k.bytes_per_sec,
+    })
 }
 
 fn restore_source(r: &pb::RestoreSource) -> Result<RestoreSource, WireError> {
-    let (scope, key) = store_key(r.store.as_ref())?;
     Ok(RestoreSource {
-        scope,
-        key,
+        store: store_access(r.store.as_ref())?,
         manifest: serde_json::from_str(&r.manifest)
             .map_err(|e| WireError(format!("manifest: {e}")))?,
     })

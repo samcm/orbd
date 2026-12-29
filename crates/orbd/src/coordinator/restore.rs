@@ -49,6 +49,7 @@ pub struct Though {
 /// A restore, as an operator asked for it.
 pub(super) struct Restore {
     pub record: Record,
+    access: StoreAccess,
     used_ms: Option<u64>,
     deleted_ms: Option<u64>,
     to: AgentId,
@@ -113,6 +114,7 @@ impl Core {
     ) -> Result<()> {
         let mut r = Restore {
             record: found.record,
+            access: found.access,
             used_ms: found.used_ms,
             deleted_ms: found.deleted_ms,
             to,
@@ -399,7 +401,7 @@ impl Core {
         let Some(r) = self.moves.get(&m.id).and_then(|l| l.restore.as_ref()) else {
             return Ok(());
         };
-        let r = &r.record;
+        let (r, store) = (&r.record, r.access.clone());
         let import = Import {
             generation: orb.last_issued_generation,
             checkpoint: None,
@@ -408,8 +410,7 @@ impl Core {
             spare: self.wake_headroom(orb),
             from: "its backup".into(),
             restore: Some(RestoreSource {
-                scope: r.scope.clone(),
-                key: r.key.clone(),
+                store,
                 manifest: r.manifest.clone(),
             }),
         };

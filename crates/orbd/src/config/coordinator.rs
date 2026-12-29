@@ -144,9 +144,15 @@ pub struct BackupConfig {
     /// The key everything is encrypted with; made at the first start with an empty bucket.
     /// Default `backup.key` in `state_dir`.
     pub key_file: Option<PathBuf>,
-    /// The most an agent sends, in Mbit/s (one sends at a time); 0: no limit.
+    /// PEM: the authorities that sign the certificate of an `https` store, and no others.
+    /// Agents get it from the coordinator. Default: those each host trusts.
+    pub ca_file: Option<PathBuf>,
+    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit. The limit
+    /// of moves (`move_mib_s` of an agent) has no part in it.
     #[serde(default)]
     pub upload_mbit: u64,
+    #[serde(default)]
+    pub download_mbit: u64,
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,

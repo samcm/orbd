@@ -83,18 +83,33 @@ pub struct Import {
     pub restore: Option<RestoreSource>,
 }
 
+/// What an agent needs for one transfer to or from the store, besides leave
+/// (`agent::objects`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoreAccess {
+    /// Where in it the orb's things are, and their key.
+    pub scope: String,
+    pub key: orbd_store::crypto::Key,
+    /// [`orbd_store::remote::client`].
+    pub ca: String,
+    /// The most it sends or receives; 0: no limit.
+    pub bytes_per_sec: u64,
+}
+
 /// A backup, for the agent that is to have the orb.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RestoreSource {
-    /// Where in the store it is, and its key.
-    pub scope: String,
-    pub key: orbd_store::crypto::Key,
+    pub store: StoreAccess,
     pub manifest: orbd_store::manifest::Ref,
 }
 
 impl std::fmt::Debug for RestoreSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RestoreSource({})", self.manifest.name(&self.scope))
+        write!(
+            f,
+            "RestoreSource({})",
+            self.manifest.name(&self.store.scope)
+        )
     }
 }
 

@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
-use orbd_store::crypto::{Key, ScopeKeys};
+use orbd_store::crypto::ScopeKeys;
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutReport, Recorder, Saved};
 use orbd_store::remote::Final;
@@ -34,16 +34,13 @@ use tonic::transport::Channel;
 
 /// Version of [`Meta`].
 const FORMAT: u32 = 1;
-/// An orb's disk, without memory.
-const KIND: &str = "disk";
 const DISK: &str = "disk.raw";
 /// All files beside the disk.
 const MAX_SMALL: u64 = 1 << 20;
 
-/// The backup running here.
+/// A backup running here.
 pub(crate) struct Running {
     task: String,
-    pub orb: OrbId,
     pub cancel: Cancel,
 }
 
@@ -51,8 +48,6 @@ pub(crate) struct Running {
 #[serde(deny_unknown_fields)]
 struct Meta {
     version: u32,
-    /// [`KIND`]: what the stored file is.
-    kind: String,
     runtime: RuntimeKind,
     /// [`crate::runtime::Export::meta`].
     export: serde_json::Value,
@@ -64,27 +59,22 @@ struct Order {
     task: String,
     orb: OrbDefinition,
     generation: u64,
-    scope: String,
-    key: Key,
+    store: StoreAccess,
     base: Option<Ref>,
-    up: u64,
 }
 
 fn parse(o: &pb::BackupOrder) -> Result<Order> {
     let orb = OrbDefinition::try_from(o.orb.as_ref().context("no orb")?)?;
     ensure!(orb.spec.digest() == orb.spec_digest, "bad spec digest");
-    let (scope, key) = crate::model::wire::store_key(o.store.as_ref())?;
     Ok(Order {
         task: o.task_id.clone(),
         orb,
         generation: o.generation,
-        scope,
-        key,
+        store: crate::model::wire::store_access(o.store.as_ref())?,
         base: match o.base.is_empty() {
             true => None,
             false => Some(serde_json::from_str(&o.base)?),
         },
-        up: o.upload_bytes_per_sec,
     })
 }
 
@@ -104,15 +94,16 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::BackupOrder) -> Result<()> {
     {
         // Registered before the orb is looked at: what is accepted for it later cancels.
         let mut running = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
-        if running.as_ref().is_some_and(|r| r.task == order.task) {
+        let id = order.orb.id;
+        if running.get(&id).is_some_and(|r| r.task == order.task) {
             return Ok(());
         }
         // The coordinator is done with that one.
-        if let Some(r) = running.replace(Running {
+        let new = Running {
             task: order.task.clone(),
-            orb: order.orb.id,
             cancel: cancel.clone(),
-        }) {
+        };
+        if let Some(r) = running.insert(id, new) {
             r.cancel.cancel();
         }
     }
@@ -133,8 +124,9 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::BackupOrder) -> Result<()> {
         watch.abort();
         cancel.cancel();
         let mut running = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
-        if running.as_ref().is_some_and(|r| r.task == order.task) {
-            *running = None;
+        let id = order.orb.id;
+        if running.get(&id).is_some_and(|r| r.task == order.task) {
+            running.remove(&id);
         }
     });
     Ok(())
@@ -231,7 +223,6 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
     }
     let meta = Meta {
         version: FORMAT,
-        kind: KIND.into(),
         runtime: rt.capabilities().kind,
         export: export.meta,
         files,
@@ -240,8 +231,8 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
         .try_into()
         .map_err(|_| anyhow!("a task's id is 16 bytes"))?;
     let job = Job {
-        scope: o.scope.clone(),
-        keys: ScopeKeys::new(&o.scope, &o.key),
+        scope: o.store.scope.clone(),
+        keys: ScopeKeys::new(&o.store.scope, &o.store.key),
         task,
         base: o.base.clone(),
         disk: disk.context("the orb has no disk of its own")?,
@@ -253,7 +244,7 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
         order: o,
         synced,
     };
-    objects::upload(sh, &o.task, &job, o.up, cancel, &rec).await
+    objects::upload(sh, &o.task, &job, &o.store, cancel, &rec).await
 }
 
 struct Records<'a> {
@@ -307,12 +298,12 @@ pub(super) async fn fetch(
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
 ) -> Result<bundle::Header> {
-    let key = (from.scope.as_str(), &from.key);
-    let v = objects::Version::open(sh, &id.to_string(), key, &from.manifest, token).await?;
+    let (id, which) = (id.to_string(), &from.manifest);
+    let v = objects::Version::open(sh, &id, &from.store, which, token).await?;
     let m = &v.manifest;
     let meta: Meta = serde_json::from_slice(&m.meta).context("the backup's description")?;
     ensure!(
-        meta.version == FORMAT && meta.kind == KIND,
+        meta.version == FORMAT,
         "it is not a backup that this orbd knows: update it"
     );
     let mut small = Vec::new();
@@ -351,8 +342,7 @@ pub(super) async fn fetch(
         })
         .await??;
     }
-    v.download(&files.join(DISK), sh.config.agent.move_rate, written, token)
-        .await?;
+    v.download(&files.join(DISK), written, token).await?;
     orbd_vm::fsutil::fsync_dir(files)?;
     Ok(header)
 }

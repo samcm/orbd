@@ -5,7 +5,7 @@ use crate::crypto::ScopeKeys;
 use crate::disk::{Buf, Sink, chunk_len};
 use crate::manifest::{Loc, Manifest, Pack, Ref};
 use crate::remote::Objects;
-use crate::{CHUNK, Cancel, Damage, Id, Pace, blocking};
+use crate::{CHUNK, Cancel, Damage, Id, blocking};
 use anyhow::{Context, Result, bail, ensure};
 use futures::TryStreamExt;
 use std::collections::BTreeMap;
@@ -19,8 +19,6 @@ const SPAN: u64 = 4 << 20;
 
 pub struct GetOptions {
     pub downloads: usize,
-    /// Disk bytes written per second.
-    pub write: Arc<Pace>,
     /// Bytes of the disk written so far.
     pub done: Arc<AtomicU64>,
     pub cancel: Cancel,
@@ -29,7 +27,6 @@ impl Default for GetOptions {
     fn default() -> Self {
         Self {
             downloads: 8,
-            write: Arc::new(Pace::new(0)),
             done: Arc::default(),
             cancel: Cancel::default(),
         }
@@ -91,10 +88,10 @@ fn spans(m: &Manifest) -> Vec<Span> {
     out
 }
 
-fn unpack(b: &[u8]) -> Result<Vec<u8>> {
+fn unpack(b: &[u8], zstd: &mut zstd::bulk::Decompressor) -> Result<Vec<u8>> {
     match b.split_first() {
         Some((0, d)) => Ok(d.to_vec()),
-        Some((1, d)) => Ok(zstd::bulk::decompress(d, CHUNK)?),
+        Some((1, d)) => Ok(zstd.decompress(d, CHUNK)?),
         _ => bail!("unknown codec"),
     }
 }
@@ -143,7 +140,7 @@ async fn fill(
         .try_for_each_concurrent(o.downloads.max(1), |s| {
             let (sink, keys, written, bufs) =
                 (sink.clone(), keys.clone(), written.clone(), bufs.clone());
-            let (cancel, pace, done) = (o.cancel.clone(), o.write.clone(), o.done.clone());
+            let (cancel, done) = (o.cancel.clone(), o.done.clone());
             let (total, name) = (&total, s.pack.name(scope));
             async move {
                 cancel.check()?;
@@ -152,6 +149,7 @@ async fn fill(
                 blocking(move || {
                     let mut b = Vec::from(b);
                     let sealer = keys.pack(&s.pack.id);
+                    let mut zstd = zstd::bulk::Decompressor::new()?;
                     let bufs = || bufs.lock().unwrap_or_else(|e| e.into_inner());
                     let spare = bufs().pop();
                     let mut buf = spare.unwrap_or_else(|| Buf::new(CHUNK));
@@ -161,7 +159,7 @@ async fn fill(
                         let aad = keys.chunk_aad(&s.pack.id, w.loc.slot, &w.id);
                         let plain = sealer
                             .open(w.loc.slot, &aad, data)
-                            .and_then(unpack)
+                            .and_then(|b| unpack(b, &mut zstd))
                             .and_then(|p| {
                                 ensure!(keys.chunk_id(&p) == w.id, "other content than its id");
                                 let fits = |i: &u32| chunk_len(sink.size, *i) == p.len();
@@ -173,7 +171,7 @@ async fn fill(
                         let buf = &mut buf.get_mut()[..plain.len()];
                         buf.copy_from_slice(&plain);
                         for i in &w.indexes {
-                            pace.take(buf.len(), &cancel)?;
+                            cancel.check()?;
                             sink.write_chunk(*i, buf)?;
                             let before = written[*i as usize].swap(true, Ordering::SeqCst);
                             ensure!(!before, "chunk {i} was written twice");

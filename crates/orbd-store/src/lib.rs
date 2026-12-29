@@ -6,8 +6,7 @@
 //!   packs of about 16 MiB. A pack's name is used once.
 //! * A sealed [`manifest`] says which chunk is where. It means something only once the
 //!   caller has written a record that names it by its hash ([`manifest::Ref`]).
-//! * A *scope* is what shares a key and chunks, such as one orb. A manifest lists the scopes
-//!   its packs are in; so far that is always its own.
+//! * A *scope* is what shares a key and chunks: one orb.
 //!
 //! Whoever reads and writes needs no credentials: [`remote::Remote`] asks a
 //! [`remote::Signer`] for a signed request for each object. [`s3::Bucket`] is the one that

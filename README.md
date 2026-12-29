@@ -872,15 +872,29 @@ host is lost. Tested with SeaweedFS and Garage. In the coordinator's config:
 
 ```yaml
 backup:
-  endpoint: https://s3.example   # as the coordinator and every agent's host reach it
+  endpoint: http://10.0.0.5:8333 # as the coordinator and every agent's host reach it
   bucket: orbs                   # exists already; nothing else uses it
   region: us-east-1              # default
   access_key_id: ...             # may read, write and list; need not delete
   secret_access_key_file: /etc/orbd/s3-secret
   key_file: ...                  # default <state_dir>/backup.key
-  upload_mbit: 100               # default: no limit
+  ca_file: /etc/orbd/s3-ca.pem   # only for https with a CA of your own
+  upload_mbit: 500               # default: no limit; of one backup
+  download_mbit: 500             # default: no limit; of one restore
   after_secs: 120                # default: how long an orb is at rest first
 ```
+
+The bucket is best on the hosts' own network. With no limits set, one backup or restore can fill
+1 Gbit/s; the limit of moves (`ORBD_MOVE_MIB_S`) does not count here. Up to four orbs are backed
+up at a time, one on each agent.
+
+**http or https.** Both work. All that orbd stores is encrypted before it is sent. Over plain
+`http`, others on the network can still see object names and sizes and the signed links, each
+good for an hour, to read that one encrypted object or to store the same bytes again; the
+store's secret key is never sent. Someone who can change the traffic could pretend that a backup
+was stored. So use `http` only on a private network that you trust. For `https`, the store's
+certificate must be from a CA that every host trusts, or from the one in `ca_file`, which agents
+get from the coordinator.
 
 Agents need no settings and never get the store's credentials: the coordinator signs each of
 their requests, for one object. One coordinator per bucket. At the start it checks that the
@@ -891,8 +905,8 @@ used otherwise, there are no backups and `orbd status` says why.
 the bucket is encrypted with it, and without it nothing there can be read.
 
 **What is covered.** The disk of an orb that is asleep or stopped, soon after it went to
-rest; after the first time only what changed is sent. Orbs are backed up one at a time, and one
-that is used meanwhile wakes at once. Not covered:
+rest; after the first time only what changed is sent. An orb that is used meanwhile wakes at
+once. Not covered:
 
 - running orbs, until they rest: what one did since its last backup is only on its host;
 - memory: a restored orb boots from its disk, without its processes;

@@ -4,7 +4,7 @@
 //! Only what S3-compatible stores have in common is used: PUT, GET and ListObjectsV2, with
 //! the bucket in the path. Nothing relies on conditional requests or multipart uploads.
 
-use crate::remote::{Digests, Final, Refused, Remote, Signed, Signer};
+use crate::remote::{Digests, Refused, Remote, Signed, Signer};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -349,10 +349,10 @@ impl Remote<Bucket> {
                 Err(e) => why.push(format!("{by:?}: {e}")),
             }
         }
-        Err(anyhow::Error::new(Final).context(format!(
+        bail!(
             "the store does not check the content of uploads ({})",
             why.join("; ")
-        )))
+        )
     }
 
     /// The inner error is the store's fault, the outer one the way's to it.

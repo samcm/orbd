@@ -3,14 +3,14 @@
 //! a task to store something or leave to read it; no content passes through it.
 //!
 //! What is stored is one sparse file and, as the manifest's `meta`, what its writer says of
-//! it. Both are the caller's business (so far only [`super::backup`]): nothing here takes the
-//! file for a disk, or the reader for the agent that wrote it.
+//! it. The reader need not be the agent that wrote it.
 
 use super::Shared;
+use crate::model::StoreAccess;
 use anyhow::{Result, anyhow, bail};
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
-use orbd_store::crypto::{Key, ScopeKeys};
+use orbd_store::crypto::ScopeKeys;
 use orbd_store::manifest::{Manifest, Ref};
 use orbd_store::put::{Job, PutOptions, PutReport, Recorder};
 use orbd_store::remote::{Digests, Final, Remote, Signed, Signer};
@@ -26,8 +26,9 @@ use tonic::{Code, Status};
 /// How long the store, or the coordinator, may be away before a transfer is given up.
 pub(super) const PATIENCE: Duration = Duration::from_secs(15 * 60);
 const CALL: Duration = Duration::from_secs(30);
-/// Bytes read of a file a second, at most.
-const READ: u64 = 400 << 20;
+/// Bytes read of a file a second, at most: more than 1 Gbit/s takes compressed, and a part of
+/// what an SSD gives, for the orbs that run.
+const READ: u64 = 800 << 20;
 
 /// The coordinator signs what the task or move `id` needs.
 struct Signs {
@@ -90,13 +91,13 @@ pub(super) async fn client(sh: &Shared) -> Result<AgentControlClient<Channel>> {
     Ok(AgentControlClient::new(sh.identity.mtls_channel().await?))
 }
 
-/// Stores what is new of `job`'s file, for the task `id`, sending at most `up` bytes a second
-/// (0: no limit).
+/// Stores what is new of `job`'s file, for the task `id`, reading only when nobody else wants
+/// the disk or the CPU.
 pub(super) async fn upload(
     sh: &Shared,
     id: &str,
     job: &Job,
-    up: u64,
+    access: &StoreAccess,
     cancel: &Cancel,
     rec: &dyn Recorder,
 ) -> Result<PutReport> {
@@ -104,7 +105,7 @@ pub(super) async fn upload(
         client: client(sh).await?,
         id: id.into(),
     };
-    let store = Remote::new(signs, Arc::new(Pace::new(up)), PATIENCE)?;
+    let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
     let options = PutOptions {
         read: Arc::new(Pace::new(READ)),
         on_thread: crate::runtime::vm::idle_thread,
@@ -117,7 +118,7 @@ pub(super) async fn upload(
 /// A stored version, open for reading.
 pub(super) struct Version {
     store: Remote<Signs>,
-    scope: String,
+    access: StoreAccess,
     keys: ScopeKeys,
     pub manifest: Manifest,
 }
@@ -127,7 +128,7 @@ impl Version {
     pub async fn open(
         sh: &Shared,
         id: &str,
-        (scope, key): (&str, &Key),
+        access: &StoreAccess,
         which: &Ref,
         token: &CancellationToken,
     ) -> Result<Self> {
@@ -135,38 +136,37 @@ impl Version {
             client: client(sh).await?,
             id: id.into(),
         };
-        let store = Remote::new(signs, Arc::new(Pace::new(0)), PATIENCE)?;
-        let keys = ScopeKeys::new(scope, key);
+        let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
+        let (access, scope) = (access.clone(), &access.scope);
+        let keys = ScopeKeys::new(scope, &access.key);
         let manifest = tokio::select! {
             m = get::load(&store, scope, &keys, which) => m?,
             () = token.cancelled() => return Err(Cancelled.into()),
         };
         Ok(Self {
             store,
-            scope: scope.into(),
+            access,
             keys,
             manifest,
         })
     }
 
-    /// Writes the file to `dest`, new, at most `rate` bytes a second (0: no limit), counting
-    /// them in `written`. Nothing writes to it any more once this returns, cancelled or not.
+    /// Writes the file to `dest`, new, counting the bytes in `written`. Nothing writes to it
+    /// any more once this returns, cancelled or not.
     pub async fn download(
         &self,
         dest: &Path,
-        rate: u64,
         written: &Arc<AtomicU64>,
         token: &CancellationToken,
     ) -> Result<u64> {
         let cancel = Cancel::default();
         let options = get::GetOptions {
-            write: Arc::new(Pace::new(rate)),
             done: written.clone(),
             cancel: cancel.clone(),
             ..get::GetOptions::default()
         };
         let (keys, m) = (&self.keys, &self.manifest);
-        let get = get::get(&self.store, &self.scope, keys, m, dest, options);
+        let get = get::get(&self.store, &self.access.scope, keys, m, dest, options);
         tokio::pin!(get);
         tokio::select! {
             r = &mut get => r,

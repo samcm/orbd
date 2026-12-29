@@ -43,7 +43,9 @@ impl Default for PutOptions {
         Self {
             threads: 2,
             level: 3,
-            uploads: 3,
+            // With three, a line of 1 Gbit/s is idle a third of the time: the store answers
+            // for a pack only once it has written it.
+            uploads: 6,
             pack: PACK,
             read: Arc::new(Pace::new(0)),
             on_thread: || {},
@@ -99,10 +101,10 @@ enum Found {
 }
 
 /// What is sealed: a byte for the codec, then the data, compressed if that helps.
-fn pack_body(data: &[u8], level: i32) -> Result<Vec<u8>> {
+fn pack_body(data: &[u8], zstd: &mut zstd::bulk::Compressor) -> Result<Vec<u8>> {
     let mut body = Vec::with_capacity(data.len() / 2 + 64);
     body.push(1);
-    body.extend_from_slice(&zstd::bulk::compress(data, level)?);
+    body.extend_from_slice(&zstd.compress(data)?);
     if body.len() > data.len() {
         body.clear();
         body.push(0);
@@ -141,6 +143,8 @@ impl Scan {
     fn work(&self, todo: &[u32], next: &AtomicUsize, tx: mpsc::Sender<(u32, Found)>) -> Result<()> {
         (self.on_thread)();
         let mut buf = Buf::new(BATCH * CHUNK);
+        // Making one takes longer than a chunk does.
+        let mut zstd = zstd::bulk::Compressor::new(self.level)?;
         loop {
             let from = next.fetch_add(BATCH, Ordering::Relaxed);
             let Some(batch) = todo.get(from..(from + BATCH).min(todo.len())) else {
@@ -160,7 +164,7 @@ impl Scan {
                     let id = self.keys.chunk_id(data);
                     let f = match self.known.get(&id) {
                         Some(loc) => Found::Kept(id, *loc),
-                        None => Found::New(id, pack_body(data, self.level)?),
+                        None => Found::New(id, pack_body(data, &mut zstd)?),
                     };
                     if tx.blocking_send((*i, f)).is_err() {
                         bail!("the upload stopped");
@@ -317,10 +321,15 @@ impl Writer<'_> {
             };
             m.entries.extend(self.base.entries.iter().filter(fits));
         }
-        m.entries.sort_unstable_by_key(|e| e.index);
-        m.drop_unused_packs();
-        let (job, id) = (self.job, crypto::random()?);
-        let (r, obj) = m.seal(&job.keys, &job.scope, job.task, id)?;
+        let job = self.job;
+        let (keys, task) = (job.keys.clone(), job.task);
+        let (m, (r, obj)) = blocking(move || {
+            m.entries.sort_unstable_by_key(|e| e.index);
+            m.drop_unused_packs();
+            let sealed = m.seal(&keys, task, crypto::random()?)?;
+            Ok((m, sealed))
+        })
+        .await?;
         self.packer.store.put(&r.name(&job.scope), obj).await?;
         crash_point!("put::after_manifest");
         let bytes = r.bytes;

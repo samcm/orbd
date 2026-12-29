@@ -71,15 +71,22 @@ pub struct Refused {
     pub why: String,
 }
 
-pub fn client() -> Result<reqwest::Client> {
+/// `ca`: the certificates (PEM) of the only authorities whose word counts for an `https`
+/// store; empty: the host's own.
+pub fn client(ca: &str) -> Result<reqwest::Client> {
     // reqwest is built without one and panics; that there is one already is fine.
     #[allow(deprecated)] // as `orbd::pki::crypto_provider`
     let _ = rustls::crypto::ring::default_provider().install_default();
-    Ok(reqwest::Client::builder()
+    let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT)
         .redirect(reqwest::redirect::Policy::none())
-        .http1_only()
-        .build()?)
+        .http1_only();
+    if !ca.is_empty() {
+        let certs = reqwest::Certificate::from_pem_bundle(ca.as_bytes())?;
+        ensure!(!certs.is_empty(), "there is no certificate in the CA file");
+        b = b.tls_certs_only(certs);
+    }
+    Ok(b.build()?)
 }
 
 /// When something last moved.
@@ -148,8 +155,8 @@ impl http_body::Body for Paced {
 pub struct Remote<S> {
     pub signer: S,
     http: reqwest::Client,
-    /// Shared by everything sent.
-    pub up: Arc<Pace>,
+    /// Shared by everything sent and received.
+    pace: Arc<Pace>,
     /// How long tries go on after the last success.
     pub patience: Duration,
     stall: Duration,
@@ -158,11 +165,12 @@ pub struct Remote<S> {
 }
 
 impl<S: Signer> Remote<S> {
-    pub fn new(signer: S, up: Arc<Pace>, patience: Duration) -> Result<Self> {
+    /// `bytes_per_sec`: the most it sends and receives, 0: no limit. `ca`: see [`client`].
+    pub fn new(signer: S, bytes_per_sec: u64, patience: Duration, ca: &str) -> Result<Self> {
         Ok(Self {
             signer,
-            http: client()?,
-            up,
+            http: client(ca)?,
+            pace: Arc::new(Pace::new(bytes_per_sec)),
             patience,
             stall: STALL,
             last_success: Mutex::new(Instant::now()),
@@ -191,7 +199,7 @@ impl<S: Signer> Remote<S> {
             r = r.header("content-length", data.len());
             r = r.body(reqwest::Body::wrap(Paced {
                 data,
-                pace: self.up.clone(),
+                pace: self.pace.clone(),
                 wait: None,
                 beat: beat.clone(),
                 sent: self.sent.clone(),
@@ -206,6 +214,7 @@ impl<S: Signer> Remote<S> {
             let most = if ok { most } else { 8 << 10 };
             let mut got = BytesMut::new();
             while let Some(b) = a.chunk().await.map_err(bare)? {
+                tokio::time::sleep(self.pace.wait(b.len())).await;
                 beat.beat();
                 if got.len() as u64 + b.len() as u64 > most {
                     ensure!(!ok, "more than was asked for");
@@ -273,7 +282,9 @@ impl<S: Signer> Remote<S> {
     }
 
     pub async fn put(&self, name: &str, data: Bytes) -> Result<()> {
-        let what = Digests::of(&data);
+        let d = data.clone();
+        // Tens of milliseconds for a pack, in which nothing else may have to wait.
+        let what = crate::blocking(move || Ok(Digests::of(&d))).await?;
         self.retried(|| async {
             let s = self.signer.put(name, &what).await?;
             let data = Some(data.clone());

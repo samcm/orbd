@@ -172,7 +172,7 @@ pub(super) async fn run(sh: &Arc<Shared>, rt: &dyn Runtime, orb: &OrbDefinition)
     // registered, too, so one of the two sees the other.
     let backing_up = {
         let b = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
-        b.as_ref().is_some_and(|b| b.orb == id)
+        b.contains_key(&id)
     };
     match sh.db.call(move |c| db::get_orb_claimed(c, id)).await {
         Ok(Some((row, claimed)))

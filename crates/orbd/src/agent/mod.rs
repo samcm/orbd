@@ -95,7 +95,7 @@ pub(crate) struct Shared {
     /// [`archive`]).
     pub archiving: Mutex<HashMap<OrbId, CancellationToken>>,
     /// The backup running, if any: work for its orb cancels it (see [`backup`]).
-    pub backing_up: Mutex<Option<backup::Running>>,
+    pub backing_up: Mutex<HashMap<OrbId, backup::Running>>,
     /// Archives that failed or were not worth it, by orb: not tried again before then.
     pub archive_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
     /// The most an archived orb's restore needs beyond its archive (last measured):

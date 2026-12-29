@@ -17,7 +17,8 @@
 //! * That an orb was used after its backup, or deleted, is written to the store within
 //!   seconds, for a coordinator that has nothing else to know it by. No wake waits for it, so
 //!   that nothing of it is there does not mean that the orb was not used.
-//! * One backup at a time in the fleet, the orb that has waited longest first.
+//! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
+//!   longest first.
 //! * Nothing is ever deleted from the store.
 //!
 //! ```text
@@ -38,10 +39,10 @@ use crate::model::*;
 use crate::secrets;
 use anyhow::{Context, Result, bail, ensure};
 use orbd_proto::control::v1 as pb;
+use orbd_store::crypto;
 use orbd_store::manifest::{Pack, Ref};
-use orbd_store::remote::{Digests, Final, Remote, Signer};
+use orbd_store::remote::{Digests, Remote, Signer};
 use orbd_store::s3::Bucket;
-use orbd_store::{Pace, crypto};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +56,9 @@ use uuid::Uuid;
 const RECORD: u32 = 1;
 const NOTE: &str = "orbd.json";
 const TICK: Duration = Duration::from_secs(2);
+/// Backups under way in the fleet, of one orb on each agent. One can fill 1 Gbit/s, but most
+/// only read a disk of which little has changed.
+const AT_ONCE: usize = 4;
 /// An agent away this long loses its task. One that is there, but asks for nothing, is told
 /// again.
 const SILENT: Duration = Duration::from_secs(20 * 60);
@@ -120,6 +124,7 @@ struct Mark {
 /// A whole backup, and what became of the orb since, as far as the store says.
 pub struct Found {
     pub record: Record,
+    pub access: StoreAccess,
     pub used_ms: Option<u64>,
     pub deleted_ms: Option<u64>,
 }
@@ -163,7 +168,8 @@ struct Backoff {
 struct Now {
     /// Why there are no backups. None: there are.
     problem: Option<String>,
-    task: Option<Task>,
+    /// Under way, of an orb each.
+    tasks: Vec<Task>,
     failed: HashMap<OrbId, Backoff>,
     /// Records that cannot be read.
     unreadable: Vec<String>,
@@ -177,7 +183,11 @@ pub struct Backups {
     /// Once the store is open.
     master: std::sync::OnceLock<crypto::Key>,
     after: Duration,
-    upload_bytes_per_sec: u64,
+    /// PEM, for the agents too.
+    ca: String,
+    /// Bytes a second of one transfer.
+    upload: u64,
+    download: u64,
     now: Mutex<Now>,
     /// One record at a time.
     saving: tokio::sync::Mutex<()>,
@@ -360,19 +370,31 @@ impl Backups {
         let secret = zeroize::Zeroizing::new(secret);
         let secret = zeroize::Zeroizing::new(secret.trim().to_owned());
         let bucket = Bucket::new(&c.endpoint, &c.bucket, &c.region, &c.access_key_id, secret)?;
+        let ca = match &c.ca_file {
+            Some(f) => {
+                ensure!(
+                    c.endpoint.starts_with("https:"),
+                    "ca_file is of use only with an https:// endpoint"
+                );
+                std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?
+            }
+            None => String::new(),
+        };
         let now = Now {
             problem: Some("the store has not been opened yet".into()),
             ..Now::default()
         };
         Ok(Self {
-            remote: Remote::new(bucket, Arc::new(Pace::new(0)), PATIENCE)?,
+            remote: Remote::new(bucket, 0, PATIENCE, &ca)?,
             key_file: c
                 .key_file
                 .clone()
                 .unwrap_or_else(|| state_dir.join("backup.key")),
             master: Default::default(),
             after: Duration::from_secs(c.after_secs),
-            upload_bytes_per_sec: c.upload_mbit.saturating_mul(1_000_000 / 8),
+            ca,
+            upload: c.upload_mbit.saturating_mul(1_000_000 / 8),
+            download: c.download_mbit.saturating_mul(1_000_000 / 8),
             now: Mutex::new(now),
             saving: Default::default(),
         })
@@ -384,6 +406,15 @@ impl Backups {
 
     fn master(&self) -> Result<&crypto::Key> {
         self.master.get().context("the store is not open")
+    }
+
+    fn access(&self, scope: &str, key: &crypto::Key, bytes_per_sec: u64) -> StoreAccess {
+        StoreAccess {
+            scope: scope.into(),
+            key: key.clone(),
+            ca: self.ca.clone(),
+            bytes_per_sec,
+        }
     }
 
     fn open_record(&self, name: &str, sealed: &[u8]) -> Result<Record> {
@@ -401,7 +432,7 @@ impl Backups {
     /// Tries the store out, finds the master key it needs and reads its records.
     async fn open(&self, db: &Db) -> Result<()> {
         let by = self.remote.check().await?;
-        let off = |m: String| Err(anyhow::Error::new(Final).context(m));
+        let off = |m: String| Err(anyhow::anyhow!(m));
         let listed = self.remote.list("records/").await?;
         let note = self.remote.list(NOTE).await?;
         let path = self.key_file.display();
@@ -572,12 +603,13 @@ impl Backups {
     /// Of `agent`, if `id` is its task.
     fn task_of(&self, agent: &AgentId, id: &str) -> Result<Task, Status> {
         let mut now = self.now();
-        match &mut now.task {
-            Some(t) if t.id == id && t.agent == *agent => {
+        let mut tasks = now.tasks.iter_mut();
+        match tasks.find(|t| t.id == id && t.agent == *agent) {
+            Some(t) => {
                 t.heard = Some(Instant::now());
                 Ok(t.clone())
             }
-            _ => Err(Status::failed_precondition("no such backup is under way")),
+            None => Err(Status::failed_precondition("no such backup is under way")),
         }
     }
 
@@ -593,13 +625,8 @@ impl Backups {
     /// For operators; the orb is named by its Amp id.
     pub fn status(&self) -> pb::BackupStatus {
         let now = self.now();
-        let task = now.task.as_ref();
         pb::BackupStatus {
             problem: now.problem.clone().unwrap_or_default(),
-            orb: task
-                .map(|t| t.orb.identity.amp_orb_id.to_string())
-                .unwrap_or_default(),
-            since_unix_ms: task.map_or(0, |t| t.began_ms),
             unreadable: now.unreadable.clone(),
         }
     }
@@ -623,6 +650,7 @@ impl Backups {
             bail!("the store lacks {missing} of the backup's objects, or has them damaged");
         }
         Ok(Some(Found {
+            access: self.access(&r.scope, &r.key, self.download),
             record: r,
             used_ms,
             deleted_ms: row.deleted_ms,
@@ -668,14 +696,14 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
         .then(|| "its disk was archived; it is backed up after its next use".into())
 }
 
-fn put_task(c: &Connection, t: Option<(&str, Vec<u8>)>) -> Result<()> {
-    c.execute("DELETE FROM backup_tasks", [])?;
-    if let Some((id, sealed)) = t {
-        c.execute(
-            "INSERT INTO backup_tasks(id, sealed) VALUES (?1, ?2)",
-            params![id, sealed],
-        )?;
-    }
+fn put_task(c: &Connection, id: &str, sealed: Vec<u8>) -> Result<()> {
+    let sql = "INSERT INTO backup_tasks(id, sealed) VALUES (?1, ?2)";
+    c.execute(sql, params![id, sealed])?;
+    Ok(())
+}
+
+fn drop_task(c: &Connection, id: &str) -> Result<()> {
+    c.execute("DELETE FROM backup_tasks WHERE id = ?1", [id])?;
     Ok(())
 }
 
@@ -720,8 +748,8 @@ impl Inner {
             wait = (wait * 2).min(Duration::from_secs(300));
         }
         b.now().problem = None;
-        if let Err(e) = self.load_task(b).await {
-            tracing::warn!(error = %format!("{e:#}"), "the backup under way before the restart is given up");
+        if let Err(e) = self.load_tasks(b).await {
+            tracing::warn!(error = %format!("{e:#}"), "the backups under way before the restart are given up");
         }
         loop {
             tokio::select! {
@@ -743,46 +771,59 @@ impl Inner {
         }
     }
 
-    async fn load_task(&self, b: &Backups) -> Result<()> {
-        let found: Option<(String, Vec<u8>)> = self
+    async fn load_tasks(&self, b: &Backups) -> Result<()> {
+        let found: Vec<(String, Vec<u8>)> = self
             .db
             .call(|c| {
-                let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
-                let sql = "SELECT id, sealed FROM backup_tasks";
-                Ok(c.query_row(sql, [], get).optional()?)
+                let mut st = c.prepare("SELECT id, sealed FROM backup_tasks")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
             })
             .await?;
-        if let Some((id, sealed)) = found {
-            let plain = crypto::open_record(b.master()?, &id, &sealed)?;
-            let mut t: Task = serde_json::from_slice(&plain)?;
-            t.heard = Some(Instant::now());
-            b.now().task = Some(t);
+        for (id, sealed) in found {
+            let read = crypto::open_record(b.master()?, &id, &sealed)
+                .and_then(|plain| Ok(serde_json::from_slice::<Task>(&plain)?));
+            match read {
+                Ok(mut t) => {
+                    t.heard = Some(Instant::now());
+                    b.now().tasks.push(t);
+                }
+                Err(e) => {
+                    tracing::warn!(task = id, error = %format!("{e:#}"), "a backup under way before the restart is given up");
+                    self.db.call(move |c| drop_task(c, &id)).await?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Ends the task under way, `why` it failed if it did.
+    /// Ends a task under way, `why` it failed if it did.
     async fn end_task(&self, b: &Backups, t: &Task, why: Option<&str>) -> Result<()> {
         {
             let mut now = b.now();
-            if now.task.as_ref().is_none_or(|n| n.id != t.id) {
+            let Some(i) = now.tasks.iter().position(|n| n.id == t.id) else {
                 return Ok(());
-            }
-            now.task = None;
+            };
+            now.tasks.swap_remove(i);
         }
         if let Some(why) = why {
             tracing::info!(orb = %t.orb.id, agent = %t.agent, reason = why, "backup ended without a result");
             b.failed(t.orb.id, why);
         }
-        self.db.call(|c| put_task(c, None)).await
+        let id = t.id.clone();
+        self.db.call(move |c| drop_task(c, &id)).await
     }
 
     async fn backup_tick(&self, b: &Backups) -> Result<()> {
         b.mark(&self.db).await?;
-        let task = b.now().task.clone();
-        let Some(t) = task else {
-            return self.next_backup(b).await;
-        };
+        let tasks = b.now().tasks.clone();
+        for t in &tasks {
+            self.look_after(b, t).await?;
+        }
+        self.next_backups(b).await
+    }
+
+    async fn look_after(&self, b: &Backups, t: &Task) -> Result<()> {
         let (gone, session) = {
             let st = self.lock();
             let slot = st.agents.get(&t.agent).filter(|s| !s.removed);
@@ -792,17 +833,17 @@ impl Inner {
             (gone, session)
         };
         if gone {
-            return self.end_task(b, &t, Some("")).await; // its agent restarted
+            return self.end_task(b, t, Some("")).await; // its agent restarted
         }
         let silent = t.heard.is_none_or(|h| h.elapsed() > SILENT);
         if session.is_none() && silent {
             let why = "the agent was away for a long time";
-            return self.end_task(b, &t, Some(why)).await;
+            return self.end_task(b, t, Some(why)).await;
         }
         // It may not have got the order, or be done and not have got to say so. One it is
         // at already it ignores.
         if session.is_some() && (session != t.session || silent) {
-            self.order_backup(b, &t);
+            self.order_backup(b, t);
         }
         Ok(())
     }
@@ -824,16 +865,12 @@ impl Inner {
             controller_epoch: self.controller_epoch,
             orb: Some(orb),
             generation: t.orb.last_issued_generation,
-            store: Some(pb::StoreKey {
-                scope: t.scope.clone(),
-                key: t.key.to_vec(),
-            }),
+            store: Some((&b.access(&t.scope, &t.key, b.upload)).into()),
             base: t
                 .base
                 .as_ref()
                 .map(|r| serde_json::to_string(r).expect("serializes"))
                 .unwrap_or_default(),
-            upload_bytes_per_sec: b.upload_bytes_per_sec,
         };
         let event = Some(pb::coordinator_event::Event::Backup(order));
         let session = {
@@ -844,14 +881,18 @@ impl Inner {
         if self
             .send_to(&t.agent, pb::CoordinatorEvent { event })
             .is_ok()
-            && let Some(now) = b.now().task.as_mut().filter(|n| n.id == t.id)
+            && let Some(now) = b.now().tasks.iter_mut().find(|n| n.id == t.id)
         {
             (now.session, now.heard) = (session, Some(Instant::now()));
         }
     }
 
-    /// Starts the backup of the orb that has been at rest longest since its last one.
-    async fn next_backup(&self, b: &Backups) -> Result<()> {
+    /// Starts backups while there is room for more: on each agent of the orb that has been at
+    /// rest longest since its last one.
+    async fn next_backups(&self, b: &Backups) -> Result<()> {
+        if b.now().tasks.len() >= AT_ONCE {
+            return Ok(());
+        }
         let before = unix_ms_now().saturating_sub(b.after.as_millis() as u64);
         let mut due: Vec<OrbRecord> = self
             .db
@@ -878,12 +919,26 @@ impl Inner {
             due.retain(|o| obstacle(&st, o).is_none() && !waits(o));
         }
         due.sort_by_key(|o| o.observation.observed_at_unix_ms);
-        let Some(orb) = due.into_iter().next() else {
-            return Ok(());
-        };
-        let Location::Fleet { agent_id, .. } = orb.location.clone() else {
-            return Ok(()); // never: see `obstacle`
-        };
+        for orb in due {
+            let Location::Fleet { agent_id, .. } = orb.location.clone() else {
+                continue; // never: see `obstacle`
+            };
+            let (busy, all) = {
+                let now = b.now();
+                let busy = now.tasks.iter().any(|t| t.agent == agent_id);
+                (busy, now.tasks.len() >= AT_ONCE)
+            };
+            if all {
+                break;
+            }
+            if !busy {
+                self.start_backup(b, orb, agent_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_backup(&self, b: &Backups, orb: OrbRecord, agent_id: AgentId) -> Result<()> {
         let boot = {
             let st = self.lock();
             let hello = st.agents.get(&agent_id).and_then(|s| s.hello.as_ref());
@@ -920,10 +975,8 @@ impl Inner {
         };
         let sealed = crypto::seal_record(b.master()?, &t.id, &serde_json::to_vec(&t)?)?;
         let tid = t.id.clone();
-        self.db
-            .call(move |c| put_task(c, Some((&tid, sealed))))
-            .await?;
-        b.now().task = Some(t.clone());
+        self.db.call(move |c| put_task(c, &tid, sealed)).await?;
+        b.now().tasks.push(t.clone());
         tracing::info!(orb = %id, agent = %t.agent, again = t.base.is_some(), "backing an orb up");
         self.order_backup(b, &t);
         crate::crash_point!("coordinator::backup::ordered");

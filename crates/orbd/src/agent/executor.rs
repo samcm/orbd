@@ -350,8 +350,7 @@ pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
             .backing_up
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|b| b.orb == orb)
+            .get(&orb)
     {
         b.cancel.cancel();
     }

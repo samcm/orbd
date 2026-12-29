@@ -7,7 +7,7 @@ use orbd_store::crypto::ScopeKeys;
 use orbd_store::get::{GetOptions, get, load};
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutOptions, PutReport, Recorder, Saved, put};
-use orbd_store::remote::{Final, Remote};
+use orbd_store::remote::Remote;
 use orbd_store::s3::{BoundBy, Bucket};
 use orbd_store::{CHUNK, Cancel, Cancelled, Pace, is_damage};
 use rand::RngExt;
@@ -16,7 +16,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCOPE: &str = "orb-1";
 
@@ -48,7 +48,7 @@ struct Env {
 }
 fn remote(s3: &S3) -> Remote<Bucket> {
     let b = Bucket::new(&s3.url, "b", "r", "key", "secret".to_owned().into()).unwrap();
-    Remote::new(b, Arc::new(Pace::new(0)), Duration::from_secs(5)).unwrap()
+    Remote::new(b, 0, Duration::from_secs(5), "").unwrap()
 }
 fn keys() -> ScopeKeys {
     ScopeKeys::new(SCOPE, &[7; 32])
@@ -274,12 +274,11 @@ async fn a_store_must_check_what_it_is_sent() {
     assert_eq!(with(false, false).check().await.unwrap(), BoundBy::Md5);
     assert_eq!(with(true, false).check().await.unwrap(), BoundBy::Sha256);
     let err = with(true, true).check().await.unwrap_err();
-    assert!(err.is::<Final>(), "{err:#}");
     assert!(format!("{err:#}").contains("does not check"), "{err:#}");
-    // One that is away may be fine.
+    // Of one that is away nothing is said.
     s3.with(|s| s.fail = Some(500));
     let err = with(false, false).check().await.unwrap_err();
-    assert!(!err.is::<Final>(), "{err:#}");
+    assert!(!format!("{err:#}").contains("does not check"), "{err:#}");
 }
 
 #[tokio::test]
@@ -303,7 +302,7 @@ async fn a_real_store() {
     };
     let v: Vec<_> = at.split(',').collect();
     let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
-    let remote = Remote::new(b, Arc::new(Pace::new(0)), Duration::from_secs(20)).unwrap();
+    let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
     println!("bound by {:?}", remote.check().await.unwrap());
     let e = Env {
         remote: Arc::new(remote),
@@ -323,4 +322,41 @@ async fn a_real_store() {
         ..r.last().manifest
     };
     assert!(is_damage(&e.get(&gone).await.unwrap_err()));
+}
+
+/// Not a test: prints how fast the file `ORBD_TEST_DISK` goes to the store in `ORBD_TEST_S3`
+/// (else to one in this process) and back; all of it, and then with little of it changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn how_fast() {
+    let mut e = Env::new().await;
+    if let Ok(at) = std::env::var("ORBD_TEST_S3") {
+        let v: Vec<_> = at.split(',').collect();
+        let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
+        let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
+        remote.check().await.unwrap();
+        e.remote = Arc::new(remote);
+        e.task = rand::rng().random::<u8>().into();
+    }
+    std::fs::copy(std::env::var("ORBD_TEST_DISK").unwrap(), e.p("disk")).unwrap();
+    let r = Records::default();
+    let say = |what: &str, t: Instant, disk: u64, wire: u64| {
+        let s = t.elapsed().as_secs_f64();
+        let (disk, wire) = (disk as f64 / s / 1e6, wire as f64 / s / 1e6);
+        println!("{what}: {s:.1} s, {disk:.0} MB/s of the disk, {wire:.0} MB/s sent or received");
+    };
+    let t = Instant::now();
+    let p = e.put(None, PutOptions::default(), &r).await.unwrap();
+    say("all", t, p.read_bytes, p.stored_bytes);
+    let first = r.last().manifest;
+    for i in 0..200 {
+        chunk_at(&e.p("disk"), i * 97, &noise(CHUNK));
+    }
+    let t = Instant::now();
+    let p = e.put(Some(first), PutOptions::default(), &r).await.unwrap();
+    say("13 MB changed", t, p.read_bytes, p.stored_bytes);
+    let last = r.last();
+    let t = Instant::now();
+    let n = e.get(&last.manifest).await.unwrap();
+    say("back", t, last.used, n);
 }

@@ -11,7 +11,6 @@ use common::*;
 use orbd::model::OrbId;
 use orbd::runtime::fake::{load_orb_state, payload_file};
 use orbd_proto::control::v1 as pb;
-use orbd_store::Pace;
 use orbd_store::manifest::{Pack, Ref};
 use orbd_store::remote::Remote;
 use orbd_store::s3::Bucket;
@@ -22,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const A: &str = "agent-a";
@@ -52,9 +51,13 @@ struct Line {
 }
 
 impl Line {
-    async fn pass(self: Arc<Self>, c: TcpStream, to: String) -> std::io::Result<()> {
+    async fn pass(
+        self: Arc<Self>,
+        c: impl AsyncRead + AsyncWrite + Send + 'static,
+        to: String,
+    ) -> std::io::Result<()> {
         let s = TcpStream::connect(to).await?;
-        let (mut cr, mut cw) = c.into_split();
+        let (mut cr, mut cw) = tokio::io::split(c);
         let (mut sr, mut sw) = s.into_split();
         let back = tokio::spawn(async move { tokio::io::copy(&mut sr, &mut cw).await });
         let (mut buf, mut n) = (vec![0; 16 << 10], 0);
@@ -65,8 +68,8 @@ impl Line {
             }
             let rate = self.rate.load(SeqCst);
             if rate > 0 {
-                // Two or three connections send at once.
-                tokio::time::sleep(Duration::from_secs_f64(2.0 * len as f64 / rate as f64)).await;
+                // About as many connections send at once.
+                tokio::time::sleep(Duration::from_secs_f64(5.0 * len as f64 / rate as f64)).await;
             }
             sw.write_all(&buf[..len]).await?;
             self.sent.fetch_add(len as u64, SeqCst);
@@ -87,6 +90,35 @@ impl Line {
 impl Store {
     /// Puts a line between everyone and the store.
     fn line(&mut self) -> Arc<Line> {
+        self.line_with(None)
+    }
+
+    /// The same, which speaks TLS. Returns its authority's certificate.
+    fn private_ca(&mut self) -> String {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        let (ca_key, key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let pem = ca.self_signed(&ca_key).unwrap().pem();
+        let leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let leaf = leaf.signed_by(&key, &Issuer::new(ca, ca_key)).unwrap();
+        #[allow(deprecated)] // as `orbd::pki::crypto_provider`
+        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(ring)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        self.line_with(Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))));
+        self.settings[0] = self.settings[0].replace("http://127.0.0.1", "https://localhost");
+        pem
+    }
+
+    fn line_with(&mut self, tls: Option<tokio_rustls::TlsAcceptor>) -> Arc<Line> {
         let (line, to) = (Arc::new(Line::default()), self.settings[0].clone());
         let to = to.strip_prefix("http://").unwrap().to_owned();
         let l = self.rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -94,7 +126,13 @@ impl Store {
         let line2 = line.clone();
         self.rt.spawn(async move {
             while let Ok((c, _)) = l.accept().await {
-                tokio::spawn(line2.clone().pass(c, to.clone()));
+                let (line, to, tls) = (line2.clone(), to.clone(), tls.clone());
+                tokio::spawn(async move {
+                    match tls {
+                        Some(t) => line.pass(t.accept(c).await?, to).await,
+                        None => line.pass(c, to).await,
+                    }
+                });
             }
         });
         line
@@ -105,7 +143,7 @@ impl Store {
             panic!("five settings");
         };
         let b = Bucket::new(url, bucket, region, id, secret.clone().into()).unwrap();
-        Remote::new(b, Arc::new(Pace::new(0)), LONG).unwrap()
+        Remote::new(b, 0, LONG, "").unwrap()
     }
 
     /// Opens every record, as a new coordinator would: each names only objects that are
@@ -210,6 +248,10 @@ fn make_disk(path: &Path, mib: u64) {
 
 /// The orb `amp-1` asleep on agent-a with a disk, backups on; no backup of it yet, perhaps.
 fn asleep(store: &Store, agents: &[&str], mib: u64) -> Cluster {
+    asleep_with(store, agents, mib, "")
+}
+/// `extra`: more lines of `backup:`.
+fn asleep_with(store: &Store, agents: &[&str], mib: u64, extra: &str) -> Cluster {
     let mut c = Cluster::new(agents, 4);
     c.start_coordinator("");
     c.start_agent(A, "");
@@ -218,7 +260,7 @@ fn asleep(store: &Store, agents: &[&str], mib: u64) -> Cluster {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     make_disk(&disk(&c, A), mib);
     c.kill_coordinator();
-    store.configure(&c, "");
+    store.configure(&c, extra);
     c.start_coordinator("");
     for a in agents.iter().filter(|a| **a != A) {
         c.start_agent(a, "");
@@ -705,15 +747,18 @@ fn records_that_do_not_fit() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
+    let stored = store.fake.as_ref().unwrap().names("data/").len();
     assert_ok(&c.admin(&["orb", "move", "amp-1", "--to", B]), "move");
     wait_until(LONG, "a second record", || {
         info(&c)["backup_current"] == true && store.check(&c).len() == 2
     });
     let l = c.admin(&["orb", "backups"]).stdout;
     assert!(l.contains("on agent-b"), "{l}");
+    // Built on what the other agent stored: no more than a manifest is new.
+    let s = store.fake.as_ref().unwrap();
+    assert_eq!(s.names("data/").len(), stored + 1);
 
     c.kill_coordinator();
-    let s = store.fake.as_ref().unwrap();
     s.with(|s| {
         let name = s.objects.keys().rfind(|n| n.ends_with("-full")).unwrap();
         s.objects
@@ -818,4 +863,113 @@ fn agents_that_ask_for_more() {
     s.with(|s| s.slow_put = Duration::ZERO);
     wait_backup(&c);
     store.check(&c);
+}
+
+/// Orbs of several agents are backed up at the same time, each on with its own after the
+/// coordinator died.
+#[test]
+fn several_at_once() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 40);
+    wait_backup(&c);
+    let s = store.fake.as_ref().unwrap();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    make_disk(&disk(&c, A), 41);
+    // The second one on the other agent, wherever it was put.
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    let id = c.orb_id("amp-2");
+    if has_orb(&c, A, id) {
+        assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+        assert_ok(&c.admin(&["orb", "move", "amp-2", "--to", B]), "move");
+        assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    }
+    let other = payload_file(&state_dir(&c, B), id);
+    make_disk(&other, 60);
+    let before = s.names("data/").len();
+    s.with(|s| s.slow_put = Duration::from_millis(1500));
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("pause", orb, &[]), "pause");
+    }
+    let tasks = || {
+        let sealed = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite"));
+        let count = "SELECT count(*) FROM backup_tasks";
+        sealed
+            .unwrap()
+            .query_row(count, [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    wait_until(LONG, "two backups under way", || {
+        tasks() == 2 && s.names("data/").len() > before
+    });
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(2);
+    s.with(|s| s.slow_put = Duration::ZERO);
+    wait_until(LONG, "both current", || {
+        let l = c.admin(&["orb", "list", "--json"]).stdout;
+        l.matches("\"backup_current\": true").count() == 2
+    });
+    store.check(&c);
+    // In one go each: nothing was begun anew.
+    let of = |scope: &str| {
+        let names = s.names(&format!("data/{scope}/"));
+        let tasks: std::collections::BTreeSet<_> = names
+            .iter()
+            .map(|n| n.split('/').nth(2).unwrap().to_owned())
+            .collect();
+        tasks.len()
+    };
+    assert_eq!(of(&format!("orb-{}", c.orb_id("amp-1"))), 2);
+    assert!(of(&format!("orb-{id}")) <= 2);
+}
+
+/// `https` with an authority of one's own: agents need nothing set for it. Without
+/// `ca_file` there are no backups, and the status says why.
+#[test]
+fn a_private_ca() {
+    let mut store = Store::new("");
+    let pem = store.private_ca();
+    let file = store.rt.block_on(async { tempfile::tempdir() }).unwrap();
+    let ca = file.path().join("ca.pem");
+    std::fs::write(&ca, pem).unwrap();
+    let c = asleep(&store, &[A], 2);
+    wait_until(LONG, "the reason in the status", || {
+        c.admin(&["status"]).stdout.contains("certificate")
+    });
+    drop(c);
+
+    let extra = format!("  ca_file: {}\n", ca.display());
+    let mut c = asleep_with(&store, &[A, B], 2, &extra);
+    wait_backup(&c);
+    let was = std::fs::read(disk(&c, A)).unwrap();
+    lose(&mut c, A);
+    assert_ok(&restore(&c, &[]), "restore");
+    assert!(std::fs::read(disk(&c, B)).unwrap() == was, "the same disk");
+}
+
+/// The limit of moves is not the store's, which has its own.
+#[test]
+fn limits() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A], 40, "  upload_mbit: 80\n");
+    c.start_agent_with(B, "", &[("ORBD_MOVE_MIB_S", "1")]);
+    c.wait_connected(2);
+    wait_backup(&c);
+    let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
+    let secs = log
+        .split("orb backed up")
+        .nth(1)
+        .and_then(|l| l.split("secs=").nth(1));
+    let secs: u64 = secs
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(secs >= 3, "40 MiB at 10 MB/s took {secs} s");
+    lose(&mut c, A);
+    let t = Instant::now();
+    assert_ok(&restore(&c, &[]), "restore");
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }

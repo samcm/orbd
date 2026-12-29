@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS backups (
     deleted_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
--- The backup under way, if any.
+-- The backups under way.
 CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;

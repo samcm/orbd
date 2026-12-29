@@ -4,15 +4,11 @@
 //! ```text
 //! "ORBDMAN1" | id | sealed zstd of:
 //!   version, chunk size, flags (u32) | disk size (u64)
-//!   scopes, packs, entries, caller's bytes (u32: how many)
+//!   packs, entries, caller's bytes (u32: how many)
 //!   the caller's bytes
-//!   each scope: length (u32), name
-//!   each pack: scope (u32), task, id, length (u64)
+//!   each pack: task, id, length (u64)
 //!   the entries, column by column: index, pack, slot, offset, length (u32), chunk id
 //! ```
-//!
-//! Packs name their scope by its place in the list. The first is the manifest's own; others
-//! are for packs that several scopes read (a base image), and nothing writes them yet.
 
 use crate::crypto::{ScopeKeys, TAG};
 use crate::{CHUNK, Damage, Id, MAX_DISK, PACK, data_name, disk};
@@ -140,21 +136,18 @@ fn undo(v: &mut [u32]) {
 }
 
 impl Manifest {
-    fn encode(&self, scope: &str) -> Vec<u8> {
+    fn encode(&self) -> Vec<u8> {
         let e = &self.entries;
         let mut o = Vec::with_capacity(
-            128 + self.meta.len() + self.packs.len() * 44 + self.entries.len() * 36,
+            128 + self.meta.len() + self.packs.len() * 40 + self.entries.len() * 36,
         );
         let flags = if self.complete { 0 } else { INCOMPLETE };
         put_u32s(&mut o, [VERSION, CHUNK as u32, flags].into_iter());
         o.extend_from_slice(&self.disk_size.to_le_bytes());
-        let counts = [1, self.packs.len(), e.len(), self.meta.len()];
+        let counts = [self.packs.len(), e.len(), self.meta.len()];
         put_u32s(&mut o, counts.into_iter().map(|n| n as u32));
         o.extend_from_slice(&self.meta);
-        put_u32s(&mut o, [scope.len() as u32].into_iter());
-        o.extend_from_slice(scope.as_bytes());
         for p in &self.packs {
-            put_u32s(&mut o, [0].into_iter());
             o.extend_from_slice(&p.task);
             o.extend_from_slice(&p.id);
             o.extend_from_slice(&p.len.to_le_bytes());
@@ -168,7 +161,7 @@ impl Manifest {
         o
     }
 
-    fn decode(b: &[u8], scope: &str) -> Result<Self> {
+    fn decode(b: &[u8]) -> Result<Self> {
         let mut r = Reader(b);
         ensure!(r.u32()? == VERSION, "unknown manifest version");
         ensure!(r.u32()? == CHUNK as u32, "another chunk size");
@@ -176,17 +169,13 @@ impl Manifest {
         ensure!(flags & !INCOMPLETE == 0, "unknown flags {flags:x}");
         let disk_size = r.u64()?;
         ensure!(disk_size <= MAX_DISK, "the disk is too large");
-        let (scopes, np, n) = (r.u32()?, r.u32()? as usize, r.u32()? as usize);
+        let (np, n) = (r.u32()? as usize, r.u32()? as usize);
         let meta = r.u32()? as usize;
         ensure!(meta <= MAX_META, "too much beside the disk");
         let meta = r.take(meta)?.to_vec();
-        ensure!(scopes == 1, "packs shared with other scopes are not known");
-        let len = r.u32()? as usize;
-        ensure!(r.take(len)? == scope.as_bytes(), "another scope's");
         ensure!(np <= n, "packs of nothing");
         let (mut packs, mut seen) = (Vec::with_capacity(np), HashSet::new());
         for _ in 0..np {
-            ensure!(r.u32()? == 0, "a pack of an unknown scope");
             let (task, id) = (r.take(16)?.try_into()?, r.take(16)?.try_into()?);
             ensure!(seen.insert(id), "a pack is listed twice");
             let len = r.u64()?;
@@ -272,16 +261,10 @@ impl Manifest {
     }
 
     /// The object to store as the task's `id`, and what names it.
-    pub(crate) fn seal(
-        &self,
-        keys: &ScopeKeys,
-        scope: &str,
-        task: Id,
-        id: Id,
-    ) -> Result<(Ref, Bytes)> {
+    pub(crate) fn seal(&self, keys: &ScopeKeys, task: Id, id: Id) -> Result<(Ref, Bytes)> {
         ensure!(self.meta.len() <= MAX_META, "too much beside the disk");
         self.check()?;
-        let mut body = zstd::bulk::compress(&self.encode(scope), 3)?;
+        let mut body = zstd::bulk::compress(&self.encode(), 3)?;
         keys.manifest(&id)
             .seal(0, &keys.manifest_aad(&id), &mut body)?;
         let obj = Bytes::from([MAGIC.as_slice(), &id, &body].concat());
@@ -308,7 +291,7 @@ impl Manifest {
             let body = keys
                 .manifest(&r.id)
                 .open(0, &keys.manifest_aad(&r.id), &mut body)?;
-            Self::decode(&zstd::bulk::decompress(body, body_len(body)?)?, scope)
+            Self::decode(&zstd::bulk::decompress(body, body_len(body)?)?)
         };
         open()
             .context(Damage)
@@ -366,20 +349,19 @@ mod tests {
     #[test]
     fn encodes_and_refuses_nonsense() {
         let m = sample();
-        let b = m.encode("orb-1");
-        assert_eq!(Manifest::decode(&b, "orb-1").unwrap(), m);
-        assert!(Manifest::decode(&b, "orb-2").is_err());
+        let b = m.encode();
+        assert_eq!(Manifest::decode(&b).unwrap(), m);
         for i in 0..b.len() {
-            assert!(Manifest::decode(&b[..i], "orb-1").is_err(), "{i}");
+            assert!(Manifest::decode(&b[..i]).is_err(), "{i}");
             // Whatever a byte turns into, it does not panic.
             let mut c = b.clone();
             c[i] ^= 0x81;
-            let _ = Manifest::decode(&c, "orb-1");
+            let _ = Manifest::decode(&c);
         }
         let bad = |f: &dyn Fn(&mut Manifest)| {
             let mut m = sample();
             f(&mut m);
-            assert!(Manifest::decode(&m.encode("orb-1"), "orb-1").is_err());
+            assert!(Manifest::decode(&m.encode()).is_err());
         };
         bad(&|m| m.entries.swap(0, 1));
         bad(&|m| m.entries[4].index = 601);
@@ -394,15 +376,17 @@ mod tests {
     #[test]
     fn is_read_only_as_named() {
         let (keys, m) = (ScopeKeys::new("orb-1", &[3; 32]), sample());
-        let (r, obj) = m.seal(&keys, "orb-1", [9; 16], [8; 16]).unwrap();
+        let (r, obj) = m.seal(&keys, [9; 16], [8; 16]).unwrap();
         assert!(Manifest::plausible(r.bytes));
         assert_eq!(Manifest::open(&keys, "orb-1", &r, &obj).unwrap(), m);
         let mut other = obj.to_vec();
         *other.last_mut().unwrap() ^= 1;
         let e = Manifest::open(&keys, "orb-1", &r, &other).unwrap_err();
         assert!(crate::is_damage(&e), "{e:#}");
-        let wrong = ScopeKeys::new("orb-1", &[4; 32]);
-        assert!(Manifest::open(&wrong, "orb-1", &r, &obj).is_err());
+        for (scope, key) in [("orb-1", 4), ("orb-2", 3)] {
+            let wrong = ScopeKeys::new(scope, &[key; 32]);
+            assert!(Manifest::open(&wrong, scope, &r, &obj).is_err());
+        }
     }
 
     #[test]

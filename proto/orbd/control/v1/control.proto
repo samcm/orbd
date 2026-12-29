@@ -465,17 +465,21 @@ message BackupOrder {
   OrbDefinition orb = 3;
   // The orb's last command. The agent refuses if it has seen a later one.
   uint64 generation = 4;
-  StoreKey store = 5;
-  // JSON of the manifest whose chunks are stored already; empty: none.
+  StoreAccess store = 5;
+  // JSON of the manifest whose chunks are stored already, whichever agent wrote it; empty:
+  // none.
   string base = 6;
-  // 0: no limit.
-  uint64 upload_bytes_per_sec = 7;
 }
 
-// Where in the store an orb's backups are, and the key they are encrypted with.
-message StoreKey {
+// Where in the store an orb's backups are, the key they are encrypted with, and how this one
+// transfer goes there.
+message StoreAccess {
   string scope = 1;
   bytes key = 2;
+  // PEM: the authorities whose certificates count for the store; empty: the host's own.
+  string ca = 3;
+  // The most it sends or receives; 0: no limit.
+  uint64 bytes_per_sec = 4;
 }
 
 // A piece of the byte stream `orbd::bundle` describes.
@@ -797,7 +801,7 @@ message MoveOrder {
 }
 
 message RestoreSource {
-  StoreKey store = 1;
+  StoreAccess store = 1;
   // JSON: `orbd_store::manifest::Ref`.
   string manifest = 2;
 }
@@ -1130,11 +1134,8 @@ message StoredOrb {
 message BackupStatus {
   // Why there are no backups now; empty when there are.
   string problem = 1;
-  // The orb being backed up, by its Amp id, and since when.
-  string orb = 2;
-  uint64 since_unix_ms = 3;
   // Records in the store that cannot be read, by name.
-  repeated string unreadable = 4;
+  repeated string unreadable = 2;
 }
 
 message OrbMove {
