@@ -66,8 +66,7 @@ impl Backups {
         for (record, sealed) in records {
             let r = self.open_record(&record, &sealed)?;
             let needs: Vec<String> = r
-                .disk()
-                .objects(&r.scope)
+                .objects()
                 .map(|(n, _)| n)
                 .filter(|n| names.contains(n))
                 .collect();
@@ -103,11 +102,20 @@ impl Backups {
             let last = super::last_record(orb, true, None);
             if let Some((row, sealed)) = db.call(last).await? {
                 let r = self.open_record(&row.name, &sealed)?;
-                let missing = self.missing(&r.scope, r.disk()).await?;
+                let missing = self.lacks(&r).await?;
                 self.mark_bad(db, orb, missing).await?;
             }
         }
         Ok(())
+    }
+
+    /// What the store lacks of the orb as it was, its memory too.
+    async fn lacks(&self, r: &super::Record) -> Result<Vec<String>> {
+        let mut missing = self.missing(&r.scope, r.disk()).await?;
+        if let Some(m) = &r.memory {
+            missing.extend(self.absent(&r.scope, &m.manifest, &m.packs).await?);
+        }
+        Ok(missing)
     }
 
     /// The scope that `agent` may read for the check `id`; None: `id` is not a check's.
@@ -144,7 +152,7 @@ impl Inner {
         let mut out = Checked {
             amp_orb_id: row.amp_orb_id,
             agent: agent.clone(),
-            damaged: b.missing(&r.scope, r.disk()).await.map_err(failed)?,
+            damaged: b.lacks(&r).await.map_err(failed)?,
             bytes: 0,
         };
         let away = || Status::unavailable(format!("{agent} is not connected"));

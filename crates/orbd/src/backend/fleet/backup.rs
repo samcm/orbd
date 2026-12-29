@@ -162,6 +162,7 @@ pub struct StoredDisk {
 #[serde(deny_unknown_fields)]
 pub struct StoredMemory {
     pub manifest: Ref,
+    pub packs: Vec<Pack>,
     /// [`StoreSupport::memory`] of the host that saved it: what one that restores it needs.
     pub needs: String,
 }
@@ -190,6 +191,14 @@ impl Record {
         // Orbs of all runtimes that can be stored have one.
         ensure!(r.disks.len() == 1, "an orb with {} disks", r.disks.len());
         Ok(r)
+    }
+
+    /// The names and sizes of all that the orb is made of as it was: its disk, and the memory it
+    /// slept with.
+    fn objects(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        let memory = self.memory.iter();
+        let memory = memory.flat_map(|m| objects(&self.scope, &m.manifest, &m.packs));
+        self.disk().objects(&self.scope).chain(memory)
     }
 
     pub fn disk(&self) -> &StoredDisk {
@@ -264,7 +273,8 @@ pub struct Found {
 /// An orb in the store, for a host that is to have a copy.
 pub struct Stored {
     pub record: Record,
-    /// The memory that belongs to it, if this coordinator has its key.
+    /// The memory that belongs to it, if this coordinator has its key and nothing of it is known to
+    /// be lost.
     pub memory: Option<StoredMemory>,
     key: Option<crypto::Key>,
     access: StoreAccess,
@@ -278,32 +288,6 @@ impl Stored {
             .disk()
             .used_bytes
             .saturating_add(if with_memory { memory } else { 0 })
-    }
-}
-
-/// The names of what a version is made of.
-struct Objects {
-    disk: HashSet<String>,
-    /// All of the memory's begin with it.
-    memory: Option<String>,
-}
-
-impl Objects {
-    fn of(r: &Record) -> Self {
-        let d = r.disk();
-        let packs = d.packs.iter().map(|p| p.name(&r.scope));
-        let memory = r.memory.as_ref().and_then(|m| {
-            let name = m.manifest.name(&r.scope);
-            name.rfind('/').map(|i| name[..=i].to_owned())
-        });
-        Self {
-            disk: packs.chain([d.manifest.name(&r.scope)]).collect(),
-            memory,
-        }
-    }
-
-    fn contain(&self, name: &str) -> bool {
-        self.disk.contains(name) || self.memory.as_ref().is_some_and(|m| name.starts_with(m))
     }
 }
 
@@ -392,7 +376,7 @@ struct Now {
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
     /// What agents may read for each trip under way.
-    trips: HashMap<MoveId, Arc<Objects>>,
+    trips: HashMap<MoveId, Arc<HashSet<String>>>,
 }
 
 pub struct Backups {
@@ -627,7 +611,7 @@ fn remember(c: &Connection, name: &str, seq: u64, r: &Record, sealed: &[u8]) -> 
     // Found while it was made.
     let bad = "UPDATE backups SET damaged_ms = b.found_ms FROM bad_objects b
          WHERE backups.name = ?1 AND b.name = ?2";
-    for (o, _) in r.disk().objects(&r.scope) {
+    for (o, _) in r.objects() {
         c.prepare_cached(bad)?.execute([name, &o])?;
     }
     Ok(())
@@ -1386,6 +1370,23 @@ impl Backups {
             .await?;
         let (name, sealed, memory) = found.context("the store's record of it is not known here")?;
         let record = self.open_record(&name, &sealed)?;
+        let of_memory: Vec<String> = match &record.memory {
+            Some(m) => objects(&record.scope, &m.manifest, &m.packs)
+                .map(|(n, _)| n)
+                .collect(),
+            None => Vec::new(),
+        };
+        let bad = db.call(move |c| {
+            let mut st = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
+            for n in of_memory {
+                if st.exists([n])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        // Without all of it, the orb boots from its disk.
+        let memory = if bad.await? { None } else { memory };
         let key = match memory {
             Some((task, sealed)) => {
                 let plain = crypto::open_record(self.master()?, &task, &sealed)?;
@@ -2043,12 +2044,13 @@ impl Inner {
             Some(n) => n,
             None => {
                 let r = b.stored(&self.db, orb, version).await?.record;
-                let n = Arc::new(Objects::of(&r));
+                let n: HashSet<String> = r.objects().map(|(n, _)| n).collect();
+                let n = Arc::new(n);
                 b.now().trips.insert(id, n.clone());
                 n
             }
         };
-        Ok(names.contain(name))
+        Ok(names.contains(name))
     }
 
     pub(super) async fn save_backup(
@@ -2134,9 +2136,10 @@ impl Inner {
         }
         let read = b.read_back(&t, &t.key, &manifest, r.complete).await?;
         let mut kept = None;
+        let mut memory_packs = Vec::new();
         if let Some(m) = &memory {
             let stored = m.stored.as_ref().expect("just set");
-            b.read_back(&t, &m.key, stored, true).await?;
+            memory_packs = b.read_back(&t, &m.key, stored, true).await?.packs;
             kept = Some((m.task.clone(), b.seal_memory(m).map_err(fine)?));
         }
         let at = self.location(agent);
@@ -2196,6 +2199,7 @@ impl Inner {
             disks: vec![disk],
             memory: memory.and_then(|m| m.stored).map(|manifest| StoredMemory {
                 manifest,
+                packs: memory_packs,
                 needs: t.memory_needs.clone(),
             }),
             orb: t.orb.clone(),
@@ -2531,19 +2535,17 @@ mod tests {
         assert_eq!(r.orb_version().0, "b2616a38d3907e8231c6d5d49d1473f1");
 
         // What a host that fetches it may read, and nothing else.
-        let o = Objects::of(&r);
+        let o: HashSet<String> = r.objects().map(|(n, _)| n).collect();
         let (disk, memory) = (r.disk(), r.memory.as_ref().unwrap());
-        assert!(o.contain(&disk.manifest.name(&r.scope)));
-        assert!(disk.packs.iter().all(|p| o.contain(&p.name(&r.scope))));
-        assert!(o.contain(&memory.manifest.name(&r.scope)));
-        for other in [
-            format!("data/{}/{}/{}", r.scope, "0".repeat(32), "0".repeat(32)),
-            disk.manifest.name("orb-of-another"),
-            memory.manifest.name("orb-of-another"),
-            "orbd.json".into(),
-        ] {
-            assert!(!o.contain(&other), "{other}");
+        let parts = [
+            (&disk.manifest, &disk.packs),
+            (&memory.manifest, &memory.packs),
+        ];
+        for (manifest, packs) in parts {
+            assert!(!packs.is_empty() && o.contains(&manifest.name(&r.scope)));
+            assert!(packs.iter().all(|p| o.contains(&p.name(&r.scope))));
         }
+        assert_eq!(o.len(), 2 + disk.packs.len() + memory.packs.len());
 
         let newer = text.replacen("\"version\": 1", "\"version\": 2, \"new\": true", 1);
         let e = Record::parse(newer.as_bytes()).err().unwrap().to_string();

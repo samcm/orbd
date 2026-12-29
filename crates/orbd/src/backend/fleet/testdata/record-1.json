@@ -94,6 +94,13 @@
       "bytes": 2048,
       "hash": "4545454545454545454545454545454545454545454545454545454545454545"
     },
+    "packs": [
+      {
+        "task": "44444444444444444444444444444444",
+        "id": "66666666666666666666666666666666",
+        "len": 8388608
+      }
+    ],
     "needs": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
   }
 }

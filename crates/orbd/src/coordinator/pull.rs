@@ -39,7 +39,7 @@ pub(super) struct Pulls {
     started: Instant,
     trips: HashMap<OrbId, Trip>,
     /// Hosts that could not fetch a version of an orb, and why.
-    failed: HashMap<OrbId, Vec<(Location, Instant, String, OrbVersion)>>,
+    failed: HashMap<OrbId, Vec<Failed>>,
 }
 
 impl Default for Pulls {
@@ -50,6 +50,14 @@ impl Default for Pulls {
             failed: HashMap::new(),
         }
     }
+}
+
+struct Failed {
+    at: Location,
+    when: Instant,
+    why: String,
+    version: OrbVersion,
+    memory: bool,
 }
 
 struct Trip {
@@ -183,12 +191,15 @@ impl Core {
         let all = backend.map(|b| b.move_hosts(&template.target));
         let all: Vec<_> = all.unwrap_or_default();
         self.pulls.failed.retain(|_, f| {
-            f.retain(|(_, at, ..)| at.elapsed() < AVOID);
+            f.retain(|f| f.when.elapsed() < AVOID);
             !f.is_empty()
         });
         let version = s.record.orb_version();
         let failed = self.pulls.failed.get(&orb.id).into_iter().flatten();
-        let failed: Vec<_> = failed.filter(|f| f.3 == version).collect();
+        // Its memory may be what was damaged, and not be asked for any more.
+        let failed: Vec<_> = failed
+            .filter(|f| f.version == version && (s.memory.is_some() || !f.memory))
+            .collect();
         let pool = self.home_pool(orb, &version).await?;
         let at_home = |h: &MoveHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
         let fits = |h: &MoveHost| {
@@ -198,7 +209,7 @@ impl Core {
         let there: Vec<_> = all
             .iter()
             .filter(|(at, h)| {
-                h.connected && !h.removed && fits(h) && !failed.iter().any(|(f, ..)| f == at)
+                h.connected && !h.removed && fits(h) && !failed.iter().any(|f| f.at == *at)
             })
             .filter(|(at, _)| match self.closed(at) {
                 Some(c) => {
@@ -249,9 +260,9 @@ impl Core {
             return Ok(Ok(None));
         }
         if there.is_empty()
-            && let Some((at, _, why, _)) = failed.last()
+            && let Some(f) = failed.last()
         {
-            let m = format!("{} could not fetch it: {why}", name(at));
+            let m = format!("{} could not fetch it: {}", name(&f.at), f.why);
             return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
         }
         if there.is_empty() {
@@ -349,7 +360,13 @@ impl Core {
         if let Some(why) = why {
             tracing::warn!(%orb, at = %name(&t.at), %why, "an agent could not fetch an orb from the store");
             let f = self.pulls.failed.entry(orb).or_default();
-            f.push((t.at, Instant::now(), why, t.version));
+            f.push(Failed {
+                at: t.at,
+                when: Instant::now(),
+                why,
+                version: t.version,
+                memory: t.memory,
+            });
         }
         let o = self
             .db
