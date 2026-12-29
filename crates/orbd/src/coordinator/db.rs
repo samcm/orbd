@@ -205,6 +205,8 @@ CREATE TABLE backups (
     checked_ms INTEGER,
     -- The agent that restored the orb from it, and so has seen all of it.
     restored_on TEXT,
+    -- The pool of the agent that stored it, if that is known: the orb wakes in it.
+    pool TEXT,
     -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
     orb_json TEXT NOT NULL
 );
@@ -229,6 +231,14 @@ CREATE TABLE copies (
     agent TEXT NOT NULL,
     version TEXT NOT NULL,
     PRIMARY KEY (orb_id, agent)
+);
+-- Orbs that hosts fetch from the store: who may read which version of what.
+CREATE TABLE trips (
+    orb_id TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    agent TEXT NOT NULL,
+    version TEXT NOT NULL,
+    memory INTEGER NOT NULL
 );
 -- The backups under way.
 CREATE TABLE backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);

@@ -1277,6 +1277,7 @@ mod tests {
         assert!(e.contains("c does not run orbs of this type now"), "{e}");
 
         let host = |connected, runs, moves: bool| MoveHost {
+            away: None,
             store: None,
             refused: String::new(),
             removed: false,

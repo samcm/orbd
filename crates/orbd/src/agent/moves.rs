@@ -158,9 +158,35 @@ fn start<F>(
 ) where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let Some((cancel, written, end)) = track(sh, id, bytes) else {
+        return;
+    };
+    let work = work(cancel, written);
+    sh.tasks.spawn(async move {
+        let _end = end;
+        work.await;
+    });
+}
+
+/// Dropped however the work ends, a panic included.
+pub(super) struct End(Arc<Shared>, MoveId, watch::Sender<bool>);
+impl Drop for End {
+    fn drop(&mut self) {
+        self.0.transfers.lock().remove(&self.1);
+        let _ = self.2.send(true);
+    }
+}
+
+/// Notes that `id` writes `bytes` from here on, until the last of what it returns is dropped;
+/// None if it does already.
+pub(super) fn track(
+    sh: &Arc<Shared>,
+    id: MoveId,
+    bytes: u64,
+) -> Option<(CancellationToken, Arc<AtomicU64>, End)> {
     let mut running = sh.transfers.lock();
     if running.contains_key(&id) {
-        return;
+        return None;
     }
     let (tx, done) = watch::channel(false);
     let cancel = sh.draining.child_token();
@@ -175,20 +201,7 @@ fn start<F>(
         },
     );
     drop(running);
-    // Dropped however the work ends, a panic included.
-    struct End(Arc<Shared>, MoveId, watch::Sender<bool>);
-    impl Drop for End {
-        fn drop(&mut self) {
-            self.0.transfers.lock().remove(&self.1);
-            let _ = self.2.send(true);
-        }
-    }
-    let end = End(sh.clone(), id, tx);
-    let work = work(cancel, written);
-    sh.tasks.spawn(async move {
-        let _end = end;
-        work.await;
-    });
+    Some((cancel, written, End(sh.clone(), id, tx)))
 }
 
 fn refuse<T>(code: FailureCode, message: impl Into<String>) -> Result<T, CommandFailure> {
@@ -198,14 +211,14 @@ fn refuse<T>(code: FailureCode, message: impl Into<String>) -> Result<T, Command
     })
 }
 
-fn failed(e: impl std::fmt::Display) -> CommandFailure {
+pub(super) fn failed(e: impl std::fmt::Display) -> CommandFailure {
     CommandFailure {
         code: FailureCode::BackendFailure,
         message: e.to_string(),
     }
 }
 
-fn runtime_failure(e: RuntimeError) -> CommandFailure {
+pub(super) fn runtime_failure(e: RuntimeError) -> CommandFailure {
     CommandFailure {
         code: match &e {
             RuntimeError::InsufficientDisk(_) => FailureCode::InsufficientDisk,
@@ -360,11 +373,11 @@ fn placing(sh: &Shared, id: MoveId) -> PathBuf {
     dir(sh, id).join("placing")
 }
 
-fn dir(sh: &Shared, id: MoveId) -> PathBuf {
+pub(super) fn dir(sh: &Shared, id: MoveId) -> PathBuf {
     sh.config.agent.state_dir.join("moves").join(id.to_string())
 }
 
-async fn remove_dir(path: PathBuf) -> std::io::Result<()> {
+pub(super) async fn remove_dir(path: PathBuf) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || orbd_vm::fsutil::remove(&path))
         .await
         .map_err(std::io::Error::other)?
@@ -910,7 +923,7 @@ fn mover(sh: &Shared, orb: &OrbDefinition) -> Result<Arc<dyn Runtime>, CommandFa
 
 /// Whether this agent would take `orb`, writing `bytes` and with `spare` bytes of room left
 /// to unpack and wake it: everything the coordinator cannot see. Its runtime, if so.
-async fn would_take(
+pub(super) async fn would_take(
     sh: &Shared,
     orb: &OrbDefinition,
     bytes: u64,

@@ -51,7 +51,7 @@ mod owner;
 
 pub use check::Checked;
 
-use super::{Inner, State};
+use super::{AgentSlot, Inner, State};
 use crate::config::coordinator::BackupConfig;
 use crate::coordinator::db::Db;
 use crate::coordinator::store;
@@ -261,6 +261,52 @@ pub struct Found {
     pub later_unreadable: bool,
 }
 
+/// An orb in the store, for a host that is to have a copy.
+pub struct Stored {
+    pub record: Record,
+    /// The memory that belongs to it, if this coordinator has its key.
+    pub memory: Option<StoredMemory>,
+    key: Option<crypto::Key>,
+    access: StoreAccess,
+}
+
+impl Stored {
+    /// How much the host has to write.
+    pub fn bytes(&self, with_memory: bool) -> u64 {
+        let memory = self.record.orb.spec.template.resources.memory_bytes;
+        self.record
+            .disk()
+            .used_bytes
+            .saturating_add(if with_memory { memory } else { 0 })
+    }
+}
+
+/// The names of what a version is made of.
+struct Objects {
+    disk: HashSet<String>,
+    /// All of the memory's begin with it.
+    memory: Option<String>,
+}
+
+impl Objects {
+    fn of(r: &Record) -> Self {
+        let d = r.disk();
+        let packs = d.packs.iter().map(|p| p.name(&r.scope));
+        let memory = r.memory.as_ref().and_then(|m| {
+            let name = m.manifest.name(&r.scope);
+            name.rfind('/').map(|i| name[..=i].to_owned())
+        });
+        Self {
+            disk: packs.chain([d.manifest.name(&r.scope)]).collect(),
+            memory,
+        }
+    }
+
+    fn contain(&self, name: &str) -> bool {
+        self.disk.contains(name) || self.memory.as_ref().is_some_and(|m| name.starts_with(m))
+    }
+}
+
 /// `orbd.json`, in the clear.
 #[derive(Serialize, Deserialize)]
 struct Note {
@@ -345,6 +391,8 @@ struct Now {
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
+    /// What agents may read for each trip under way.
+    trips: HashMap<MoveId, Arc<Objects>>,
 }
 
 pub struct Backups {
@@ -626,10 +674,19 @@ fn settle(
     at: &Location,
     generation: u64,
     version: OrbVersion,
+    pool: Option<PoolId>,
 ) -> Result<bool> {
     let is = resting_at(c, orb, at)?.is_some_and(|o| o.last_issued_generation == generation);
     if is {
         crate::coordinator::add_copy(c, orb, at, &version)?;
+        c.execute(
+            "UPDATE backups SET pool = ?3 WHERE orb_id = ?1 AND version = ?2",
+            params![
+                orb.to_string(),
+                version.0,
+                pool.as_ref().map(PoolId::as_str)
+            ],
+        )?;
         let backend_id = at.backend_id().clone();
         let to = Location::Stored {
             backend_id,
@@ -1308,6 +1365,42 @@ impl Backups {
         }))
     }
 
+    /// The orb as the version `v`. Not from the store: from what is known here of it.
+    async fn stored(&self, db: &Db, orb: OrbId, v: &OrbVersion) -> Result<Stored> {
+        let v = v.clone();
+        let found = db
+            .call(move |c| {
+                let sql = "SELECT b.name, b.sealed, m.task, m.sealed FROM backups b
+                           LEFT JOIN memories m ON m.backup = b.name
+                           WHERE b.orb_id = ?1 AND b.version = ?2 ORDER BY b.seq DESC LIMIT 1";
+                let get = |r: &rusqlite::Row| {
+                    let memory: Option<(String, Vec<u8>)> = match r.get(2)? {
+                        Some(task) => Some((task, r.get(3)?)),
+                        None => None,
+                    };
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, memory))
+                };
+                Ok(c.query_row(sql, params![orb.to_string(), v.0], get)
+                    .optional()?)
+            })
+            .await?;
+        let (name, sealed, memory) = found.context("the store's record of it is not known here")?;
+        let record = self.open_record(&name, &sealed)?;
+        let key = match memory {
+            Some((task, sealed)) => {
+                let plain = crypto::open_record(self.master()?, &task, &sealed)?;
+                Some(serde_json::from_slice::<Memory>(&plain)?.key)
+            }
+            None => None,
+        };
+        Ok(Stored {
+            memory: record.memory.clone().filter(|_| key.is_some()),
+            key,
+            access: self.access(&record.scope, &record.key, self.download),
+            record,
+        })
+    }
+
     /// Which of these objects are not in the store, or have another size.
     async fn missing(&self, scope: &str, d: &StoredDisk) -> Result<Vec<String>> {
         self.absent(scope, &d.manifest, &d.packs).await
@@ -1846,16 +1939,14 @@ impl Inner {
         let b = self.store_open()?;
         let no = |m: &str| Err(Status::permission_denied(format!("{}: {m}", r.name)));
         let signer = &b.remote.signer;
-        let reads = match b.checking(agent, &r.id) {
-            Some(scope) => Some(scope?),
+        let its = match b.checking(agent, &r.id) {
+            Some(scope) => Some(object(&r.name, &scope?).is_some()),
             // Tasks have no dashes in their ids, moves do.
-            None if r.id.contains('-') => {
-                Some(format!("orb-{}", self.restoring(agent, &r.id).await?))
-            }
+            None if r.id.contains('-') => Some(self.may_read(b, agent, &r.id, &r.name).await?),
             None => None,
         };
-        let signed = if let Some(scope) = reads {
-            if r.store.is_some() || object(&r.name, &scope).is_none() {
+        let signed = if let Some(its) = its {
+            if r.store.is_some() || !its {
                 return no("not part of the backup");
             }
             signer.get(&r.name).await
@@ -1897,6 +1988,67 @@ impl Inner {
                 .map(|(name, value)| pb::HttpHeader { name, value })
                 .collect(),
         })
+    }
+
+    /// Whether `agent`, by the restore or the trip `id`, may read the object `name`.
+    async fn may_read(
+        &self,
+        b: &Backups,
+        agent: &AgentId,
+        id: &str,
+        name: &str,
+    ) -> Result<bool, Status> {
+        match self.trip(agent, id).await? {
+            Some((id, orb, v)) => self.of_trip(b, id, orb, &v, name).await.map_err(fine),
+            None => {
+                let orb = self.restoring(agent, id).await?;
+                Ok(object(name, &format!("orb-{orb}")).is_some())
+            }
+        }
+    }
+
+    /// The trip `id` of `agent`, if there is one: which orb it fetches, and as which version.
+    async fn trip(
+        &self,
+        agent: &AgentId,
+        id: &str,
+    ) -> Result<Option<(MoveId, OrbId, OrbVersion)>, Status> {
+        let Ok(id) = MoveId::parse(id) else {
+            return Ok(None);
+        };
+        let a = agent.to_string();
+        let t = self
+            .db
+            .call(move |c| crate::coordinator::trip(c, id, &a))
+            .await
+            .map_err(fine)?;
+        if t.is_some() {
+            *self.store_open()?.now().restores.entry(id).or_default() += 1;
+        }
+        Ok(t.map(|(orb, v)| (id, orb, v)))
+    }
+
+    /// Whether the object `name` is of the version of the orb that a trip fetches: its disk, or
+    /// the memory it slept with.
+    async fn of_trip(
+        &self,
+        b: &Backups,
+        id: MoveId,
+        orb: OrbId,
+        version: &OrbVersion,
+        name: &str,
+    ) -> Result<bool> {
+        let known = b.now().trips.get(&id).cloned();
+        let names = match known {
+            Some(n) => n,
+            None => {
+                let r = b.stored(&self.db, orb, version).await?.record;
+                let n = Arc::new(Objects::of(&r));
+                b.now().trips.insert(id, n.clone());
+                n
+            }
+        };
+        Ok(names.contain(name))
     }
 
     pub(super) async fn save_backup(
@@ -1988,6 +2140,7 @@ impl Inner {
             kept = Some((m.task.clone(), b.seal_memory(m).map_err(fine)?));
         }
         let at = self.location(agent);
+        let pool = self.lock().agents.get(agent).and_then(AgentSlot::pool);
         if let Some((row, _)) = done {
             // Recorded in the store, but this process ended before it was here.
             let version = row.version.clone();
@@ -1998,7 +2151,7 @@ impl Inner {
                     if let Some((task, sealed)) = kept {
                         keep_memory(&tx, &task, &row.name, &sealed)?;
                     }
-                    let is = complete && settle(&tx, orb, &at, generation, row.version)?;
+                    let is = complete && settle(&tx, orb, &at, generation, row.version, pool)?;
                     tx.commit()?;
                     Ok(is)
                 })
@@ -2063,7 +2216,7 @@ impl Inner {
                         keep_memory(&tx, task, &name, sealed)?;
                     }
                     remember(&tx, &name, seq, &record, &sealed)?;
-                    let is = complete && settle(&tx, orb, &at, generation, v)?;
+                    let is = complete && settle(&tx, orb, &at, generation, v, pool)?;
                     tx.commit()?;
                     Ok(is)
                 })
@@ -2196,6 +2349,72 @@ impl Handle {
     pub fn is_ready(&self) -> bool {
         self.get().is_none_or(Backups::is_open)
     }
+    /// See [`Backups::stored`].
+    pub async fn stored(&self, orb: OrbId, v: &OrbVersion) -> Result<Stored> {
+        let b = self.get().context("no backup store is configured")?;
+        if b.master.get().is_none() {
+            let why = b.now().problem.clone().unwrap_or_default();
+            bail!("it is not open: {why}");
+        }
+        b.stored(&self.0.db, orb, v).await
+    }
+
+    /// What a host needs to fetch it; `orb` as it is now, and the room it needs to wake.
+    pub fn fetch(
+        &self,
+        id: MoveId,
+        s: &Stored,
+        memory: bool,
+        orb: &OrbRecord,
+        spare: u64,
+    ) -> Fetch {
+        let memory = match (&s.memory, &s.key) {
+            (Some(m), Some(k)) if memory => Some((m.manifest.clone(), k.clone())),
+            _ => None,
+        };
+        let checkpoint = match &orb.observation.state {
+            OrbState::Known {
+                state: StableOrbState::Sleeping { checkpoint },
+            } if memory.is_some() => Some(checkpoint.clone()),
+            _ => None,
+        };
+        let generation = orb.last_issued_generation;
+        Fetch {
+            id,
+            import: Import {
+                generation,
+                next_checkpoint: checkpoint
+                    .as_ref()
+                    .map_or(0, |c| c.generation)
+                    .max(generation)
+                    + 1,
+                bytes: s.bytes(memory.is_some()),
+                checkpoint,
+                spare,
+                from: "the store".into(),
+                restore: Some(Box::new(RestoreSource {
+                    store: s.access.clone(),
+                    manifest: s.record.disk().manifest.clone(),
+                    memory,
+                })),
+            },
+        }
+    }
+
+    /// How many objects the host of a trip has asked for.
+    pub fn progress(&self, id: MoveId) -> u64 {
+        self.get().map_or(0, |b| b.restore_progress(id))
+    }
+
+    /// The trip is over.
+    pub fn fetched(&self, id: MoveId) {
+        if let Some(b) = self.get() {
+            let mut now = b.now();
+            now.trips.remove(&id);
+            now.restores.remove(&id);
+        }
+    }
+
     /// Why each of `orbs` that has no current backup has none, and how all backups are.
     pub fn status(
         &self,
@@ -2302,6 +2521,21 @@ mod tests {
         let read: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_value(&r).unwrap(), read);
         assert_eq!(r.orb_version().0, "b2616a38d3907e8231c6d5d49d1473f1");
+
+        // What a host that fetches it may read, and nothing else.
+        let o = Objects::of(&r);
+        let (disk, memory) = (r.disk(), r.memory.as_ref().unwrap());
+        assert!(o.contain(&disk.manifest.name(&r.scope)));
+        assert!(disk.packs.iter().all(|p| o.contain(&p.name(&r.scope))));
+        assert!(o.contain(&memory.manifest.name(&r.scope)));
+        for other in [
+            format!("data/{}/{}/{}", r.scope, "0".repeat(32), "0".repeat(32)),
+            disk.manifest.name("orb-of-another"),
+            memory.manifest.name("orb-of-another"),
+            "orbd.json".into(),
+        ] {
+            assert!(!o.contain(&other), "{other}");
+        }
 
         let newer = text.replacen("\"version\": 1", "\"version\": 2, \"new\": true", 1);
         let e = Record::parse(newer.as_bytes()).err().unwrap().to_string();

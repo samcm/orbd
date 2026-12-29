@@ -8,12 +8,17 @@
 //! names the same and the files are as they were then, by their sizes and times. So whatever a
 //! host missed while it was away, or a crash left behind, never starts as something it is not.
 
+use super::moves::{dir, failed, remove_dir, runtime_failure, track, would_take};
 use super::{Shared, db, executor, maintenance};
-use crate::model::{OrbDefinition, OrbId, OrbState, StableOrbState};
-use anyhow::{Context, Result};
+use crate::model::{
+    CommandFailure, FailureCode, Fetch, OrbDefinition, OrbId, OrbState, StableOrbState, wire,
+};
+use anyhow::{Context, Result, ensure};
 use orbd_proto::control::v1 as pb;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// How long deleting a copy may take.
 const DELETE_BUDGET: Duration = Duration::from_secs(900);
@@ -23,7 +28,12 @@ pub(crate) struct Order {
     orb: OrbDefinition,
     generation: u64,
     keep: String,
+    /// To have a copy of `keep`, and what ends that.
+    fetch: Option<(Fetch, CancellationToken)>,
 }
+
+/// By orb: which version, and what ends it.
+pub(crate) type Fetching = Mutex<HashMap<OrbId, (String, CancellationToken)>>;
 
 /// The files a wake of the orb would read, as they are now: names, sizes and times of change.
 async fn stamp(sh: &Shared, orb: &OrbDefinition) -> Result<String> {
@@ -81,6 +91,10 @@ pub(super) async fn record(
 
 /// Tells the coordinator which copies are here: of `orb`, or all of them.
 pub(super) async fn report(sh: &Shared, orb: Option<OrbId>) -> Result<()> {
+    report_with(sh, orb, None).await
+}
+
+async fn report_with(sh: &Shared, orb: Option<OrbId>, not: Option<CommandFailure>) -> Result<()> {
     let copies = sh.db.call(move |c| db::copies(c, orb)).await?;
     let ev = pb::agent_event::Event::Copies(pb::Copies {
         orb_id: orb.map(|o| o.to_string()).unwrap_or_default(),
@@ -88,6 +102,7 @@ pub(super) async fn report(sh: &Shared, orb: Option<OrbId>) -> Result<()> {
             .into_iter()
             .map(|(orb_id, version)| pb::Copy { orb_id, version })
             .collect(),
+        failure: not.as_ref().map(Into::into),
     });
     sh.send_control_wait(pb::AgentEvent { event: Some(ev) })
         .await;
@@ -99,20 +114,43 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
         tracing::warn!("ignoring an order from an earlier coordinator");
         return Ok(());
     }
-    let orb = o.orb.as_ref().context("no orb");
-    let orb = match orb.and_then(|d| Ok(OrbDefinition::try_from(d)?)) {
+    let read = || {
+        let orb = OrbDefinition::try_from(o.orb.as_ref().context("no orb")?)?;
+        let fetch = o.fetch.as_ref().map(|f| wire::fetch(f, o.generation));
+        let fetch = fetch.transpose()?;
+        ensure!(
+            fetch.is_none() || !o.keep.is_empty(),
+            "a fetch of no version"
+        );
+        anyhow::Ok((orb, fetch))
+    };
+    let (orb, fetch) = match read() {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "ignoring a malformed order about a copy");
             return Ok(());
         }
     };
-    let (id, generation) = (orb.id, o.generation);
-    let keep = o.keep;
+    let (id, generation, keep) = (orb.id, o.generation, o.keep);
+    let fetch = {
+        let mut now = sh.fetching.lock().unwrap_or_else(|e| e.into_inner());
+        if fetch.is_some() && now.get(&id).is_some_and(|(v, _)| *v == keep) {
+            return Ok(()); // said again
+        }
+        if let Some((_, cancel)) = now.remove(&id) {
+            cancel.cancel();
+        }
+        fetch.map(|f| {
+            let cancel = sh.draining.child_token();
+            now.insert(id, (keep.clone(), cancel.clone()));
+            (f, cancel)
+        })
+    };
     let order = Box::new(Order {
         orb,
         generation,
         keep,
+        fetch,
     });
     executor::enqueue_work(sh, id, executor::Work::Copy(order));
     Ok(())
@@ -121,20 +159,162 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
 /// On the orb's actor: never beside one of its commands.
 pub(super) async fn run(sh: &Arc<Shared>, o: &Order) {
     let id = o.orb.id;
-    match give_up(sh, o).await {
-        Ok(true) => tracing::info!(orb = %id, "deleted this host's copy of an orb"),
-        Ok(false) => {
-            tracing::warn!(orb = %id, "told to delete a copy of an orb that this host used since, or that is the last version: kept")
+    let r = match &o.fetch {
+        Some((f, cancel)) => {
+            let r = have(sh, o, f, cancel).await;
+            let mut now = sh.fetching.lock().unwrap_or_else(|e| e.into_inner());
+            if !cancel.is_cancelled() {
+                now.remove(&id);
+            }
+            r
         }
-        // Told again.
-        Err(e) => {
-            tracing::warn!(orb = %id, error = %format!("{e:#}"), "deleting this host's copy of an orb");
-            return;
-        }
+        None => match give_up(sh, o).await {
+            Ok(true) => {
+                tracing::info!(orb = %id, "deleted this host's copy of an orb");
+                Ok(())
+            }
+            Ok(false) => {
+                tracing::warn!(orb = %id, "told to delete a copy of an orb that this host used since, or that is the last version: kept");
+                Ok(())
+            }
+            // Told again.
+            Err(e) => {
+                tracing::warn!(orb = %id, error = %format!("{e:#}"), "deleting this host's copy of an orb");
+                return;
+            }
+        },
+    };
+    if let Err(e) = &r {
+        tracing::warn!(orb = %id, error = %e.message, "fetching an orb from the store");
     }
-    if let Err(e) = report(sh, Some(id)).await {
+    if let Err(e) = report_with(sh, Some(id), r.err()).await {
         tracing::warn!(orb = %id, error = %format!("{e:#}"), "reading which copies are here");
     }
+}
+
+/// Sees to it that this host has a copy of the orb as `o.keep`.
+async fn have(
+    sh: &Arc<Shared>,
+    o: &Order,
+    f: &Fetch,
+    cancel: &CancellationToken,
+) -> Result<(), CommandFailure> {
+    let (orb, id) = (&o.orb, o.orb.id);
+    let there = sh.db.call(move |c| db::copies(c, Some(id))).await;
+    if there.map_err(failed)?.iter().any(|(_, v)| *v == o.keep) {
+        return Ok(());
+    }
+    if !give_up(sh, o).await.map_err(|e| failed(format!("{e:#}")))? {
+        return Err(failed("this agent used the orb since"));
+    }
+    let i = &f.import;
+    let rt = would_take(sh, orb, i.bytes, i.spare).await?;
+    let d = orb.clone();
+    sh.db
+        .call(move |c| db::begin_fetch(c, &d))
+        .await
+        .map_err(failed)?;
+    let r = fetch(sh, &rt, o, f, cancel).await;
+    if r.is_err() {
+        clear(sh, orb).await.map_err(|e| failed(format!("{e:#}")))?;
+    }
+    // Empty, or of no use.
+    let _ = remove_dir(dir(sh, f.id)).await;
+    super::remeasure(sh);
+    r
+}
+
+async fn fetch(
+    sh: &Arc<Shared>,
+    rt: &Arc<dyn crate::runtime::Runtime>,
+    o: &Order,
+    f: &Fetch,
+    cancel: &CancellationToken,
+) -> Result<(), CommandFailure> {
+    let (orb, i) = (&o.orb, &f.import);
+    let from = i.restore.as_ref().ok_or_else(|| failed("from nowhere"))?;
+    // The room to wake it is held with the rest while it arrives.
+    let bytes = i.bytes.saturating_add(i.spare);
+    let Some((_, written, _end)) = track(sh, f.id, bytes) else {
+        return Err(failed("it is being fetched"));
+    };
+    let dir = dir(sh, f.id);
+    let files = dir.join("files");
+    for d in [&sh.config.agent.state_dir.join("moves"), &dir] {
+        orbd_vm::fsutil::create_private_dir_durable(d).map_err(failed)?;
+    }
+    orbd_vm::fsutil::create_private_dir(&files).map_err(failed)?;
+    let started = Instant::now();
+    let cp = i.checkpoint.as_ref();
+    let header = super::backup::fetch(sh, rt, f.id, orb, i, from, &files, &written, cancel)
+        .await
+        .map_err(|e| failed(format!("{e:#}")))?;
+    crate::crash_point!("agent::copy::fetched");
+    rt.stage_import(orb, cp, header, &dir)
+        .await
+        .map_err(runtime_failure)?;
+    crate::crash_point!("agent::copy::staged");
+    if cancel.is_cancelled() {
+        return Err(CommandFailure {
+            code: FailureCode::Cancelled,
+            message: "cancelled".into(),
+        });
+    }
+    rt.publish_import(orb.id, &dir)
+        .await
+        .map_err(runtime_failure)?;
+    crate::crash_point!("agent::copy::published");
+    let (d, import, now) = (orb.clone(), i.clone(), crate::model::unix_ms_now());
+    sh.db
+        .call(move |c| db::put_fetched(c, &d, &import, now))
+        .await
+        .map_err(failed)?;
+    let version = o.keep.clone();
+    let stamp = stamp(sh, orb).await.map_err(|e| failed(format!("{e:#}")))?;
+    let (id, generation) = (orb.id, o.generation);
+    let is = sh
+        .db
+        .call(move |c| db::end_fetch(c, id, Some((generation, &db::Copy { version, stamp }))))
+        .await
+        .map_err(failed)?;
+    if !is {
+        return Err(failed("this agent used the orb since"));
+    }
+    crate::crash_point!("agent::copy::taken");
+    // Every chunk of it was checked against its hash as it was written.
+    tracing::info!(
+        orb = %id,
+        version = %o.keep,
+        mib = written.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        secs = started.elapsed().as_secs(),
+        memory = cp.is_some(),
+        "fetched an orb from the store; every chunk of it was checked"
+    );
+    Ok(())
+}
+
+/// Removes all that a fetch left of the orb.
+async fn clear(sh: &Arc<Shared>, orb: &OrbDefinition) -> Result<()> {
+    let id = orb.id;
+    let rt = executor::runtime_for(sh, orb).context("no such runtime here")?;
+    rt.discard_import(id, true).await?;
+    let until = Instant::now() + DELETE_BUDGET;
+    rt.delete(id, &maintenance::context(id, 0, until, until))
+        .await?;
+    // Last: it says what is to be removed.
+    sh.db.call(move |c| db::end_fetch(c, id, None)).await?;
+    Ok(())
+}
+
+/// At startup, before any order: nothing stays of what was being fetched. The coordinator says
+/// it again if it still wants it.
+pub(super) async fn recover(sh: &Arc<Shared>) -> Result<()> {
+    for orb in sh.db.call(|c| db::fetches(c)).await? {
+        if let Err(e) = clear(sh, &orb).await {
+            tracing::warn!(orb = %orb.id, error = %format!("{e:#}"), "removing part of a copy");
+        }
+    }
+    Ok(())
 }
 
 /// Deletes all this host has of the orb, unless it may be more than a copy.

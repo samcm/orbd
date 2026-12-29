@@ -676,14 +676,7 @@ pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireErr
             m.bytes = i.bytes;
             m.spare_bytes = i.spare;
             m.peer = i.from.clone();
-            m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
-                store: Some((&r.store).into()),
-                manifest: serde_json::to_string(&r.manifest).expect("serializes"),
-                memory: r.memory.as_ref().map_or_else(String::new, |(m, _)| {
-                    serde_json::to_string(m).expect("serializes")
-                }),
-                memory_key: r.memory.as_ref().map_or_else(Vec::new, |(_, k)| k.to_vec()),
-            });
+            m.restore = i.restore.as_ref().map(|r| source_pb(r));
         }
         MoveStep::Release { leftover } => {
             m.leftover = leftover.is_some();
@@ -752,6 +745,53 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
             },
         })
     }
+}
+
+fn source_pb(r: &RestoreSource) -> pb::RestoreSource {
+    let manifest = |m: &orbd_store::manifest::Ref| serde_json::to_string(m).expect("serializes");
+    pb::RestoreSource {
+        store: Some((&r.store).into()),
+        manifest: manifest(&r.manifest),
+        memory: r
+            .memory
+            .as_ref()
+            .map_or_else(String::new, |(m, _)| manifest(m)),
+        memory_key: r.memory.as_ref().map_or_else(Vec::new, |(_, k)| k.to_vec()),
+    }
+}
+
+impl From<&Fetch> for pb::Fetch {
+    fn from(f: &Fetch) -> Self {
+        let i = &f.import;
+        Self {
+            id: f.id.to_string(),
+            from: i.restore.as_ref().map(|r| source_pb(r)),
+            checkpoint_generation: i.checkpoint.as_ref().map(|c| c.generation),
+            next_checkpoint_generation: i.next_checkpoint,
+            bytes: i.bytes,
+            spare_bytes: i.spare,
+        }
+    }
+}
+
+/// `generation`: of the order it is in.
+pub fn fetch(f: &pb::Fetch, generation: u64) -> Result<Fetch, WireError> {
+    let from = f.from.as_ref();
+    let from = from.ok_or_else(|| WireError("a fetch from nowhere".into()))?;
+    Ok(Fetch {
+        id: move_id(&f.id)?,
+        import: Import {
+            generation,
+            checkpoint: f
+                .checkpoint_generation
+                .map(|generation| SleepCheckpointRef { generation }),
+            next_checkpoint: f.next_checkpoint_generation,
+            bytes: f.bytes,
+            spare: f.spare_bytes,
+            from: "the store".into(),
+            restore: Some(Box::new(restore_source(from)?)),
+        },
+    })
 }
 
 impl From<&StoreAccess> for pb::StoreAccess {

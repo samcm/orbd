@@ -1,0 +1,476 @@
+//! An orb in the store on its way to a host that starts it.
+//!
+//! A job that starts such an orb goes to a host that has a copy, if one has room
+//! ([`Core::room_at_a_copy`]). Else another host fetches one first, a *trip*, and the job waits
+//! for that in its queue. The trip is the orb's, not the job's: it goes on if the job gives up,
+//! and the next one finds the copy there. The orb stays in the store all the while. Only a
+//! start takes it out, so a trip can fail, or be forgotten, without harm.
+//!
+//! Which host: one that runs such orbs and has room, by the same rules as for a new orb. If the
+//! orb sleeps, only hosts that can restore its memory count, as long as one is there; one that
+//! went away a moment ago, as in a restart, is waited for. If there is none, any will do, and
+//! the orb boots from its disk.
+
+use super::core::{Core, Only, Refusal, Step, demand, plus, refuse};
+use super::moves::{RESEND, name};
+use super::store;
+use super::types::*;
+use crate::backend::MoveHost;
+use crate::backend::fleet::backup::{Handle, Stored};
+use crate::model::*;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// How long this process waits for the store to open, and for agents to connect, after its
+/// start.
+const SETTLE: Duration = Duration::from_secs(60);
+/// How long a host that could restore an orb's memory may be away before the orb goes without.
+const RESTART: Duration = Duration::from_secs(150);
+/// How long one that fetches an orb may be away before another does.
+const GONE: Duration = Duration::from_secs(30);
+/// How long a host that could not fetch an orb is not asked again.
+const AVOID: Duration = Duration::from_secs(600);
+/// How often a job that waits is told how far it is.
+const TELL: Duration = Duration::from_secs(10);
+
+pub(super) struct Pulls {
+    started: Instant,
+    trips: HashMap<OrbId, Trip>,
+    /// Hosts that could not fetch a version of an orb, and why.
+    failed: HashMap<OrbId, Vec<(Location, Instant, String, OrbVersion)>>,
+}
+
+impl Default for Pulls {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            trips: HashMap::new(),
+            failed: HashMap::new(),
+        }
+    }
+}
+
+struct Trip {
+    id: MoveId,
+    at: Location,
+    version: OrbVersion,
+    memory: bool,
+    /// What the orb will hold there once it runs.
+    needs: Resources,
+    ordered: Option<Instant>,
+    /// Since when the host is away.
+    away: Option<Instant>,
+    told: Option<Instant>,
+}
+
+/// What the trip `id` of `agent` is to fetch: of which orb, and which version.
+pub(crate) fn trip(c: &Connection, id: MoveId, agent: &str) -> Result<Option<(OrbId, OrbVersion)>> {
+    let sql = "SELECT orb_id, version FROM trips WHERE id = ?1 AND agent = ?2";
+    let row: Option<(String, String)> = c
+        .query_row(sql, params![id.to_string(), agent], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    row.map(|(o, v)| Ok((OrbId::parse(&o)?, OrbVersion(v))))
+        .transpose()
+}
+
+type Tried = std::result::Result<Step, Refusal>;
+
+impl Core {
+    /// `head`, a start, was refused for `r`. If its orb is in the store, a host is to fetch it;
+    /// gives `r` back, with why not, if none can.
+    pub(super) async fn pull(&mut self, head: &Req, orb: &OrbRecord, r: Refusal) -> Result<Tried> {
+        let lasting = matches!(
+            r.code,
+            FailureCode::BackendUnavailable
+                | FailureCode::InsufficientMemory
+                | FailureCode::InsufficientDisk
+                | FailureCode::QuotaExceeded
+                | FailureCode::UnsupportedCapability
+        );
+        let (Some(v), Some(store), true) = (orb.location.stored(), self.backups.clone(), lasting)
+        else {
+            return Ok(Err(r));
+        };
+        if self
+            .pulls
+            .trips
+            .get(&orb.id)
+            .is_some_and(|t| t.version == *v)
+        {
+            self.say_how_far(head, orb.id, &store);
+            return Ok(Ok(Step::Waiting));
+        }
+        let settling = self.pulls.started.elapsed() < SETTLE;
+        let s = match store.stored(orb.id, v).await {
+            Ok(s) => s,
+            Err(_) if settling => return Ok(Ok(Step::Waiting)),
+            Err(e) => return Ok(Err(also(r, &format!("{e:#}")))),
+        };
+        let (to, memory) = match self.place_stored(orb, &s, settling).await? {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(Ok(Step::Waiting)),
+            Err(no) => return Ok(Err(also(r, &no.message))),
+        };
+        let t = Trip {
+            id: MoveId::generate(),
+            at: to.clone(),
+            version: v.clone(),
+            memory,
+            needs: demand(&self.policy, &orb.spec.template),
+            ordered: None,
+            away: None,
+            told: None,
+        };
+        let (id, orb_id, agent, version) = (t.id, orb.id, name(&to), v.clone());
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO trips(orb_id, id, agent, version, memory)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![orb_id.to_string(), id.to_string(), agent, version.0, memory],
+                )?;
+                Ok(())
+            })
+            .await?;
+        crate::crash_point!("coordinator::pull::begun");
+        tracing::info!(orb = %orb.id, amp_orb_id = %head.amp_orb_id, to = %name(&to), memory, reason = %r.message, "an agent fetches an orb from the store");
+        metrics::counter!("orbd_pulls_total").increment(1);
+        let lost = match (memory, asleep(orb)) {
+            (false, true) => {
+                ". No agent is there that can restore its memory: it boots from its disk"
+            }
+            _ => "",
+        };
+        self.send_progress(
+            head.invocation_id,
+            format!("{} fetches the orb from the store{lost}", name(&to)),
+        );
+        self.pulls.trips.insert(orb.id, t);
+        self.order_trip(orb).await?;
+        Ok(Ok(Step::Waiting))
+    }
+
+    fn say_how_far(&mut self, head: &Req, orb: OrbId, store: &Handle) {
+        let Some(t) = self.pulls.trips.get_mut(&orb) else {
+            return;
+        };
+        if t.told.is_some_and(|t| t.elapsed() < TELL) {
+            return;
+        }
+        t.told = Some(Instant::now());
+        let far = store.progress(t.id);
+        let at = name(&t.at);
+        self.send_progress(
+            head.invocation_id,
+            format!("{at} fetches the orb from the store: {far} objects so far"),
+        );
+    }
+
+    /// The host that is to have the orb, and whether it can restore its memory. None: to be
+    /// asked again in a moment.
+    async fn place_stored(
+        &mut self,
+        orb: &OrbRecord,
+        s: &Stored,
+        settling: bool,
+    ) -> Result<std::result::Result<Option<(Location, bool)>, Refusal>> {
+        let template = &orb.spec.template;
+        let backend = self.backend_of(&orb.location);
+        let all = backend.map(|b| b.move_hosts(&template.target));
+        let all: Vec<_> = all.unwrap_or_default();
+        self.pulls.failed.retain(|_, f| {
+            f.retain(|(_, at, ..)| at.elapsed() < AVOID);
+            !f.is_empty()
+        });
+        let version = s.record.orb_version();
+        let failed = self.pulls.failed.get(&orb.id).into_iter().flatten();
+        let failed: Vec<_> = failed.filter(|f| f.3 == version).collect();
+        let pool = self.home_pool(orb, &version).await?;
+        let at_home = |h: &MoveHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
+        let fits = |h: &MoveHost| {
+            at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs)
+        };
+        let mut closed = Vec::new();
+        let there: Vec<_> = all
+            .iter()
+            .filter(|(at, h)| {
+                h.connected && !h.removed && fits(h) && !failed.iter().any(|(f, ..)| f == at)
+            })
+            .filter(|(at, _)| match self.closed(at) {
+                Some(c) => {
+                    closed.push(c.refusal(&name(at)));
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        let restores = |h: &MoveHost| match (&s.memory, &h.store) {
+            (Some(m), Some(h)) => m.needs == h.memory,
+            _ => false,
+        };
+        let able: Vec<Location> = there
+            .iter()
+            .filter(|(_, h)| restores(h))
+            .map(|(at, _)| at.clone())
+            .collect();
+        let memory = !able.is_empty();
+        if s.memory.is_some() && !memory {
+            let back_soon = all.iter().any(|(at, h)| {
+                !h.removed
+                    && self.closed(at).is_none()
+                    && fits(h)
+                    && restores(h)
+                    && h.away.is_some_and(|a| a < RESTART)
+            });
+            let unknown = all
+                .iter()
+                .any(|(_, h)| !h.removed && !h.connected && h.runs.is_none());
+            if back_soon || (settling && unknown) {
+                return Ok(Ok(None));
+            }
+        }
+        if there.is_empty() && settling {
+            return Ok(Ok(None));
+        }
+        if there.is_empty()
+            && let Some((at, _, why, _)) = failed.last()
+        {
+            let m = format!("{} could not fetch it: {why}", name(at));
+            return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+        }
+        if there.is_empty() {
+            let mut m = "no agent is there that can fetch it and run it".to_owned();
+            if let Some(p) = pool.filter(|p| !p.is_default()) {
+                m += &format!(", in the orb's pool {p}");
+            }
+            for c in closed {
+                m += &format!("; {c}");
+            }
+            return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+        }
+        let only = Only {
+            hosts: match memory {
+                true => able,
+                false => there.into_iter().map(|(at, _)| at.clone()).collect(),
+            },
+            disk_bytes: s.bytes(memory),
+        };
+        let offering = Offering {
+            id: orb.offering_id.clone(),
+            amp_endpoint: orb.identity.amp_endpoint.clone(),
+            backend_id: orb.location.backend_id().clone(),
+            pool: pool.unwrap_or_default(),
+            spec: template.clone(),
+            spill_to: Vec::new(),
+        };
+        let placed = self
+            .place_new(&offering, None, &mut Default::default(), &[], Some(&only))
+            .await?;
+        Ok(placed.map(|(c, ..)| Some((c.location, memory))))
+    }
+
+    /// Tells the host of the orb's trip to fetch it: at first, and until it says that it has it,
+    /// or cannot.
+    async fn order_trip(&mut self, orb: &OrbRecord) -> Result<()> {
+        let (Some(t), Some(store)) = (self.pulls.trips.get(&orb.id), self.backups.clone()) else {
+            return Ok(());
+        };
+        let (id, at, version, memory) = (t.id, t.at.clone(), t.version.clone(), t.memory);
+        // Not open yet, perhaps.
+        let Ok(s) = store.stored(orb.id, &version).await else {
+            return Ok(());
+        };
+        let spare = self.wake_headroom(orb);
+        let fetch = store.fetch(id, &s, memory, orb, spare);
+        let definition = self.definition(orb);
+        let Some(backend) = self.backend_of(&at) else {
+            return Ok(());
+        };
+        let generation = orb.last_issued_generation;
+        let sent = backend.copy_order(&at, &definition, generation, Some(&version), Some(&fetch));
+        if sent.is_ok()
+            && let Some(t) = self.pulls.trips.get_mut(&orb.id)
+        {
+            t.ordered = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// `at` said which copies it has; `failure`: why it does not have that of `only`.
+    pub(super) async fn trips_reported(
+        &mut self,
+        at: &Location,
+        only: Option<OrbId>,
+        copies: &[(OrbId, OrbVersion)],
+        failure: Option<CommandFailure>,
+    ) -> Result<()> {
+        let there = |(orb, t): (&OrbId, &Trip)| {
+            let has = copies.iter().any(|(o, v)| o == orb && *v == t.version);
+            (t.at == *at && has).then_some(*orb)
+        };
+        let done: Vec<OrbId> = self.pulls.trips.iter().filter_map(there).collect();
+        for orb in done {
+            self.pulls.failed.remove(&orb);
+            self.end_trip(orb, None).await?;
+        }
+        if let (Some(orb), Some(f)) = (only, failure)
+            && self.pulls.trips.get(&orb).is_some_and(|t| t.at == *at)
+        {
+            self.end_trip(orb, Some(f.message)).await?;
+        }
+        Ok(())
+    }
+
+    /// The trip is over, `why` it failed if it did. A host still at it gets no further leave to
+    /// read, and removes what it has.
+    async fn end_trip(&mut self, orb: OrbId, why: Option<String>) -> Result<()> {
+        let Some(t) = self.pulls.trips.remove(&orb) else {
+            return Ok(());
+        };
+        if let Some(s) = &self.backups {
+            s.fetched(t.id);
+        }
+        if let Some(why) = why {
+            tracing::warn!(%orb, at = %name(&t.at), %why, "an agent could not fetch an orb from the store");
+            let f = self.pulls.failed.entry(orb).or_default();
+            f.push((t.at, Instant::now(), why, t.version));
+        }
+        let o = self
+            .db
+            .call(move |c| {
+                c.execute("DELETE FROM trips WHERE orb_id = ?1", [orb.to_string()])?;
+                store::get_orb(c, orb)
+            })
+            .await?;
+        if let Some(o) = o {
+            self.evaluate_orb(&o).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recover_trips(&mut self) -> Result<()> {
+        type Row = (String, String, String, String, bool);
+        let rows = self
+            .db
+            .call(|c| {
+                let mut st = c.prepare("SELECT orb_id, id, agent, version, memory FROM trips")?;
+                let rows: Vec<Row> = st
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut out = Vec::new();
+                for (orb, id, agent, version, memory) in rows {
+                    if let Some(o) = store::get_orb(c, OrbId::parse(&orb)?)? {
+                        out.push((o, MoveId::parse(&id)?, agent, OrbVersion(version), memory));
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        for (orb, id, agent, version, memory) in rows {
+            let t = Trip {
+                id,
+                at: Location::Fleet {
+                    backend_id: orb.location.backend_id().clone(),
+                    agent_id: AgentId::new(agent),
+                },
+                version,
+                memory,
+                needs: demand(&self.policy, &orb.spec.template),
+                ordered: None,
+                away: None,
+                told: None,
+            };
+            self.pulls.trips.insert(orb.id, t);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn tick_trips(&mut self) -> Result<()> {
+        let settling = self.pulls.started.elapsed() < SETTLE;
+        let ids: Vec<OrbId> = self.pulls.trips.keys().copied().collect();
+        for id in ids {
+            let orb = self.db.call(move |c| store::get_orb(c, id)).await?;
+            let Some(t) = self.pulls.trips.get(&id) else {
+                continue;
+            };
+            // Deleted, or started from another copy.
+            let Some(orb) = orb.filter(|o| o.location.stored() == Some(&t.version)) else {
+                self.end_trip(id, None).await?;
+                continue;
+            };
+            let host = self.move_host(&t.at, &orb);
+            let Some(t) = self.pulls.trips.get_mut(&id) else {
+                continue;
+            };
+            if host.removed {
+                self.end_trip(id, Some("it was removed".into())).await?;
+            } else if !host.connected {
+                t.ordered = None;
+                let since = t.away.get_or_insert_with(Instant::now).elapsed();
+                if since > GONE && !settling {
+                    self.end_trip(id, Some("it went away".into())).await?;
+                }
+            } else {
+                t.away = None;
+                if t.ordered.is_none_or(|o| o.elapsed() > RESEND) {
+                    self.order_trip(&orb).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What orbs on their way to `at` will need there once they run.
+    pub(super) fn arriving(&self, at: &Location, but: Option<OrbId>) -> Resources {
+        let trips = self.pulls.trips.iter();
+        trips
+            .filter(|(orb, t)| t.at == *at && Some(**orb) != but)
+            .fold(Resources::default(), |sum, (_, t)| plus(sum, t.needs))
+    }
+}
+
+fn asleep(orb: &OrbRecord) -> bool {
+    matches!(
+        orb.observation.state,
+        OrbState::Known {
+            state: StableOrbState::Sleeping { .. }
+        }
+    )
+}
+
+fn also(mut r: Refusal, why: &str) -> Refusal {
+    r.message = format!("{}; from the store: {why}", r.message);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trip_is_of_one_agent() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE trips (orb_id TEXT, id TEXT, agent TEXT, version TEXT, memory INTEGER)",
+        )
+        .unwrap();
+        let (orb, id) = (OrbId::generate(), MoveId::generate());
+        c.execute(
+            "INSERT INTO trips VALUES (?1, ?2, 'a', 'v', 1)",
+            params![orb.to_string(), id.to_string()],
+        )
+        .unwrap();
+        let v = OrbVersion("v".into());
+        assert_eq!(trip(&c, id, "a").unwrap(), Some((orb, v)));
+        assert_eq!(trip(&c, id, "b").unwrap(), None);
+        assert_eq!(trip(&c, MoveId::generate(), "a").unwrap(), None);
+        c.execute("DELETE FROM trips", []).unwrap();
+        assert_eq!(trip(&c, id, "a").unwrap(), None);
+    }
+}

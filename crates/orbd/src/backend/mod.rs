@@ -244,6 +244,8 @@ pub enum BackendEvent {
         location: Location,
         only: Option<crate::model::OrbId>,
         copies: Vec<(crate::model::OrbId, crate::model::OrbVersion)>,
+        /// Why it could not fetch `only`.
+        failure: Option<crate::model::CommandFailure>,
     },
     /// Orb states observed outside any command (a VM that exited on its own). One that runs
     /// counts only with `asked_ms`: when its host was asked.
@@ -312,6 +314,8 @@ pub struct MoveHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
+    /// Since when it is not, if it was since this process started.
+    pub away: Option<std::time::Duration>,
     /// Whether it has the runtime asked about, as it said when it last connected; None if it
     /// has not since this process started.
     pub runs: Option<bool>,
@@ -432,14 +436,15 @@ pub trait ComputeBackend: Send + Sync {
     }
 
     /// Tells a host to delete what it has of `orb`, unless it took a command for it later than
-    /// `generation`, or has a copy of the version `keep`. It answers with
-    /// [`BackendEvent::Copies`].
-    fn drop_copy(
+    /// `generation`, or has a copy of the version `keep`; and to fetch that, if `fetch` is set.
+    /// It answers with [`BackendEvent::Copies`].
+    fn copy_order(
         &self,
         _location: &Location,
         _orb: &crate::model::OrbDefinition,
         _generation: u64,
         _keep: Option<&crate::model::OrbVersion>,
+        _fetch: Option<&crate::model::Fetch>,
     ) -> Result<(), BackendError> {
         Err(BackendError::Invalid("no copies of orbs here".into()))
     }

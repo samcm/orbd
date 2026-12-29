@@ -153,6 +153,7 @@ pub struct Core {
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     pub(super) copy_orders: super::stored::CopyOrders,
+    pub(super) pulls: super::pull::Pulls,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
     /// Of orbs that were not known here: the peer of the move that an agent has them in. It says
@@ -273,6 +274,7 @@ impl Core {
             moves: HashMap::new(),
             strays: HashMap::new(),
             copy_orders: HashMap::new(),
+            pulls: Default::default(),
             unknown_orbs: HashMap::new(),
             aside: HashMap::new(),
             listed: HashSet::new(),
@@ -316,6 +318,7 @@ impl Core {
             }
         }
         self.recover_moves().await?;
+        self.recover_trips().await?;
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
             self.evaluate(&ep, &orb).await;
         }
@@ -1075,6 +1078,15 @@ impl Core {
                 }
             }
         };
+        let planned = match (planned, &orb) {
+            (Err(r), Some(o)) if replaced.is_none() && head.action.starts() => {
+                match self.pull(head, o, r).await? {
+                    Ok(step) => return Ok(step),
+                    Err(r) => Err(r),
+                }
+            }
+            (p, _) => p,
+        };
         if replaced.is_some() {
             orb = None;
         }
@@ -1514,9 +1526,12 @@ impl Core {
             cand.location.backend_id().to_string(),
             cand.capacity_pool.clone(),
         );
-        self.db
+        let mut used = self
+            .db
             .call(move |c| store::pool_used(c, &b, &p, exclude))
-            .await
+            .await?;
+        used.held = plus(used.held, self.arriving(&cand.location, exclude));
+        Ok(used)
     }
 
     /// What a running orb of `spec` reserves on its host. Disk is headroom, not the disk
@@ -1630,7 +1645,7 @@ impl Core {
                 // The offering's own hosts first, then its spill_to offerings in order.
                 let mut seen = Seen::default();
                 let mut placed = self
-                    .place_new(offering, snap_key.as_ref(), &mut seen, avoid)
+                    .place_new(offering, snap_key.as_ref(), &mut seen, avoid, None)
                     .await?;
                 let mut spilled = false;
                 if let Err(first) = &placed {
@@ -1640,7 +1655,7 @@ impl Core {
                             continue;
                         };
                         match self
-                            .place_new(&target, snap_key.as_ref(), &mut seen, avoid)
+                            .place_new(&target, snap_key.as_ref(), &mut seen, avoid, None)
                             .await?
                         {
                             Ok(p) => {
@@ -1847,13 +1862,15 @@ impl Core {
 
     /// Places a new orb of `offering` on one of its backend's hosts (of the agents, one in
     /// the offering's pool): the chosen candidate, what the orb reserves there, and the spec
-    /// template it runs with. Notes in `seen` what kept hosts from taking it.
-    async fn place_new(
+    /// template it runs with. Notes in `seen` what kept hosts from taking it. `only`: for an orb
+    /// that is not new.
+    pub(super) async fn place_new(
         &self,
         offering: &Offering,
         snap_key: Option<&ProjectSnapshotKey>,
         seen: &mut Seen,
         avoid: &[Location],
+        only: Option<&Only>,
     ) -> Result<std::result::Result<(PlacementCandidate, Resources, SpecTemplate), Refusal>> {
         let Some(backend) = self.backends.get(&offering.backend_id).cloned() else {
             return Ok(Err(refuse(
@@ -1905,9 +1922,19 @@ impl Core {
             .collect();
         let available: Vec<PlacementCandidate> = cands
             .iter()
-            .filter(|c| c.availability == Availability::Available && able(c))
+            .filter(|c| {
+                c.availability == Availability::Available
+                    && able(c)
+                    && only.is_none_or(|o| o.hosts.contains(&c.location))
+            })
             .cloned()
             .collect();
+        if only.is_some() && available.is_empty() {
+            return Ok(Err(refuse(
+                FailureCode::BackendUnavailable,
+                "no host is there that can fetch it and run it",
+            )));
+        }
         if available.is_empty() {
             // Which pool these are in, and what they can run, is not known.
             let hosts = backend.move_hosts(&offering.spec.target);
@@ -1949,7 +1976,10 @@ impl Core {
             why.append(&mut unsure);
             return Ok(Err(refuse(FailureCode::BackendUnavailable, why.join("; "))));
         }
-        let demand = self.demand(&offering.spec);
+        let mut demand = self.demand(&offering.spec);
+        demand.disk_bytes = demand
+            .disk_bytes
+            .saturating_add(only.map_or(0, |o| o.disk_bytes));
         let mut fitting: Vec<Fit> = Vec::new();
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
         let mut kept_out = false;
@@ -1957,7 +1987,11 @@ impl Core {
             let used = self.pool_used(&cand, None).await?;
             let short = shortfalls(&cand, &used, demand);
             if short.is_empty() {
-                let room = self.wake_room(&backend, &cand, &used).await?;
+                let room = match only {
+                    // It is a wake itself.
+                    Some(_) => Resources::default(),
+                    None => self.wake_room(&backend, &cand, &used).await?,
+                };
                 let short = kept_shortfalls(&cand, &used, demand, room);
                 let leaves_wake_room = short.is_empty();
                 if !leaves_wake_room && self.policy.keeps_wake_room(&cand.location, cand.overflow) {
@@ -2447,7 +2481,11 @@ impl Core {
                 location,
                 only,
                 copies,
-            } => self.copies_reported(location, only, copies).await?,
+                failure,
+            } => {
+                self.copies_reported(location, only, copies, failure)
+                    .await?
+            }
             BackendEvent::OrbsObserved {
                 asked_ms,
                 location,
@@ -2727,6 +2765,7 @@ impl Core {
         // 4. Moves: repeat unanswered orders, give up what stalls.
         self.tick_moves().await;
         self.tick_copies().await?;
+        self.tick_trips().await?;
 
         // 5. Housekeeping and metrics.
         if self.ticks.is_multiple_of(600) {
@@ -3369,7 +3408,7 @@ fn same_host(a: &Location, b: &Location) -> bool {
 /// them would keep new orbs off their hosts for as long as they are kept.
 pub(super) const WAKE_ROOM_RECENT: Duration = Duration::from_secs(24 * 3600);
 
-fn plus(a: Resources, b: Resources) -> Resources {
+pub(super) fn plus(a: Resources, b: Resources) -> Resources {
     Resources {
         vcpus: a.vcpus.saturating_add(b.vcpus),
         memory_bytes: a.memory_bytes.saturating_add(b.memory_bytes),
@@ -3761,7 +3800,7 @@ pub(super) fn outside_pool(offering: &Offering, host: Option<PoolId>) -> Option<
 
 /// What placing a new orb found out about the hosts it tried.
 #[derive(Debug, Default)]
-struct Seen {
+pub(super) struct Seen {
     /// One holds the project snapshot the orb names, available or not, able to run it or
     /// not.
     holder: bool,
@@ -3776,6 +3815,12 @@ struct Seen {
     closed: bool,
     /// One is away, or can run it and is not closed: it may take the orb once it is back.
     may_come: bool,
+}
+
+/// Where an orb that is not new may go, and the room it needs there besides that to run.
+pub(super) struct Only {
+    pub hosts: Vec<Location>,
+    pub disk_bytes: u64,
 }
 
 /// What to report of a plan.

@@ -776,6 +776,8 @@ message Copies {
   // Unset: of all.
   string orb_id = 1;
   repeated Copy copies = 2;
+  // Of one orb: why it could not be fetched (CopyOrder.fetch).
+  optional CommandFailure failure = 3;
 }
 
 message Copy {
@@ -784,7 +786,7 @@ message Copy {
 }
 
 // The orb is in the store, runs elsewhere or was deleted: the agent is to delete what it has of
-// it. It does so only if it has taken no command for it later than `generation`, and what it has
+// it, and to fetch it if `fetch` is set. It does so only if it has taken no command for it later than `generation`, and what it has
 // is not a copy of `keep`. Answered with Copies, and safe to repeat.
 message CopyOrder {
   uint64 controller_epoch = 1;
@@ -792,6 +794,20 @@ message CopyOrder {
   uint64 generation = 3;
   // The version it is stored as now, if it is.
   string keep = 4;
+  // The agent is to have a copy of `keep`: where that is.
+  optional Fetch fetch = 5;
+}
+
+message Fetch {
+  // What SignObject knows it by.
+  string id = 1;
+  RestoreSource from = 2;
+  // The checkpoint whose memory comes along; unset: it is stopped here, and boots from its disk.
+  optional uint64 checkpoint_generation = 3;
+  uint64 next_checkpoint_generation = 4;
+  uint64 bytes = 5;
+  // Room needed besides, to wake it.
+  uint64 spare_bytes = 6;
 }
 
 // Orbs that ran when the agent stopped: may they run again? Repeated with every heartbeat

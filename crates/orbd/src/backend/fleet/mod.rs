@@ -823,6 +823,7 @@ impl Inner {
                         .iter()
                         .map(copy)
                         .collect::<Result<_, wire::WireError>>()?,
+                    failure: c.failure.as_ref().map(TryInto::try_into).transpose()?,
                 });
             }
             // Unsolicited: an orb the agent saw stop outside any command.
@@ -1163,6 +1164,10 @@ impl ComputeBackend for FleetBackend {
         Some(super::MoveHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
+            away: match (&slot.session, &slot.heartbeat) {
+                (None, Some((_, at))) => Some(at.elapsed()),
+                _ => None,
+            },
             runs: hello.map(|_| runtime.is_some()),
             store: runtime.and_then(store_host),
             refused: runtime
@@ -1205,12 +1210,13 @@ impl ComputeBackend for FleetBackend {
         )
     }
 
-    fn drop_copy(
+    fn copy_order(
         &self,
         location: &Location,
         orb: &crate::model::OrbDefinition,
         generation: u64,
         keep: Option<&crate::model::OrbVersion>,
+        fetch: Option<&crate::model::Fetch>,
     ) -> Result<(), BackendError> {
         let agent = self.inner.agent_of(location)?;
         let order = pb::CopyOrder {
@@ -1218,6 +1224,7 @@ impl ComputeBackend for FleetBackend {
             orb: Some(orb.try_into().map_err(to_bytes_err)?),
             generation,
             keep: keep.map(|v| v.0.clone()).unwrap_or_default(),
+            fetch: fetch.map(Into::into),
         };
         self.inner.send_to(
             &agent,

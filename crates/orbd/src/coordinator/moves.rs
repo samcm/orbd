@@ -2037,7 +2037,7 @@ impl Core {
         self.refuse_moving(head, &orb, why).await.map(Some)
     }
 
-    fn send_progress(&mut self, to: InvocationId, message: String) {
+    pub(super) fn send_progress(&mut self, to: InvocationId, message: String) {
         let progress = pb::DispatchProgress {
             operation_id: String::new(),
             phase: "moving".into(),

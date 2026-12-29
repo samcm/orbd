@@ -227,7 +227,10 @@ impl Inner {
             }
             return Ok(());
         }
-        let orb = self.restoring(agent, &r.id).await?;
+        let orb = match self.trip(agent, &r.id).await? {
+            Some((_, orb, _)) => orb,
+            None => self.restoring(agent, &r.id).await?,
+        };
         b.mark_bad(&self.db, orb, r.damaged)
             .await
             .map_err(super::fine)

@@ -14,7 +14,7 @@ use super::types::*;
 use crate::backend::PlacementCandidate;
 use crate::model::*;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -132,13 +132,41 @@ fn useless(c: &Connection) -> Result<Vec<Useless>> {
 }
 
 impl Core {
+    /// The pool that `orb`, stored as `v`, wakes in: that of its last agent, or of its type if
+    /// that is not known. None: any.
+    pub(super) async fn home_pool(
+        &self,
+        orb: &OrbRecord,
+        v: &OrbVersion,
+    ) -> Result<Option<PoolId>> {
+        let (id, version) = (orb.id, v.clone());
+        let was = self.db.call(move |c| {
+            let sql = "SELECT pool FROM backups WHERE orb_id = ?1 AND version = ?2";
+            let get = |r: &rusqlite::Row| r.get::<_, Option<String>>(0);
+            Ok(c.query_row(sql, params![id.to_string(), version.0], get)
+                .optional()?)
+        });
+        if let Some(p) = was.await?.flatten() {
+            return Ok(Some(PoolId::new(p)));
+        }
+        let offering = self.offerings.get(&orb.offering_id);
+        Ok(offering.map(|o| o.pool.clone()))
+    }
+
     pub(super) async fn copies_reported(
         &mut self,
         at: Location,
         only: Option<OrbId>,
         copies: Vec<(OrbId, OrbVersion)>,
+        failure: Option<CommandFailure>,
     ) -> Result<()> {
-        self.db.call(move |c| replace(c, &at, only, &copies)).await
+        let (l, v) = (at.clone(), copies.clone());
+        self.db.call(move |c| replace(c, &l, only, &v)).await?;
+        // Answered: the next one need not wait.
+        let agent = super::moves::name(&at);
+        self.copy_orders
+            .retain(|(o, a), _| *a != agent || only.is_some_and(|only| only != *o));
+        self.trips_reported(&at, only, &copies, failure).await
     }
 
     /// Where a copy of `orb` as `v` is.
@@ -165,7 +193,21 @@ impl Core {
         report: &mut PlacementReport,
     ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
         let mut no = None;
+        let pool = self.home_pool(orb, v).await?;
         for at in self.copies_of(orb, v).await? {
+            let its = self.move_host(&at, orb).pool;
+            if let (Some(its), Some(pool)) = (&its, &pool)
+                && its != pool
+            {
+                no.get_or_insert(refuse(
+                    FailureCode::BackendUnavailable,
+                    format!(
+                        "{} has a copy, but is in pool {its}, and the orb in {pool}",
+                        super::moves::name(&at)
+                    ),
+                ));
+                continue;
+            }
             match self.room_at(orb, &at, starts, report).await? {
                 Ok(c) => return Ok(Ok(c)),
                 Err(r) => no = Some(r),
@@ -198,7 +240,7 @@ impl Core {
             let (definition, generation) = (self.definition(&orb), orb.last_issued_generation);
             // One that is away is told when it is back.
             if backend
-                .drop_copy(&at, &definition, generation, keep.as_ref())
+                .copy_order(&at, &definition, generation, keep.as_ref(), None)
                 .is_ok()
             {
                 self.copy_orders.insert(key, Instant::now());

@@ -83,6 +83,14 @@ pub struct Import {
     pub restore: Option<Box<RestoreSource>>,
 }
 
+/// An orb that a host is to have a copy of, from the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub id: MoveId,
+    /// With [`Import::restore`].
+    pub import: Import,
+}
+
 /// What an agent needs for one transfer to or from the store, besides leave
 /// (`agent::objects`).
 #[derive(Clone, PartialEq, Eq)]

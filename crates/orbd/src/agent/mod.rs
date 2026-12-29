@@ -135,6 +135,8 @@ pub(crate) struct Shared {
     pub images: Option<crate::image::ImageStore>,
     /// Orbs being sent to or fetched from other agents.
     pub transfers: moves::Transfers,
+    /// Copies being fetched.
+    pub fetching: copies::Fetching,
     /// Signalled after an orb was deleted: its base may now be unused.
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
@@ -742,6 +744,7 @@ pub async fn run(
         tasks: TaskTracker::new(),
         images: image_store,
         transfers: Default::default(),
+        fetching: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
     });
@@ -753,6 +756,7 @@ pub async fn run(
 
     empty_trash(shared.config.agent.state_dir.join("trash"));
     moves::recover(&shared).await?;
+    copies::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));

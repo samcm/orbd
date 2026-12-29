@@ -19,6 +19,7 @@ mod found;
 mod logs;
 mod moves;
 pub mod orbs;
+mod pull;
 pub(crate) mod removal;
 mod restore;
 mod service;
@@ -29,6 +30,7 @@ mod types;
 mod wake;
 
 pub(crate) use moves::holding_move;
+pub(crate) use pull::trip;
 pub(crate) use restore::restoring;
 pub(crate) use stored::{add_copy, holders};
 

@@ -108,6 +108,9 @@ const SCHEMA: &str = "CREATE TABLE meta (
             orb_id TEXT PRIMARY KEY,
             version TEXT NOT NULL,
             stamp TEXT NOT NULL);
+         CREATE TABLE fetches (
+            orb_id TEXT PRIMARY KEY,
+            orb_json TEXT NOT NULL);
          CREATE TABLE imported_orbs (
             orb_id TEXT PRIMARY KEY,
             orb_json TEXT NOT NULL,
@@ -603,6 +606,14 @@ pub fn record_copy(
     copy: &Copy,
 ) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
+    let is = put_copy(&tx, orb, generation, copy)?;
+    if is {
+        tx.commit()?;
+    }
+    Ok(is)
+}
+
+fn put_copy(tx: &Connection, orb: OrbId, generation: u64, copy: &Copy) -> rusqlite::Result<bool> {
     let at_rest = |r: &OrbRow| {
         r.created
             && r.highest_generation == generation
@@ -614,15 +625,66 @@ pub fn record_copy(
             )
     };
     tx.execute("DELETE FROM copies WHERE orb_id = ?1", [orb.to_string()])?;
-    if !get_orb_claimed(&tx, orb)?.is_some_and(|(r, claimed)| !claimed && at_rest(&r)) {
+    if !get_orb_claimed(tx, orb)?.is_some_and(|(r, claimed)| !claimed && at_rest(&r)) {
         return Ok(false);
     }
     tx.execute(
         "INSERT INTO copies(orb_id, version, stamp) VALUES (?1, ?2, ?3)",
         params![orb.to_string(), copy.version, copy.stamp],
     )?;
-    tx.commit()?;
     Ok(true)
+}
+
+/// From here to [`end_fetch`] whatever is here of the orb is part of a copy, and of no use.
+pub fn begin_fetch(conn: &Connection, orb: &OrbDefinition) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO fetches(orb_id, orb_json) VALUES (?1, ?2)",
+        params![orb.id.to_string(), json(orb)],
+    )?;
+    Ok(())
+}
+
+/// Those not ended: the agent stopped meanwhile.
+pub fn fetches(conn: &Connection) -> rusqlite::Result<Vec<OrbDefinition>> {
+    let mut st = conn.prepare("SELECT orb_json FROM fetches")?;
+    st.query_map([], |r| from_json(&r.get::<_, String>(0)?))?
+        .collect()
+}
+
+/// The fetched files are in place: the orb is at rest here, as far as this agent knows.
+pub fn put_fetched(
+    conn: &mut Connection,
+    orb: &OrbDefinition,
+    import: &Import,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    put_import(&tx, orb, import, now)?;
+    tx.commit()
+}
+
+/// They are a copy, all of it; or (None) nothing of them is left.
+pub fn end_fetch(
+    conn: &mut Connection,
+    orb: OrbId,
+    copy: Option<(u64, &Copy)>,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM fetches WHERE orb_id = ?1", [orb.to_string()])?;
+    let is = match copy {
+        Some((generation, copy)) => put_copy(&tx, orb, generation, copy)?,
+        None => {
+            tx.execute("DELETE FROM copies WHERE orb_id = ?1", [orb.to_string()])?;
+            if get_orb(&tx, orb)?.is_some() {
+                set_last_state(&tx, orb, &OrbState::known(StableOrbState::Deleted))?;
+            }
+            true
+        }
+    };
+    if is {
+        tx.commit()?;
+    }
+    Ok(is)
 }
 
 /// The versions this host has copies of: of `orb`, or of all.
@@ -831,6 +893,7 @@ const CLAIMED_ORBS: &str = "SELECT orb_id, highest_generation, created, last_sta
             SELECT 1 FROM moves m WHERE m.orb_id = o.orb_id
                 AND m.state IN ('fenced', 'receiving', 'failed', 'staged'))
         OR EXISTS (SELECT 1 FROM copies p WHERE p.orb_id = o.orb_id)
+        OR EXISTS (SELECT 1 FROM fetches f WHERE f.orb_id = o.orb_id)
      FROM orbs o";
 
 fn claimed_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(OrbRow, bool)> {
@@ -1336,6 +1399,18 @@ pub fn activate_import(
     import: &Import,
     now: u64,
 ) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    put_import(&tx, orb, import, now)?;
+    advance_move(&tx, id, MoveState::Staged, MoveState::Active)?;
+    tx.commit()
+}
+
+fn put_import(
+    tx: &Connection,
+    orb: &OrbDefinition,
+    import: &Import,
+    now: u64,
+) -> rusqlite::Result<()> {
     let state = OrbState::known(match &import.checkpoint {
         Some(checkpoint) => StableOrbState::Sleeping {
             checkpoint: checkpoint.clone(),
@@ -1344,7 +1419,6 @@ pub fn activate_import(
             reason: "moved here from another agent".into(),
         },
     });
-    let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO orbs(orb_id, highest_generation, created, last_state_json,
             next_checkpoint_generation) VALUES (?1, ?2, 1, ?3, ?4)
@@ -1366,8 +1440,7 @@ pub fn activate_import(
             at_unix_ms = excluded.at_unix_ms",
         params![orb.id.to_string(), json(orb), now as i64],
     )?;
-    advance_move(&tx, id, MoveState::Staged, MoveState::Active)?;
-    tx.commit()
+    Ok(())
 }
 
 /// The checkpoint generation the orb's next save gets.
