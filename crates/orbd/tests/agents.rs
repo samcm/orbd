@@ -1348,6 +1348,31 @@ fn a_join_token_can_be_had_while_the_coordinator_starts() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
 }
 
+/// Removing an agent says so. What it had is lost, and is not called running any more.
+#[test]
+fn orbs_of_an_agent_removed_by_force_are_lost() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_agent("agent-a");
+    c.wait_connected(0);
+    let j = c.admin(&["agent", "remove", "agent-a", "--force"]);
+    assert_ok(&j, "remove");
+    assert_eq!(j.stdout, "agent-a is removed");
+    assert!(
+        j.stderr.contains("amp-1: lost with this agent (running"),
+        "{}",
+        j.stderr
+    );
+    assert!(!j.stderr.contains("start that first"), "{}", j.stderr);
+    assert_eq!(c.orb_rows()[0].1, "lost");
+    let status = c.admin(&["status"]).stdout;
+    let counted = "1 orbs: 0 running, 0 asleep, 1 lost with a removed agent";
+    assert!(status.contains(counted), "{status}");
+    let show = c.admin(&["orb", "show", "amp-1"]).stdout;
+    assert!(show.contains("start a new one"), "{show}");
+}
+
 /// `orbd status` names a provider whose token Amp rejects, until it takes one.
 #[test]
 fn status_names_a_provider_whose_token_amp_rejects() {

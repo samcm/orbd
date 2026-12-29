@@ -932,7 +932,7 @@ message OrbInfo {
   // Empty for orbs outside the agent fleet (see backend_id).
   string agent_id = 3;
   // running, asleep, stopped, uncreated, deleting (a delete was started and has not
-  // finished), or faulted (<last known state>).
+  // finished), lost (its agent was removed), or faulted (<last known state>).
   string state = 4;
   // When the coordinator last learned the state (for an asleep orb, when it went to
   // sleep). An agent restart that restores a running orb renews it.

@@ -623,6 +623,8 @@ pub struct OrbCounts {
     pub stopped: u32,
     pub deleting: u32,
     pub faulted: u32,
+    /// Their agent was removed.
+    pub lost: u32,
     pub other: u32,
 }
 
@@ -1138,6 +1140,7 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
     for o in orbs {
         c.total += 1;
         match o.state.as_str() {
+            "lost" => c.lost += 1,
             _ if o.faulted => c.faulted += 1,
             "running" => c.running += 1,
             "asleep" => c.asleep += 1,
@@ -1324,13 +1327,14 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         }
     };
     out.push_str(&format!(
-        "\n{} orbs: {} running, {} asleep{}{}{}{}\n",
+        "\n{} orbs: {} running, {} asleep{}{}{}{}{}\n",
         c.total,
         c.running,
         c.asleep,
         extra(c.stopped, "stopped"),
         extra(c.deleting, "deleting"),
         extra(c.faulted, "faulted"),
+        extra(c.lost, "lost with a removed agent"),
         extra(c.other, "other"),
     ));
     if problems.is_empty() {

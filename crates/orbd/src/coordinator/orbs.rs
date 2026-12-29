@@ -20,7 +20,7 @@ use crate::model::{
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::dispatch_event::Event;
 use orbd_proto::control::v1::orbs_server::Orbs;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -70,6 +70,8 @@ struct Snapshot {
     failed_deletes: HashMap<OrbId, DeleteLeft>,
     /// Where orbs being moved are going.
     moving_to: HashMap<OrbId, String>,
+    /// What only an agent that was removed has.
+    lost: HashSet<OrbId>,
 }
 
 #[tonic::async_trait]
@@ -432,6 +434,10 @@ impl OrbsService {
     /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
     async fn snapshot(&self, orbs: &[Live], commands: u32) -> Result<Snapshot, Status> {
         let ids: Vec<(OrbId, bool)> = orbs.iter().map(|(o, _, tomb)| (o.id, *tomb)).collect();
+        let used = orbs
+            .iter()
+            .filter(|(o, _, tomb)| !tomb && !store::never_started(o));
+        let used: Vec<_> = used.map(|(o, ..)| (o.id, o.location.clone())).collect();
         let backends: Vec<String> = self.backends.keys().map(|b| b.to_string()).collect();
         self.db
             .call(move |c| {
@@ -450,7 +456,14 @@ impl OrbsService {
                     let cmds = store::orb_commands(c, id, commands)?;
                     activity.insert(id, (cmds, store::last_active(c, id)?));
                 }
+                let mut lost = HashSet::new();
+                for (id, at) in used {
+                    if crate::backend::fleet::is_removed(c, &at)? {
+                        lost.insert(id);
+                    }
+                }
                 Ok(Snapshot {
+                    lost,
                     activity,
                     requests: store::all_requests(c)?,
                     pools,
@@ -605,6 +618,8 @@ impl OrbsService {
                 agent_id,
                 state: if *tombstoned {
                     "deleting".into()
+                } else if snap.lost.contains(&orb.id) {
+                    "lost".into()
                 } else {
                     state_label(state)
                 },

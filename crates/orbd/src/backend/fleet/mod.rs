@@ -450,7 +450,8 @@ impl Inner {
     /// Revokes `agent` (durably first) and ends its live session.
     async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
-        let can = self.all_abilities(agent).await;
+        let mut can = self.all_abilities(agent).await;
+        can.forced = force;
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -578,6 +579,7 @@ impl Inner {
             .map(|h| h.runtimes.as_slice())
             .unwrap_or_default();
         Abilities {
+            forced: false,
             said: Vec::new(),
             unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),
