@@ -170,6 +170,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
 
     let offerings_arc = Arc::new(offerings.clone());
     let policy = core::Policy {
+        wake_room_orbs: config.wake_room_orbs,
         running_orb_disk_headroom: config.running_orb_disk_headroom_gib.saturating_mul(GIB),
         idle_orb_ttl: (config.idle_orb_ttl_days > 0).then(|| {
             std::time::Duration::from_secs(config.idle_orb_ttl_days.saturating_mul(86_400))
@@ -178,6 +179,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     tracing::info!(
         running_orb_disk_headroom_gib = config.running_orb_disk_headroom_gib,
         idle_orb_ttl_days = config.idle_orb_ttl_days,
+        wake_room_orbs = config.wake_room_orbs,
         "placement policy"
     );
     if config.boat.is_some() && !(1..14).contains(&config.idle_orb_ttl_days) {
@@ -223,6 +225,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         db: db_for_admin,
         backends: backends_for_admin,
         policy,
+        offerings: offerings_arc.clone(),
         threads,
         moves,
     });
