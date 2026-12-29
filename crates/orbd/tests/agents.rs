@@ -1406,30 +1406,38 @@ fn orbs_of_an_agent_removed_by_force_are_lost() {
     );
 }
 
-/// `orbd status` names a provider whose token Amp rejects, until it takes one.
-#[test]
-fn status_names_a_provider_whose_token_amp_rejects() {
+/// A provider whose `amp` is this shell script, with one agent.
+fn with_amp(script: &str) -> Cluster {
     use std::os::unix::fs::PermissionsExt;
     let mut c = Cluster::new(&["agent-a"], 1);
     c.serve_orb_types("");
     let amp = c.root().join("amp");
-    // As the real one does.
-    let script = "#!/bin/sh\ncase \"$*\" in *--version*) echo 1; exit;; esac\n\
-                  [ \"$AMP_ORB_PROVIDER_TOKEN\" = good ] && exec sleep 1000\n\
-                  echo 'Error: Amp rejected the orb provider token' >&2\nexit 1\n";
-    std::fs::write(&amp, script).unwrap();
+    let head = "#!/bin/sh\ncase \"$*\" in *--version*) echo 1; exit;; esac\ncd \"${0%/*}\"\n";
+    std::fs::write(&amp, format!("{head}{script}")).unwrap();
     std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let config = c.coordinator_config();
     let yaml = std::fs::read_to_string(&config).unwrap();
     let yaml = yaml.replace("/nonexistent/amp", &amp.display().to_string());
     std::fs::write(&config, yaml).unwrap();
     c.start_all();
-    let said = |c: &Cluster| c.admin(&["status", "--check"]);
-    let rejected = "stopped: Error: Amp rejected the orb provider token";
+    c
+}
+
+/// `orbd status` names a provider whose token Amp rejects, until it takes one.
+#[test]
+fn status_names_a_provider_whose_token_amp_rejects() {
+    // As the real one does, and more in it than an operator should see.
+    let c = with_amp(
+        "[ \"$AMP_ORB_PROVIDER_TOKEN\" = good ] && exec sleep 1000\n\
+         printf '\\033[31mError: Amp rejected the orb provider token\\033[0m %s\\n' \
+         \"$AMP_ORB_PROVIDER_TOKEN\" >&2\nexit 1\n",
+    );
+    let said = || c.admin(&["status", "--check"]);
+    let rejected = "stopped: Error: Amp rejected the orb provider token [token redacted] (";
     wait_until(Duration::from_secs(20), "it is named", || {
-        said(&c).stdout.contains(rejected)
+        said().stdout.contains(rejected)
     });
-    let j = said(&c);
+    let j = said();
     assert_eq!(j.code, 6, "{}", j.stdout);
     let file = c.root().join("homelab-token");
     assert!(
@@ -1439,6 +1447,30 @@ fn status_names_a_provider_whose_token_amp_rejects() {
     );
     std::fs::write(&file, "good\n").unwrap();
     wait_until(Duration::from_secs(60), "no longer", || {
-        !said(&c).stdout.contains("no jobs from Amp")
+        !said().stdout.contains("no jobs from Amp")
+    });
+}
+
+/// A provider that ends once, without an error, is only started again. One that goes on so is
+/// named.
+#[test]
+fn status_names_a_provider_that_keeps_exiting_not_one_that_did_once() {
+    let c = with_amp(
+        "echo run >> runs\necho 'unrelated' >&2\nsleep 1\n\
+         [ $(wc -l < runs) -gt 1 ] && exec sleep 1000\nexit 0\n",
+    );
+    let runs = || std::fs::read_to_string(c.root().join("runs")).unwrap_or_default();
+    let named = || c.admin(&["status"]).stdout.contains("no jobs from Amp");
+    wait_until(Duration::from_secs(20), "a second one", || {
+        assert!(!named());
+        runs().lines().count() == 2
+    });
+    assert!(!named());
+
+    let c = with_amp("echo 'unrelated' >&2\nexit 0\n");
+    wait_until(Duration::from_secs(20), "it is named", || {
+        let status = c.admin(&["status"]).stdout;
+        assert!(!status.contains("unrelated"), "{status}");
+        status.contains("stopped: it keeps exiting, without an error")
     });
 }

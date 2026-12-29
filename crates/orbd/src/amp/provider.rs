@@ -609,6 +609,42 @@ fn forward_lines(
     })
 }
 
+/// A line of the child's as an operator may see it: without the token, terminal escapes and
+/// control characters, and not longer than a message should be.
+fn quotable(line: &str, token: &SecretString) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let kind = match c {
+            '\u{1b}' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            _ => {
+                out.extend(Some(c).filter(|c| !c.is_control()));
+                continue;
+            }
+        };
+        match kind {
+            // CSI: up to its final byte.
+            Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+            // OSC (titles, links): up to BEL or ST.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{1b}' {
+                        chars.next_if_eq(&'\\');
+                    }
+                    if matches!(c, '\u{7}' | '\u{1b}' | '\u{9c}') {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let out = out.replace(token.expose_secret(), "[token redacted]");
+    out.trim().chars().take(300).collect()
+}
+
 fn signal_group(child: &Child, sig: nix::sys::signal::Signal) {
     if let Some(pid) = child.id() {
         let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid as i32), sig);
@@ -617,6 +653,8 @@ fn signal_group(child: &Child, sig: nix::sys::signal::Signal) {
 
 enum Exit {
     Shutdown,
+    /// It ended by itself, without an error.
+    Clean,
     /// Restarting onto an updated CLI.
     Update,
 }
@@ -657,7 +695,6 @@ async fn run_once(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {}", active.path.display()))?;
-    drop(token);
     tracing::info!(offering = %spec.offering, pid = ?child.id(), cli = %active.path.display(), "amp provider started");
     metrics::gauge!("orbd_provider_up", "offering" => spec.offering.clone()).set(1.0);
     if let Some(o) = child.stdout.take() {
@@ -688,9 +725,14 @@ async fn run_once(
             status = child.wait() => {
                 // A job it left running may hold its output open.
                 let said = tokio::time::timeout(Duration::from_secs(1), async { said?.await.ok()? });
-                break Err(match said.await.ok().flatten() {
-                    Some(line) => anyhow!("{line} ({})", status?),
-                    None => anyhow!("amp provider exited: {}", status?),
+                let status = status?;
+                if status.success() {
+                    break Ok(Exit::Clean);
+                }
+                let said = said.await.ok().flatten().map(|l| quotable(&l, &token));
+                break Err(match said.filter(|l| !l.is_empty()) {
+                    Some(line) => anyhow!("{line} ({status})"),
+                    None => anyhow!("amp provider exited: {status}"),
                 });
             }
             _ = &mut up, if !is_up => {
@@ -727,26 +769,40 @@ async fn supervise(
     shutdown: CancellationToken,
 ) {
     let mut backoff = BACKOFF_START;
+    // Children in a row that ended before `STABLE_AFTER`.
+    let mut short = 0;
     while !shutdown.is_cancelled() {
         let started = tokio::time::Instant::now();
-        match run_once(&spec, &mut updated, &shutdown).await {
+        let ended = run_once(&spec, &mut updated, &shutdown).await;
+        let lasted = started.elapsed();
+        short = if lasted < STABLE_AFTER { short + 1 } else { 0 };
+        let why = match ended {
             Ok(Exit::Shutdown) => break,
             Ok(Exit::Update) => {
                 tracing::info!(offering = %spec.offering, "restarting amp provider on the new cli");
                 backoff = BACKOFF_START;
+                short = 0;
                 continue;
+            }
+            Ok(Exit::Clean) => {
+                tracing::warn!(offering = %spec.offering, "amp provider exited without an error");
+                (short > 1).then(|| "it keeps exiting, without an error".to_owned())
             }
             Err(e) => {
                 tracing::warn!(offering = %spec.offering, error = %e, "amp provider stopped");
-                let down = pb::ProviderDown {
-                    provider_id: spec.offering.clone(),
-                    token_file: spec.token_file.display().to_string(),
-                    why: format!("{e:#}"),
-                };
-                spec.down().insert(spec.offering.clone(), down);
+                (short > 1 || lasted < UP_AFTER).then(|| format!("{e:#}"))
             }
+        };
+        // One that was up and ended once is started again, and that is that.
+        if let Some(why) = why {
+            let down = pb::ProviderDown {
+                provider_id: spec.offering.clone(),
+                token_file: spec.token_file.display().to_string(),
+                why,
+            };
+            spec.down().insert(spec.offering.clone(), down);
         }
-        if started.elapsed() >= STABLE_AFTER {
+        if lasted >= STABLE_AFTER {
             backoff = BACKOFF_START;
         }
         metrics::counter!("orbd_provider_restarts_total", "offering" => spec.offering.clone())
@@ -764,6 +820,20 @@ async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_provider_says_is_quoted_without_its_token_and_escapes() {
+        let q = |l: &str| quotable(l, &SecretString::from("aop_secret"));
+        assert_eq!(q("\u{1b}[31mError:\u{1b}[0m no\r\u{7}"), "Error: no");
+        assert_eq!(
+            q("a\u{1b}]8;;http://x\u{1b}\\b\u{1b}]0;t\u{7}c\u{9b}2Jd"),
+            "abcd"
+        );
+        assert_eq!(q("bad aop_\u{1b}[1msecret!"), "bad [token redacted]!");
+        assert_eq!(q("\u{1b}[unended"), "nended");
+        assert_eq!(q("\u{1b}]unended"), "");
+        assert_eq!(q(&"x".repeat(999)).len(), 300);
+    }
 
     #[test]
     fn probation_rolls_back_only_on_bad_jobs_from_two_orbs_of_its_generation() {
