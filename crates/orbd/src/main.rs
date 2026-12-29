@@ -431,8 +431,8 @@ struct AgentArgs {
     store: orbd::config::agent::StoreUse,
     /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
     /// such an orb can only boot here from its disk, without its programs.
-    #[arg(long, env = "ORBD_MOVE_MEMORY", value_enum, default_value_t)]
-    move_memory: orbd::config::agent::MoveMemory,
+    #[arg(long, env = "ORBD_FOREIGN_MEMORY", value_enum, default_value_t)]
+    foreign_memory: orbd::config::agent::ForeignMemory,
     /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
     /// fill the host's connection table for the others. 0: no limit [default: 8192].
     #[arg(long, env = "ORBD_ORB_MAX_CONNECTIONS")]
@@ -883,7 +883,7 @@ fn main() -> anyhow::Result<()> {
             s.archive_after =
                 orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
             s.store = a.store;
-            s.move_memory = a.move_memory;
+            s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,
                 a.orb_network_mib_s,

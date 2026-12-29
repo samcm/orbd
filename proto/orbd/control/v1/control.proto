@@ -1,4 +1,5 @@
-// orbd control protocol, version 1.
+// orbd control protocol. Coordinator and agents must speak the same version of it
+// (`CONTROL_PROTOCOL_VERSION`); an agent of another one is refused.
 //
 // Two services live here:
 //
@@ -9,8 +10,8 @@
 //   bidirectional stream open. It is the private transport of the agent-fleet compute
 //   backend, not the coordinator's core abstraction.
 //
-// Evolution rules: additive changes only; never reuse field numbers; receivers reject
-// unknown `oneof` action variants instead of guessing.
+// Within a version, changes are additive only and no field number is used again. Receivers
+// reject unknown `oneof` action variants instead of guessing.
 syntax = "proto3";
 
 package orbd.control.v1;
@@ -945,8 +946,6 @@ message ListAgentsResponse {
   // When agents were found to know of a later start of the coordinator than its database,
   // which was therefore put back from a backup; 0 once every agent has connected since.
   uint64 restored_unix_ms = 2;
-  // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
-  bool checks_removal = 3;
   // The orb types (offerings) that run on agents.
   repeated OrbTypePool orb_type_pools = 5;
   // The coordinator has a command that wakes sleeping agents for new orbs (`wake:`).
@@ -1091,6 +1090,8 @@ message OrbInfo {
   bool stored = 28;
   // Then: the agents with a copy of it as it is stored. `disk` is what the first of them has.
   repeated string copies_on = 29;
+  // And the agent that an operator sent it to: it wakes there, if that can take it.
+  string sent_to = 30;
 }
 
 message OrbBackup {

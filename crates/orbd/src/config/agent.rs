@@ -170,8 +170,8 @@ pub struct AgentSection {
     pub orb_limits: OrbLimits,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
     pub store: StoreUse,
-    /// Whether it takes memory that other agents stored (`ORBD_MOVE_MEMORY`).
-    pub move_memory: MoveMemory,
+    /// Whether it takes memory that other agents stored (`ORBD_FOREIGN_MEMORY`).
+    pub foreign_memory: ForeignMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
     pub vmm_jail: JailMode,
     /// Jailed VMMs run as `vmm_jail_uid_base + <index>` (`ORBD_VMM_JAIL_UID_BASE`).
@@ -648,7 +648,7 @@ impl AgentSection {
             archive_after: Self::archive_after_hours(None),
             orb_limits: OrbLimits::default(),
             store: StoreUse::default(),
-            move_memory: MoveMemory::default(),
+            foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
             vm_only: true,
@@ -694,7 +694,7 @@ pub enum StoreUse {
 /// taken over could show the guest virtualization extensions orbd hides, where the host's
 /// KVM has nested virtualization on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum MoveMemory {
+pub enum ForeignMemory {
     #[default]
     Accept,
     Refuse,

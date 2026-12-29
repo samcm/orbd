@@ -76,6 +76,8 @@ struct Snapshot {
     lost: HashSet<OrbId>,
     /// Who has a copy of each orb in the store, as it is there.
     copies: HashMap<OrbId, Vec<String>>,
+    /// The agent that an operator sent it to.
+    sent: HashMap<OrbId, Vec<String>>,
     /// The last backup of each orb that has one.
     backups: HashMap<OrbId, crate::backend::fleet::backup::Row>,
 }
@@ -647,6 +649,7 @@ impl OrbsService {
                     own: store::running_reservations(c)?,
                     failed_deletes,
                     copies: super::stored::all_holders(c)?,
+                    sent: super::stored::all_sent(c)?,
                     backups: last_backups(c)?,
                 })
             })
@@ -665,6 +668,7 @@ impl OrbsService {
         let mut out = Vec::with_capacity(orbs.len());
         let records: Vec<OrbRecord> = orbs.iter().map(|(o, ..)| o.clone()).collect();
         let without = self.backups.status(&records, &snap.backups).0;
+        let mut stored = self.stored_that_would_not_wake(&records).await;
         for (orb, created, tombstoned) in orbs {
             let backup = snap.backups.get(&orb.id).map(|b| pb::OrbBackup {
                 unix_ms: b.rest_ms,
@@ -718,6 +722,10 @@ impl OrbsService {
                 placed_anew = unstarted.then(|| self.must_leave(orb)).flatten();
                 match (backend, host) {
                     _ if placed_anew.is_some() => {}
+                    // Where it wakes is not decided before it does.
+                    _ if orb.location.stored().is_some() => {
+                        wake_blockers.extend(stored.remove(&orb.id));
+                    }
                     (None, _) => wake_blockers.push(blocker(
                         FailureCode::BackendUnavailable,
                         super::not_configured(at.location.backend_id()),
@@ -855,6 +863,11 @@ impl OrbsService {
                 backup,
                 stored: orb.location.stored().is_some(),
                 copies_on,
+                sent_to: snap
+                    .sent
+                    .get(&orb.id)
+                    .and_then(|a| a.first().cloned())
+                    .unwrap_or_default(),
                 r#move: self
                     .moves
                     .lock()
@@ -865,6 +878,28 @@ impl OrbsService {
             });
         }
         out
+    }
+
+    /// Which of `orbs` are in the store and would not wake now, and why, as the core decides it.
+    async fn stored_that_would_not_wake(
+        &self,
+        orbs: &[OrbRecord],
+    ) -> HashMap<OrbId, pb::CommandFailure> {
+        let stored = orbs.iter().filter(|o| o.location.stored().is_some());
+        let orbs: Vec<OrbId> = stored.map(|o| o.id).collect();
+        if orbs.is_empty() {
+            return HashMap::new();
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let asked = async {
+            self.core.send(Msg::WouldWake { orbs, reply }).await.ok()?;
+            answer.await.ok()
+        };
+        let found = tokio::time::timeout(BACKEND_CALL_TIMEOUT, asked).await;
+        let found = found.ok().flatten().unwrap_or_default().into_iter();
+        found
+            .map(|(o, r)| (o, blocker(r.code, r.message)))
+            .collect()
     }
 
     /// Why `orb`, which never started, does not start on its host, as [`Core`](super::core::Core)

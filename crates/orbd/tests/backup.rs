@@ -2471,6 +2471,8 @@ fn an_orb_wakes_on_another_host() {
     for (n, (from, to)) in [(A, B), (B, A)].into_iter().enumerate() {
         c.kill_agent(from);
         c.wait_connected(1);
+        // As with any host away; the other one has no copy.
+        assert_eq!(info(&c)["wake_blockers"], serde_json::json!([]));
         let j = c.dispatch("spawn", "amp-1", &[]);
         assert_ok(&j, "spawn with the orb's host away");
         for says in [
@@ -2761,6 +2763,9 @@ fn a_copy_without_memory() {
             assert_ok(&c.admin(&[args.as_slice(), extra].concat()), "move");
         };
         to(&c, C, &["--lose-processes"]);
+        assert_eq!(info(&c)["sent_to"], C);
+        let list = c.admin(&["orb", "list"]).stdout;
+        assert!(list.contains("the store, for agent-c"), "{list}");
         if !back {
             let j = c.dispatch("spawn", "amp-1", &[]);
             assert_ok(&j, "spawn where it was sent");

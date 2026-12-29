@@ -11,7 +11,7 @@
 //! went away a moment ago, as in a restart, is waited for. If there is none, any will do, and
 //! the orb boots from its disk.
 
-use super::core::{Core, Only, Refusal, Step, demand, plus, refuse};
+use super::core::{Core, Only, PlacementReport, Refusal, Step, demand, plus, refuse};
 use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
@@ -162,6 +162,47 @@ impl Core {
         self.send_progress(head.invocation_id, m);
         self.begin_trip(orb, v, to, memory, &r.message).await?;
         Ok(Ok(Step::Waiting))
+    }
+
+    /// Whether `orb`, which is in the store, would wake now, by what decides it for a job that
+    /// starts it. Changes nothing.
+    pub(super) async fn would_wake(
+        &mut self,
+        orb: OrbId,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        let found = self.db.call(move |c| store::get_orb(c, orb)).await?;
+        let Some((orb, v)) = found.and_then(|o| o.location.stored().cloned().map(|v| (o, v)))
+        else {
+            return Ok(Ok(()));
+        };
+        let wait = |m: &str| Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+        match self.latest(&orb).await? {
+            Latest::Yes => {}
+            Latest::Asked => return wait("the store has yet to be read"),
+            Latest::No(r) => return Ok(Err(r)),
+        }
+        let mut report = PlacementReport::default();
+        let at_a_copy = self.room_at_a_copy(&orb, &v, true, &mut report).await?;
+        let (Err(r), Some(store)) = (at_a_copy, self.backups.clone()) else {
+            return Ok(Ok(()));
+        };
+        if self.fetches(orb.id) {
+            return Ok(Ok(()));
+        }
+        let s = match store.stored(orb.id, &v).await {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(also(r, &format!("{e:#}")))),
+        };
+        let no = match self.place_stored(&orb, &s, self.settling()).await? {
+            Ok(Some(_)) => return Ok(Ok(())),
+            Ok(None) => {
+                return wait("an agent that can restore its memory is away: it is waited for");
+            }
+            Err(no) => no,
+        };
+        report.last_resort = true;
+        let at_a_copy = self.room_at_a_copy(&orb, &v, true, &mut report).await?;
+        Ok(at_a_copy.map(|_| ()).map_err(|_| also(r, &no.message)))
     }
 
     /// `to` is to fetch `orb` as `v`, with its memory if it has any.

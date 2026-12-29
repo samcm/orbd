@@ -88,7 +88,21 @@ pub(crate) fn holders(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<Vec<
 
 /// Who has a copy of each orb in the store, as it is there.
 pub(super) fn all_holders(c: &Connection) -> Result<HashMap<OrbId, Vec<String>>> {
-    let mut st = c.prepare("SELECT orb_id, agent, version FROM copies ORDER BY agent")?;
+    as_stored(
+        c,
+        "SELECT orb_id, agent, version FROM copies ORDER BY agent",
+    )
+}
+
+/// Where an operator sent each orb in the store ([`Core::preferred`]).
+pub(super) fn all_sent(c: &Connection) -> Result<HashMap<OrbId, Vec<String>>> {
+    let sql = "SELECT orb_id, prefer, version FROM backups WHERE prefer IS NOT NULL";
+    as_stored(c, sql)
+}
+
+/// By orb: the agents that `sql` has for the version it is stored as.
+fn as_stored(c: &Connection, sql: &str) -> Result<HashMap<OrbId, Vec<String>>> {
+    let mut st = c.prepare(sql)?;
     let rows: Vec<(String, String, String)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;

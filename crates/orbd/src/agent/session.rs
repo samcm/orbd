@@ -4,7 +4,7 @@
 
 use super::db::{self, CancelDecision, Decision, NewReceipt, Receipt};
 use super::{SessionHandle, Shared, executor};
-use crate::config::agent::{MoveMemory, StoreUse};
+use crate::config::agent::{ForeignMemory, StoreUse};
 use crate::model::wire;
 use crate::model::{
     CommandKey, CommandOutcome, FailureCode, OperationId, OrbDefinition, OrbId, OrbState,
@@ -116,7 +116,7 @@ pub(super) fn store_support(
 ) -> Result<crate::model::StoreSupport, String> {
     match sh.config.agent.store {
         StoreUse::On => rt.store().map(|mut s| {
-            if sh.config.agent.move_memory == MoveMemory::Refuse {
+            if sh.config.agent.foreign_memory == ForeignMemory::Refuse {
                 // Nobody else's memory is like its own.
                 s.memory = format!("{}@{}", s.memory, sh.identity.agent_id);
             }

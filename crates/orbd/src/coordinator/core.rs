@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tonic::Status as GrpcStatus;
 
@@ -94,6 +94,11 @@ pub enum Msg {
     CancelMove {
         amp_orb_id: AmpOrbId,
         reply: super::hosts::OrbReply,
+    },
+    /// Which of these orbs, all in the store, would not wake now, and why.
+    WouldWake {
+        orbs: Vec<OrbId>,
+        reply: oneshot::Sender<HashMap<OrbId, Refusal>>,
     },
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
@@ -459,6 +464,21 @@ impl Core {
                 if let Err(err) = self.restore(*r, said, told).await {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
+            }
+            Msg::WouldWake { orbs, reply } => {
+                let mut out = HashMap::new();
+                for id in orbs {
+                    match self.would_wake(id).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => {
+                            out.insert(id, why);
+                        }
+                        Err(e) => {
+                            tracing::warn!(orb = %id, error = %format!("{e:#}"), "not known whether an orb would wake");
+                        }
+                    }
+                }
+                let _ = reply.send(out);
             }
             Msg::CancelMove { amp_orb_id, reply } => {
                 let r = match self.orb_named(&amp_orb_id).await {

@@ -1811,6 +1811,7 @@ mod tests {
             agent_id: Some(agent.into()),
             stored: false,
             copies_on: Vec::new(),
+            sent_to: None,
             backup_unix_ms: None,
             backup_current: None,
             no_backup: None,
