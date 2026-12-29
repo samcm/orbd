@@ -32,7 +32,7 @@
 use super::core::Core;
 use super::moves::{self, Live, MoveReply, MoveRow, Phase, name};
 use super::store;
-use crate::backend::fleet::backup::{self, Found, Record};
+use crate::backend::fleet::backup::{Found, Record};
 use crate::model::*;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -197,7 +197,7 @@ impl Core {
         let was = r.record.orb.clone();
         let (id, i) = (was.id, was.identity.clone());
         let generation = was.last_issued_generation;
-        let (row, same_thread, open, tombstoned, moving, used, newer) = self
+        let (row, same_thread, open, tombstoned, moving, used) = self
             .db
             .call(move |c| {
                 let (ep, amp) = (i.amp_endpoint.as_str(), i.amp_orb_id.as_str());
@@ -208,7 +208,6 @@ impl Core {
                     store::is_tombstoned(c, id)?,
                     moves::holding_move(c, id)?,
                     store::used_since(c, id, generation)?,
-                    backup::newer(c, id)?,
                 ))
             })
             .await?;
@@ -259,16 +258,11 @@ impl Core {
             bail!("backend {backend_id} not configured");
         };
         let runtime = &orb.spec.template.target;
-        let newer = newer.and_then(|n| n.agent).map(|on| Location::Fleet {
-            backend_id: backend_id.clone(),
-            agent_id: AgentId::new(on),
-        });
-        // Those that had it, or have it by the store.
+        // Those that had it.
         let mut had = vec![&orb.location];
         if behind && recorded != orb.location {
             had.push(&recorded);
         }
-        had.extend(&newer);
         for at in had {
             let from = name(at);
             if target == *at {
@@ -668,7 +662,7 @@ pub(super) fn commit(c: &mut Connection, id: MoveId, generation: u64) -> Result<
         [id.to_string()],
         |r| r.get(0),
     )?;
-    backup::restored(&tx, m.orb, &manifest, &m.target)?;
+    crate::backend::fleet::backup::restored(&tx, m.orb, &manifest, &m.target)?;
     moves::relocate(&tx, id, "target_json", &m.target)?;
     let state = OrbState::known(StableOrbState::DiskOnlyStopped {
         reason: "restored from its backup".into(),

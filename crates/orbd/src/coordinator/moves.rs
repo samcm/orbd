@@ -41,7 +41,6 @@
 use super::core::{Core, Step, current_egress, gib, refuse, state_label};
 use super::store;
 use super::types::*;
-use crate::backend::fleet::backup;
 use crate::backend::{
     Availability, ComputeBackend, MoveHost, PlacementCandidate, PlacementRequest,
 };
@@ -1936,17 +1935,17 @@ impl Core {
             .db
             .call(
                 move |c| match store::get_orb_by_identity(c, ep.as_str(), aid.as_str())? {
-                    Some(o) => Ok(Some((holding_move(c, o.id)?, backup::newer(c, o.id)?, o))),
+                    Some(o) => Ok(Some((holding_move(c, o.id)?, o))),
                     None => Ok(None),
                 },
             )
             .await?;
-        let Some((m, newer, orb)) = found else {
+        let Some((m, orb)) = found else {
             return Ok(None);
         };
         let doubt = self.strays.get(&orb.id).and_then(|s| s.problem.clone());
         let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
-        let doubt = doubt.filter(|_| !deleted).or(newer.map(|n| n.why));
+        let doubt = doubt.filter(|_| !deleted);
         if m.is_none() && doubt.is_none() {
             return Ok(None);
         }
@@ -2227,7 +2226,7 @@ pub(super) fn adopt(
     let issued = rec.last_issued_generation;
     let generation = sane_generation(issued, generation).unwrap_or(issued);
     let open = store::open_command(&tx, orb)?.is_some();
-    backup::used_elsewhere(&tx, orb, generation, now)?;
+    crate::backend::fleet::backup::used_elsewhere(&tx, orb, generation, now)?;
     if rec.location != *to {
         if open {
             bail!("orb {orb} has an open command");

@@ -20,7 +20,7 @@ use super::found::Unknown;
 use super::moves::{self, MoveRow, Phase, RESEND, RESEND_MAX, name, sane_generation};
 use super::store;
 use crate::backend::MoveHost;
-use crate::backend::fleet::backup::{self, Said};
+use crate::backend::fleet::backup::Said;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -81,8 +81,6 @@ struct Order {
     since: Instant,
     /// The agents to ask, and whether each can be.
     hosts: Vec<(Location, Reach)>,
-    /// The backup store has a newer word of where the orb is: that agent, or none.
-    newer: Option<Option<String>>,
     /// The backup store hears where the orb will be before anything changes here: whether it
     /// was asked to, and what came of it.
     asked_store: bool,
@@ -285,13 +283,7 @@ fn locate(
         ));
     }
     let mut why = Vec::new();
-    let by_store = o.newer.as_ref().map(Option::as_deref);
-    if let Some(on) = by_store.filter(|on| *on != Some(&to)) {
-        why.push(backup::store_says(on));
-    } else if by_store.is_none()
-        && o.at != *location
-        && answer(location).is_some_and(|h| h.holding == Holding::Orb)
-    {
+    if o.at != *location && answer(location).is_some_and(|h| h.holding == Holding::Orb) {
         why.push(format!("{} has the orb, as recorded here", name(location)));
     }
     for (who, what) in [
@@ -615,21 +607,6 @@ impl Core {
         }
     }
 
-    /// The backup store had a newer word of where `orb` is: shown, unless it is already.
-    pub(super) async fn newer_found(&mut self, orb: OrbId) -> Result<()> {
-        if self.strays.get(&orb).is_some_and(|s| s.problem.is_some())
-            || self
-                .db
-                .call(move |c| backup::newer(c, orb))
-                .await?
-                .is_none()
-        {
-            return Ok(());
-        }
-        self.strays.entry(orb).or_default();
-        self.resolve_stray(orb).await
-    }
-
     /// The orb's agent is to say what it has: a move of this database that it finished, or
     /// was to undo, is not as recorded here.
     pub(super) async fn ask_agent(&mut self, orb: OrbId) -> Result<()> {
@@ -724,11 +701,11 @@ impl Core {
         let found = self
             .db
             .call(move |c| match store::get_orb(c, id)? {
-                Some(o) => Ok(Some((o, moves::moves_of(c, id)?, backup::newer(c, id)?))),
+                Some(o) => Ok(Some((o, moves::moves_of(c, id)?))),
                 None => Ok(None),
             })
             .await?;
-        let Some((orb, rows, newer)) = found else {
+        let Some((orb, rows)) = found else {
             // Not known here: left alone, but for whether an agent was to give it away.
             for (at, h) in self.strays.remove(&id).into_iter().flat_map(|s| s.held) {
                 let key = (at, id);
@@ -757,7 +734,6 @@ impl Core {
                 None => {}
             }
         }
-        problem = problem.or(newer.map(|n| n.why));
         let checked = own.is_some_and(|h| h.checked && !h.may_change());
         let certain = own.filter(|h| h.checked && h.has_orb()).is_some() && problem.is_none();
         let changed = s.problem != problem;
@@ -884,9 +860,9 @@ impl Core {
                 return Ok(());
             }
         };
-        let o = s.order.as_mut().expect("has an order");
-        if !delete_it && (at != orb.location || o.newer.is_some()) {
-            let force = o.force;
+        if !delete_it && at != orb.location {
+            let force = s.order.as_ref().is_some_and(|o| o.force);
+            let o = s.order.as_mut().expect("has an order");
             match &o.said_there {
                 None => {
                     o.asked_store = true;
@@ -910,11 +886,7 @@ impl Core {
             let rows = self.db.call(move |c| moves::moves_of(c, id)).await?;
             let done = self
                 .db
-                .call(move |c| {
-                    store::undelete(c, id)?;
-                    moves::adopt(c, id, &to, h.generation, h.state.as_ref(), now)?;
-                    backup::settled(c, id)
-                })
+                .call(move |c| moves::adopt(c, id, &to, h.generation, h.state.as_ref(), now))
                 .await;
             let s = self.strays.get_mut(&id).expect("has an order");
             if let Err(e) = done {
@@ -1056,7 +1028,6 @@ impl Core {
         let host = at.and_then(|at| hosts.iter().find(|(l, _)| *l == at).cloned());
         let (moving, busy) = self.db.call(move |c| in_use(c, id)).await?;
         let rows = self.db.call(move |c| moves::moves_of(c, id)).await?;
-        let newer = self.db.call(move |c| backup::newer(c, id)).await?;
         let s = self.strays.get(&id);
         let no = |m: String| Err(GrpcStatus::failed_precondition(m));
         let checked = match host {
@@ -1119,7 +1090,6 @@ impl Core {
             force,
             since: Instant::now(),
             hosts,
-            newer: newer.map(|n| n.agent),
             asked_store: false,
             said_there: None,
             sent: false,
@@ -1195,7 +1165,6 @@ mod tests {
             moved: false,
             since: Instant::now(),
             hosts: hosts.iter().map(|(a, r)| (at(a), *r)).collect(),
-            newer: None,
             asked_store: false,
             said_there: None,
             sent: false,

@@ -217,8 +217,6 @@ CREATE TABLE places (
     at_ms INTEGER NOT NULL,
     used_ms INTEGER
 );
--- The store had a newer word of where these orbs are than this database (NULL: deleted).
-CREATE TABLE newer_places (orb_id TEXT PRIMARY KEY, agent TEXT);
 -- The backups under way.
 CREATE TABLE backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
 -- Objects in the backup store that are missing or damaged: nothing is built on them.
