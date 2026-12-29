@@ -146,13 +146,19 @@ impl Listed {
 
     /// Orb types whose new orbs are all refused, for want of an agent rather than of room.
     fn lacks(&self) -> Vec<Lack<'_>> {
-        let types = self.orb_type_pools.iter().filter(|t| !t.off_agents);
+        self.lacking(false)
+    }
+
+    /// `off_agents`: of the types that have a place off the agents, where their orbs go instead.
+    fn lacking(&self, off_agents: bool) -> Vec<Lack<'_>> {
+        let types = self.orb_type_pools.iter();
+        let types = types.filter(|t| t.off_agents == off_agents);
         types.filter_map(|t| self.lack(t)).collect()
     }
 
     /// Those of them that `id` might take if it were open.
-    fn lacking_with(&self, id: &str) -> Vec<String> {
-        let lacks = self.lacks().into_iter();
+    fn lacking_with(&self, id: &str, off_agents: bool) -> Vec<String> {
+        let lacks = self.lacking(off_agents).into_iter();
         let mine = lacks.filter(|l| ids(&l.closed).contains(&id));
         mine.map(|l| l.orb_type.to_owned()).collect()
     }
@@ -233,13 +239,15 @@ impl Listed {
                      live there",
                     p.orbs
                 );
-                let done = match p.orbs {
-                    0 => format!("to stop using it, remove `{id}:` from the configuration"),
-                    _ => format!(
-                        "to stop using it, delete them (`orbd orb list --json` has them), then \
-                         remove `{id}:` from the configuration"
-                    ),
+                let gone = match p.orbs {
+                    0 => "",
+                    _ => "delete them (`orbd orb list --json` has them), ",
                 };
+                let done = format!(
+                    "if that is not meant, correct `{id}.pool` or `pool` of the orb types. To stop \
+                     using {id}, {gone}wait until no `orb_given_up` is listed here, then remove \
+                     `{id}:` from the configuration"
+                );
                 out.push(Problem::new(Severity::Info, "pool_unused", what).hint(done));
             }
         }
@@ -479,10 +487,20 @@ pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
          {id}`\n"
     );
     // It is closed whether or not this is known.
-    let types = match list_agents(socket).await {
-        Ok(listed) => listed.lacking_with(id),
-        Err(_) => vec![],
+    let (types, elsewhere) = match list_agents(socket).await {
+        Ok(listed) => (
+            listed.lacking_with(id, false),
+            listed.lacking_with(id, true),
+        ),
+        Err(_) => (vec![], vec![]),
     };
+    if !elsewhere.is_empty() {
+        out += &format!(
+            "new orbs of type {} go to Boat now, if it takes them (`orbd status` says so), and it \
+             bills for them: no other agent can take them\n",
+            elsewhere.join(", ")
+        );
+    }
     if !types.is_empty() {
         out += &format!(
             "new orbs of type {} are refused now: no other agent can take them (`orbd status` says \
@@ -571,6 +589,8 @@ Problem kinds (stable; `kind` in --json), worst first:
                       e.g. because Amp rejects the provider's token
   backend_not_configured
                       orbs live on Boat, and the coordinator's configuration has no `boat:`
+  orb_given_up        an orb on Boat was given up (`orbd orb delete --give-up`), and Boat has not
+                      confirmed yet that its sandbox is gone: it may cost money
   backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
@@ -1144,6 +1164,38 @@ fn broken(backend: &str, why: &str) -> Problem {
         .hint("correct that and restart the coordinator".into())
 }
 
+/// An orb that left its thread, and may still be where it was, off the agents.
+fn given_up(o: &pb::GivenUpOrb, places: &[pb::BackendPlace], broken: bool, now: u64) -> Problem {
+    let (amp, at) = (&o.amp_orb_id, &o.backend_id);
+    let sandbox = match o.external_id.as_str() {
+        "" => format!("sandbox there, named {amp},"),
+        id => format!("sandbox {id} there"),
+    };
+    let trying = match places.iter().any(|p| p.backend_id == *at) {
+        true if broken => format!("orbd deletes it once {at} is started"),
+        true => "orbd goes on trying to delete it".into(),
+        false => format!("orbd deletes it once `{at}:` is in the configuration again"),
+    };
+    let failed = match o.failed.as_str() {
+        "" => String::new(),
+        why => format!(" (last: {why})"),
+    };
+    Problem::new(
+        Severity::Warning,
+        "orb_given_up",
+        format!(
+            "{amp} on {at} was given up {} ago; its {sandbox} may still run and cost money. \
+             {trying}{failed}",
+            age(now.saturating_sub(o.since_unix_ms))
+        ),
+    )
+    .orbs(std::iter::once(amp.as_str()))
+    .hint(format!(
+        "if you have deleted the sandbox at {at} yourself, or closed the account: `orbd orb delete \
+         --drop-given-up {amp}`"
+    ))
+}
+
 /// Orbs live on `backend`, which the coordinator's configuration lacks.
 fn not_configured(backend: &str, orbs: &[OrbJson]) -> Problem {
     let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == backend).collect();
@@ -1159,8 +1211,8 @@ fn not_configured(backend: &str, orbs: &[OrbJson]) -> Problem {
     .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
     .hint(format!(
         "put `{backend}:` back and restart the coordinator, until they are deleted; `orbd orb \
-         delete --force --give-up <id>` forgets one: its thread loses its files, and what \
-         is there is yours to delete"
+         delete --force --give-up <id>` frees the thread of one, which loses its files, and leaves \
+         what is there to be deleted"
     ))
 }
 
@@ -1461,6 +1513,10 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .iter()
             .map(|b| not_configured(b, &orbs)),
     );
+    problems.extend(listed.given_up.iter().map(|o| {
+        let broken = listed.broken_backends.contains_key(&o.backend_id);
+        given_up(o, &of_agents.places, broken, now)
+    }));
     problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
     if listed.hosts_unconfirmed_since_unix_ms > 0 {
         let what = "this coordinator is new, and orbs may be on hosts that are not back yet: it \
@@ -1948,7 +2004,7 @@ mod tests {
             listed(D, &[("a", D, true, true), ("b", D, true, true)]),
             "a",
         );
-        assert_eq!((lacking(&l), l.lacking_with("a")), (vec![], vec![]));
+        assert_eq!((lacking(&l), l.lacking_with("a", false)), (vec![], vec![]));
         let agents = [
             ("a", D, true, true),
             ("b", D, false, true),
@@ -1958,8 +2014,8 @@ mod tests {
         let open = "`orbd agent open a`";
         let why = "a is closed; not connected: b";
         says(&l, Error, why, &format!("{open}; or start b"));
-        assert_eq!(l.lacking_with("a"), ["t", "u"]);
-        assert_eq!(l.lacking_with("b"), [""; 0]);
+        assert_eq!(l.lacking_with("a", false), ["t", "u"]);
+        assert_eq!(l.lacking_with("b", false), [""; 0]);
         l.wakes_agents = true;
         assert_eq!(lacking(&l), [], "b may be woken");
         let mut l = close(l, "b");

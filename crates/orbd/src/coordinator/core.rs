@@ -126,9 +126,12 @@ pub enum OperatorJob {
     /// it whatever it is doing.
     Delete {
         min_asleep: Option<Duration>,
-        /// Also an orb that agents which cannot be asked may have.
+        /// Also an orb that agents which cannot be asked may have; and one off the agents
+        /// leaves its thread before it is deleted.
         give_up: bool,
     },
+    /// An operator says that nothing is left of the given-up orb.
+    DropGivenUp,
 }
 
 pub struct Core {
@@ -147,6 +150,7 @@ pub struct Core {
     last_reclaim: HashMap<OrbId, Instant>,
     pub(super) policy: Policy,
     ticks: u64,
+    started_ms: u64,
     waker: Option<Waker>,
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
@@ -293,6 +297,7 @@ impl Core {
             last_reclaim: HashMap::new(),
             policy,
             ticks: 0,
+            started_ms: unix_ms_now(),
         }
     }
 
@@ -918,15 +923,6 @@ impl Core {
             return self.finish_refused(head, None, r).await;
         }
 
-        if let Some(o) = &orb
-            && matches!(head.action, ReqAction::Delete)
-            && head.fingerprint == Some(store::by_operator_giving_up(o.id))
-            && let Some(why) = self.unusable(&o.location)
-        {
-            let what = self.forget(o, &why).await?;
-            return self.finish_plain(head, Status::Succeeded, &what).await;
-        }
-
         // An existing orb keeps the offering it was created as, whatever the job names
         // (a pause has no orb type; a thread's orb type or provider may have changed).
         // Only a new orb needs the job's offering.
@@ -1246,51 +1242,67 @@ impl Core {
         Ok(Ok((p, offering)))
     }
 
-    /// Why nothing can be asked of the backend that `location` names, off the agents, until the
-    /// coordinator starts again: it is not configured, or could not be started.
-    fn unusable(&self, location: &Location) -> Option<String> {
-        let Location::External { backend_id, .. } = location else {
-            return None;
-        };
-        match self.backends.get(backend_id) {
-            None => Some(super::not_configured(backend_id)),
-            Some(b) => (b.broken()).map(|why| format!("{backend_id} is not started: {why}")),
-        }
-    }
-
-    /// An operator gives up an orb off the agents, which could not be deleted there (`why`).
-    /// Says what became of it.
-    async fn forget(&self, orb: &OrbRecord, why: &str) -> Result<String> {
-        let (id, at) = (orb.id, orb.location.backend_id());
-        tracing::warn!(orb = %id, backend = %at, why, "an operator gives up an orb that cannot be deleted where it is");
-        self.db
-            .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
+    /// The thread lets go of `orb`, off the agents, at once; orbd goes on deleting it there.
+    async fn give_up(&mut self, orb: OrbRecord) -> Result<String> {
+        let o = orb.clone();
+        let waiting = self
+            .db
+            .call(move |c| store::leave_orb(c, &o, unix_ms_now()))
             .await?;
+        for req in waiting {
+            let failed = StoredResult::plain(Status::Failed, "an operator gave the orb up");
+            self.finish_req(&req, failed).await?;
+        }
+        self.cleanup_retired(Some(orb.id)).await?;
+        let identity = &orb.identity;
+        self.evaluate(identity.amp_endpoint.as_str(), identity.amp_orb_id.as_str())
+            .await;
         Ok(format!(
-            "delete: forgotten here, not deleted on {at} ({why}). The thread has lost the orb's \
-             files: its next message starts an empty orb. What {at} has of the orb may still run \
-             and cost money: delete it there, its name is {}",
-            orb.identity.amp_orb_id
+            "its thread has lost its files, and starts an empty orb with its next message. {}",
+            left_on(orb.location.backend_id())
         ))
     }
 
-    /// Ends the open command of an orb that is given up, if nothing can say what became of it.
-    async fn close_unusable(&mut self, orb: &OrbRecord) -> Result<()> {
-        let Some(why) = self.unusable(&orb.location) else {
-            return Ok(());
-        };
-        let id = orb.id;
-        let Some(cmd) = self.db.call(move |c| store::open_command(c, id)).await? else {
-            return Ok(());
-        };
-        let key = CommandKey {
-            operation_id: cmd.operation_id,
-            orb_id: id,
-            generation: cmd.generation,
-        };
-        let r = refuse(FailureCode::BackendUnavailable, why);
-        let outcome = synthetic_outcome(orb.observation.state.clone(), r);
-        self.complete(key, outcome, false).await
+    /// The orbs of `amp` that were given up, and are not known to be deleted.
+    pub(super) async fn given_up(&self, amp: &AmpOrbId) -> Result<Vec<store::RetiredUndeleted>> {
+        let mut all = self.db.call(|c| store::retired_undeleted(c)).await?;
+        all.retain(|o| o.off_agents() && o.amp_orb_id == amp.as_str());
+        Ok(all)
+    }
+
+    /// Takes the orbs of `amp` that were given up off the list, on an operator's word that
+    /// nothing is left of them.
+    async fn drop_given_up(
+        &mut self,
+        amp: &AmpOrbId,
+    ) -> Result<std::result::Result<String, GrpcStatus>> {
+        let orbs = self.given_up(amp).await?;
+        for o in &orbs {
+            let id = o.id;
+            if let Some(cmd) = self.db.call(move |c| store::open_command(c, id)).await? {
+                let key = CommandKey {
+                    operation_id: cmd.operation_id,
+                    orb_id: id,
+                    generation: cmd.generation,
+                };
+                let r = refuse(FailureCode::Cancelled, "an operator dropped the orb");
+                let gone = OrbState::known(StableOrbState::Deleted);
+                self.complete(key, synthetic_outcome(gone, r), false)
+                    .await?;
+            }
+            self.db
+                .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
+                .await?;
+            tracing::warn!(orb = %id, amp_orb_id = %amp, "an operator says that nothing is left of a given-up orb; orbd no longer tries to delete it");
+        }
+        Ok(match orbs.is_empty() {
+            true => Err(GrpcStatus::failed_precondition(format!(
+                "no orb {amp} was given up that is still to be deleted"
+            ))),
+            false => Ok(
+                "orbd no longer tries to delete it, and `orbd status` no longer lists it".into(),
+            ),
+        })
     }
 
     /// The type that `old`, which never started, gets if it is placed anew for `head`.
@@ -1349,9 +1361,14 @@ impl Core {
         let orbs = self.db.call(|c| store::retired_undeleted(c)).await?;
         let now = unix_ms_now();
         for orb in orbs {
-            if only.is_some_and(|id| id != orb.id)
-                || !cleanup_due(orb.attempts, orb.last_attempt_ms, now)
-            {
+            // At once after a start: what kept orbd from it may have been put right.
+            let last = orb.last_attempt_ms;
+            let last = last.filter(|t| !orb.off_agents() || *t >= self.started_ms);
+            let due = match only {
+                Some(id) => id == orb.id,
+                None => cleanup_due(orb.attempts, last, now, orb.off_agents()),
+            };
+            if orb.busy || !due {
                 continue;
             }
             let Some(backend) = self.backends.get(orb.location.backend_id()).cloned() else {
@@ -1396,7 +1413,7 @@ impl Core {
             };
             plan.command_digest = command_digest(&plan, &orb.spec_digest);
             let op = plan.operation_id;
-            tracing::info!(orb = %orb.id, amp_orb_id = %orb.amp_orb_id, location = ?orb.location, attempt = orb.attempts + 1, "deleting what its old host recorded of an orb that never started");
+            tracing::info!(orb = %orb.id, amp_orb_id = %orb.amp_orb_id, location = ?orb.location, attempt = orb.attempts + 1, "deleting a retired orb where it was");
             self.db
                 .call(move |c| store::create_command(c, &plan))
                 .await?;
@@ -2432,19 +2449,8 @@ impl Core {
                     cmd,
                     orb,
                     finished,
-                    mut results,
+                    results,
                 } = *done;
-                // Tried once more, and it failed: now it is given up.
-                if let Err(f) = &outcome.result
-                    && cmd.action == Action::Delete
-                    && matches!(orb.location, Location::External { .. })
-                    && cmd.fingerprint == Some(store::by_operator_giving_up(orb.id))
-                {
-                    let what = self.forget(&orb, &f.message).await?;
-                    for r in &mut results {
-                        *r = StoredResult::plain(Status::Succeeded, &what);
-                    }
-                }
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
@@ -2514,7 +2520,7 @@ impl Core {
                 // A delivery may still be in flight, so this alone is not terminal.
                 // Past the work deadline, cancel (writes the executor-side tombstone);
                 // the next reconcile then reports CancelledBeforeAccept.
-                if unix_ms_now() >= cmd.work_deadline_ms {
+                if cmd.cancel_requested_ms.is_some() || unix_ms_now() >= cmd.work_deadline_ms {
                     if let Some(orb) = self.db.call(move |c| store::get_orb(c, key.orb_id)).await? {
                         self.send_cancel(op, key, orb.location);
                     }
@@ -2567,7 +2573,9 @@ impl Core {
             };
             let id = &orb.identity;
             let waiter = (id.amp_endpoint.to_string(), id.amp_orb_id.to_string());
-            if now >= cmd.work_due_ms(waiting.get(&waiter).copied()) {
+            if cmd.cancel_requested_ms.is_some()
+                || now >= cmd.work_due_ms(waiting.get(&waiter).copied())
+            {
                 if cmd.submitted_ms.is_none() {
                     // Provably never delivered: no side effect can exist.
                     let outcome = synthetic_outcome(
@@ -2669,9 +2677,12 @@ impl Core {
                 );
             }
         }
+        if self.ticks.is_multiple_of(10) {
+            // One that was given up may have ended its open command.
+            self.cleanup_retired(None).await?;
+        }
         if self.ticks.is_multiple_of(60) {
             self.reclaim_idle(now).await?;
-            self.cleanup_retired(None).await?;
         }
         let (queued, active, pools) = self
             .db
@@ -2768,6 +2779,10 @@ impl Core {
         let min_asleep = match job {
             OperatorJob::Delete { min_asleep, .. } => min_asleep,
             OperatorJob::Pause => None,
+            OperatorJob::DropGivenUp => {
+                let m = self.drop_given_up(&amp_orb_id).await?;
+                return answer(&tx, m).await;
+            }
         };
         let cutoff = min_asleep.map(|m| now.saturating_sub(m.as_millis() as u64));
         let endpoints = self.endpoints();
@@ -2810,11 +2825,7 @@ impl Core {
         let mins = min_asleep.unwrap_or_default().as_secs() / 60;
         if orbs.is_empty() && force && self.forget_found(&amp_orb_id).await? {
             let m = "its backup counts as deleted, and its thread may start over";
-            let res = StoredResult::plain(Status::Succeeded, m).to_pb();
-            let _ = tx
-                .send(Ok(event(pb::dispatch_event::Event::Result(res))))
-                .await;
-            return Ok(());
+            return answer(&tx, Ok(m.into())).await;
         }
         let refusal = match orbs.as_slice() {
             [] => Some(GrpcStatus::not_found(self.no_orb(&amp_orb_id).await?)),
@@ -2834,13 +2845,19 @@ impl Core {
             [_] => None,
         };
         if let Some(status) = refusal {
-            let _ = tx.send(Err(status)).await;
-            return Ok(());
+            return answer(&tx, Err(status)).await;
         }
         let orb = orbs.into_iter().next().expect("checked above");
+        if matches!(job, OperatorJob::Delete { give_up: true, .. })
+            && matches!(orb.location, Location::External { .. })
+        {
+            tracing::warn!(orb = %orb.id, amp_orb_id = %orb.identity.amp_orb_id, location = ?orb.location, "an operator gives an orb up");
+            let m = self.give_up(orb).await?;
+            return answer(&tx, Ok(m)).await;
+        }
         let action = match job {
             OperatorJob::Pause => ReqAction::Pause { snapshot_id: None },
-            OperatorJob::Delete { .. } => ReqAction::Delete,
+            _ => ReqAction::Delete,
         };
         tracing::info!(
             orb = %orb.id,
@@ -2859,9 +2876,6 @@ impl Core {
             OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
             _ => store::by_operator(orb.id),
         };
-        if matches!(job, OperatorJob::Delete { give_up: true, .. }) {
-            self.close_unusable(&orb).await?;
-        }
         self.queue_job(&orb, action, by, now, Some(tx)).await
     }
 
@@ -3224,16 +3238,33 @@ const CLEANUP_ATTEMPTS: u32 = 8;
 
 /// Whether a retired orb's old host is due another delete: the first at once, then
 /// [`CLEANUP_EVERY`] after the last, doubling, at most [`CLEANUP_ATTEMPTS`] in all.
-fn cleanup_due(attempts: u32, last_attempt_ms: Option<u64>, now_ms: u64) -> bool {
-    if attempts >= CLEANUP_ATTEMPTS {
+/// `forever`: it may cost money there, so without an end, and doubling only thrice.
+fn cleanup_due(attempts: u32, last_attempt_ms: Option<u64>, now_ms: u64, forever: bool) -> bool {
+    if !forever && attempts >= CLEANUP_ATTEMPTS {
         return false;
     }
     let Some(last) = last_attempt_ms else {
         return true;
     };
-    let doublings = attempts.saturating_sub(1).min(16);
+    let doublings = attempts.saturating_sub(1).min(if forever { 3 } else { 16 });
     let wait = (CLEANUP_EVERY.as_millis() as u64).saturating_mul(1 << doublings);
     now_ms >= last.saturating_add(wait)
+}
+
+/// What becomes of a given-up orb on `backend`.
+pub(super) fn left_on(backend: &BackendId) -> String {
+    format!(
+        "What {backend} has of it may still run and cost money: orbd goes on trying to delete it \
+         there, and `orbd status` lists it until {backend} confirms that it is gone"
+    )
+}
+
+/// Ends an operator's job with what was done, or why nothing was.
+async fn answer(tx: &EventTx, r: std::result::Result<String, GrpcStatus>) -> Result<()> {
+    let done = |m: String| StoredResult::plain(Status::Succeeded, m).to_pb();
+    let r = r.map(|m| event(pb::dispatch_event::Event::Result(done(m))));
+    let _ = tx.send(r).await;
+    Ok(())
 }
 
 /// Whether `a` and `b` are the same host: the same agent, or the same external backend
@@ -3906,6 +3937,7 @@ mod tests {
     #[test]
     fn cleanup_deletes_back_off_and_stop() {
         let every = CLEANUP_EVERY.as_millis() as u64;
+        let cleanup_due = |n, last, now| super::cleanup_due(n, last, now, false);
         assert!(cleanup_due(0, None, 0));
         assert!(!cleanup_due(1, Some(1_000), 1_000 + every - 1));
         assert!(cleanup_due(1, Some(1_000), 1_000 + every));
@@ -3913,6 +3945,7 @@ mod tests {
         assert!(cleanup_due(2, Some(1_000), 1_000 + 2 * every));
         assert!(cleanup_due(3, Some(0), 4 * every));
         assert!(!cleanup_due(CLEANUP_ATTEMPTS, Some(0), u64::MAX));
+        assert!(super::cleanup_due(1_000, Some(0), 8 * every, true));
     }
 
     /// The same host is the same agent, or the same external backend and scope, whatever

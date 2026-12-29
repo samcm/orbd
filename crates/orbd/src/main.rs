@@ -381,12 +381,16 @@ enum OrbCommand {
         force: bool,
         /// With --force, for an orb that its agent moved on to another, by its own
         /// word: also while agents that may have it are away, or not known here. If one of
-        /// them has it, that copy is given up, and may still run. Also for an orb on Boat, if
-        /// it cannot be deleted there: that is tried first, unless `boat:` is not configured any
-        /// more or not started. Its files are then lost to the thread, and its sandbox may
-        /// still run and cost money.
+        /// them has it, that copy is given up, and may still run. An orb on Boat leaves its
+        /// thread at once, whose next message starts an empty orb. Its sandbox may still run and
+        /// cost money: orbd goes on trying to delete it, and `orbd status` lists it until Boat
+        /// confirms that it is gone.
         #[arg(long, requires = "force")]
         give_up: bool,
+        /// Delete nothing, but take an orb that was given up off that list, once you have deleted
+        /// its sandbox at Boat yourself or closed the account: orbd stops trying to delete it.
+        #[arg(long, conflicts_with_all = ["min_asleep_mins", "force", "give_up"])]
+        drop_given_up: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -830,13 +834,19 @@ fn main() -> anyhow::Result<()> {
             min_asleep_mins,
             force,
             give_up,
+            drop_given_up,
             op,
         }) => {
             let min_asleep = (!force)
                 .then(|| std::time::Duration::from_secs(min_asleep_mins.saturating_mul(60)));
             run_cli(&rt, op.json, async {
                 let socket = socket(&op.coordinator)?;
-                orbd::cli::orbs::delete(&socket, &orb, min_asleep, give_up, op.json).await
+                match drop_given_up {
+                    true => orbd::cli::orbs::drop_given_up(&socket, &orb, op.json).await,
+                    false => {
+                        orbd::cli::orbs::delete(&socket, &orb, min_asleep, give_up, op.json).await
+                    }
+                }
             })
         }
         Command::Coordinator(args) => {

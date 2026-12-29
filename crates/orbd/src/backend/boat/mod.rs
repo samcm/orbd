@@ -23,15 +23,18 @@ use super::{
     ComputeBackend, Place, PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{BOAT_BACKEND, BoatConfig};
+use crate::coordinator::store::RetiredUndeleted;
 use crate::model::{
     AllocationId, BackendCapabilities, BackendId, BackendProfileId, BackendScopeId,
-    CapabilityRequirements, CommandKey, DiskReport, ExecutionTarget, Location, MIB, PausePolicy,
-    PoolId, Resources, SleepCapability, SleepingCompute, SnapshotCapability, SpecTemplate, Support,
+    CapabilityRequirements, CommandKey, DiskReport, ExecutionTarget, Location, MIB, OperationId,
+    OrbId, PausePolicy, PoolId, Resources, SleepCapability, SleepingCompute, SnapshotCapability,
+    SpecTemplate, Support,
 };
 use crate::secrets::SecretKey;
 use anyhow::Context;
 use async_trait::async_trait;
 use futures::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -120,6 +123,7 @@ impl BoatBackend {
         idle_orb_ttl_days: u64,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
+        cancelled: HashSet<OperationId>,
     ) -> BackendHandle {
         if !(1..DISK_KEPT_DAYS).contains(&idle_orb_ttl_days) {
             tracing::warn!(
@@ -130,7 +134,7 @@ impl BoatBackend {
             );
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let executor = Self::executor(config, state_dir, key, tx).await;
+        let executor = Self::executor(config, state_dir, key, &cancelled, tx).await;
         let executor = executor.map_err(|e| {
             let why = format!("{e:#}");
             tracing::error!(
@@ -160,6 +164,7 @@ impl BoatBackend {
         config: &BoatConfig,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
+        cancelled: &HashSet<OperationId>,
         events: tokio::sync::mpsc::UnboundedSender<super::BackendEvent>,
     ) -> anyhow::Result<Arc<executor::Executor>> {
         let api_key = std::fs::read_to_string(&config.api_key_file)
@@ -170,13 +175,13 @@ impl BoatBackend {
         }
         let api = api::Client::new(&config.api_url, api_key.to_owned().into())?;
         let executor = executor::Executor::open(
-            &state_dir.join("boat.sqlite"),
+            &state_dir.join(STORE),
             api,
             key,
             (config.auto_stop_secs > 0).then_some(config.auto_stop_secs),
             events,
         )?;
-        executor.recover().await?;
+        executor.recover(cancelled).await?;
         executor.watch();
         Ok(executor)
     }
@@ -195,6 +200,31 @@ impl BoatBackend {
             ))),
         }
     }
+}
+
+/// The executor's store, in the coordinator's state directory.
+const STORE: &str = "boat.sqlite";
+
+/// The ids at Boat of the sandboxes of `orbs`, as far as the store can be read and has them.
+pub(crate) fn sandbox_ids(
+    state_dir: &std::path::Path,
+    orbs: &[RetiredUndeleted],
+) -> HashMap<OrbId, String> {
+    let mut ids = HashMap::new();
+    if orbs.is_empty() {
+        return ids;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let Ok(db) = rusqlite::Connection::open_with_flags(state_dir.join(STORE), flags) else {
+        return ids;
+    };
+    for o in orbs {
+        let sql = "SELECT sandbox_id FROM sandboxes WHERE orb_id = ?1 AND sandbox_id IS NOT NULL";
+        if let Ok(id) = db.query_row(sql, [o.id.to_string()], |r| r.get(0)) {
+            ids.insert(o.id, id);
+        }
+    }
+    ids
 }
 
 fn capabilities() -> BackendCapabilities {

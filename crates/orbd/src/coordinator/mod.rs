@@ -159,6 +159,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             config.idle_orb_ttl_days,
             &state_dir,
             key.clone(),
+            db.call(|c| store::cancelled(c)).await?,
         );
         handles.push(boat.await);
     }
@@ -219,7 +220,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             orbs = %orbs.join(", "),
             "{} orbs live on {backend}, which is not configured: they can neither wake, pause \
              nor be deleted, and what runs there goes on. Put its section (`{backend}:`) \
-             back until they are deleted; `orbd orb delete --force --give-up` forgets one",
+             back until they are deleted; `orbd orb delete --force --give-up` frees a thread \
+             of its orb before that",
             orbs.len()
         );
     }
@@ -273,6 +275,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         moves,
         unknown,
         backups: admin.backups(),
+        state_dir: state_dir.clone(),
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

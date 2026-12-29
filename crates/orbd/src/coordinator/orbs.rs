@@ -39,6 +39,7 @@ pub struct OrbsService {
     pub(super) providers_down: crate::amp::provider::Down,
     pub(super) unknown: super::found::Views,
     pub(super) backups: crate::backend::fleet::backup::Handle,
+    pub(super) state_dir: std::path::PathBuf,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -103,6 +104,7 @@ impl Orbs for OrbsService {
                 .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
                 .collect(),
             places: self.places(&live, &snap),
+            given_up: self.given_up().await.map_err(internal)?,
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
@@ -193,15 +195,14 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::DeleteOrbResponse>, Status> {
         let r = request.into_inner();
         let min_asleep = (!r.force).then(|| Duration::from_secs(r.min_asleep_secs));
-        let message = self
-            .job(
-                &r.amp_orb_id,
-                OperatorJob::Delete {
-                    min_asleep,
-                    give_up: r.give_up,
-                },
-            )
-            .await?;
+        let job = match r.drop_given_up {
+            true => OperatorJob::DropGivenUp,
+            false => OperatorJob::Delete {
+                min_asleep,
+                give_up: r.give_up,
+            },
+        };
+        let message = self.job(&r.amp_orb_id, job).await?;
         Ok(Response::new(pb::DeleteOrbResponse { message }))
     }
 
@@ -848,6 +849,21 @@ impl OrbsService {
         let outside = offering.and_then(|o| outside_pool(o, pool));
         let closed = || backend?.closed(at).map(|c| format!("its agent is {c}"));
         outside.or_else(closed)
+    }
+
+    async fn given_up(&self) -> anyhow::Result<Vec<pb::GivenUpOrb>> {
+        let mut orbs = self.db.call(|c| store::retired_undeleted(c)).await?;
+        orbs.retain(|o| o.off_agents());
+        // Boat may not be configured or started, so its executor is not asked.
+        let mut ids = crate::backend::boat::sandbox_ids(&self.state_dir, &orbs);
+        let pb = |o: store::RetiredUndeleted| pb::GivenUpOrb {
+            external_id: ids.remove(&o.id).unwrap_or_default(),
+            backend_id: o.location.backend_id().to_string(),
+            amp_orb_id: o.amp_orb_id,
+            since_unix_ms: o.retired_ms,
+            failed: o.failed.unwrap_or_default(),
+        };
+        Ok(orbs.into_iter().map(pb).collect())
     }
 
     /// The backends that are places themselves, and the orb types that go there last.

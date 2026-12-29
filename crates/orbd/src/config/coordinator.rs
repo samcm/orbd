@@ -752,8 +752,9 @@ impl CoordinatorConfig {
                 if let Some(p) = o.pool.as_ref().filter(|p| **p != b.pool) {
                     return inv(format!(
                         "offering {} runs on Boat but is in pool {p}, and Boat in pool {}: no \
-                         orb could start. Remove its `pool`, or write `pool: {p}` under `boat:`",
-                        o.id, b.pool
+                         orb could start. Write `pool: {}` in the offering, or `pool: {p}` under \
+                         `boat:`",
+                        o.id, b.pool, b.pool
                     ));
                 }
             }
@@ -1143,7 +1144,9 @@ mod tests {
             e.contains("offering b runs on Boat but is in pool spot"),
             "{e}"
         );
-        assert!(e.contains("write `pool: spot` under `boat:`"), "{e}");
+        assert!(e.contains("Write `pool: default` in the offering"), "{e}");
+        let e = load(", pool: cloud", "    pool: spot\n").unwrap_err();
+        assert!(e.contains("Write `pool: cloud` in the offering"), "{e}");
     }
 
     /// One wake command cannot tell which pool's hosts are needed.

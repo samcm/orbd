@@ -34,7 +34,7 @@ use crate::model::{
 use crate::secrets::{PermittedGuestEnv, SecretKey, env_file, redact};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -376,7 +376,9 @@ struct StartsRefused {
 
 fn api_failure(what: &str, e: &ApiError) -> CommandFailure {
     let code = match e.status() {
-        Some(401 | 402 | 403 | 429) => FailureCode::QuotaExceeded,
+        Some(402 | 429) => FailureCode::QuotaExceeded,
+        // It refuses the key, not an orb.
+        Some(401 | 403) => FailureCode::BackendUnavailable,
         Some(s) if s >= 500 => FailureCode::BackendUnavailable,
         None => FailureCode::BackendUnavailable,
         Some(_) => FailureCode::BackendFailure,
@@ -937,8 +939,9 @@ impl Executor {
         });
     }
 
-    /// Startup: report results the core may not have committed, re-run the rest.
-    pub async fn recover(self: &Arc<Self>) -> anyhow::Result<()> {
+    /// Startup: report results the core may not have committed, re-run the rest, of which those
+    /// `cancelled` while this store could not be told only end.
+    pub async fn recover(self: &Arc<Self>, cancelled: &HashSet<OperationId>) -> anyhow::Result<()> {
         let (done, open) = self
             .db
             .call(|c| {
@@ -972,7 +975,11 @@ impl Executor {
             self.emit(BackendEvent::Completed { key, outcome });
         }
         for op in open {
-            self.run(op);
+            let token = CancellationToken::new();
+            if cancelled.contains(&op) {
+                token.cancel();
+            }
+            self.run_with(op, token);
         }
         Ok(())
     }
@@ -1125,12 +1132,13 @@ impl Executor {
 
     /// Executes `op` in the background unless it already runs.
     fn run(self: &Arc<Self>, op: OperationId) {
-        let token = {
-            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if running.contains_key(&op) {
-                return;
-            }
-            running.entry(op).or_default().clone()
+        self.run_with(op, CancellationToken::new());
+    }
+
+    fn run_with(self: &Arc<Self>, op: OperationId, token: CancellationToken) {
+        match lock(&self.running).entry(op) {
+            Entry::Occupied(_) => return,
+            Entry::Vacant(v) => v.insert(token.clone()),
         };
         let this = self.clone();
         tokio::spawn(async move {

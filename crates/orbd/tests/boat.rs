@@ -1477,116 +1477,252 @@ fn boat_takes_the_orbs_of_its_pool_until_it_is_retired() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     assert_eq!(fake.lock().unwrap().creates(), 1);
 
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let from = yaml.find("boat:\n").unwrap();
-    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
-    change_config(&mut c, &boat, "");
+    remove_boat(&mut c);
     let status = status_of(&c);
     assert!(status["places"].is_null());
     assert!(problem(&status, "backend_not_configured").is_none());
 }
 
-/// An orb whose backend is gone for good can be given up, but only with `--give-up`.
-#[test]
-fn an_orb_on_a_removed_boat_can_be_given_up() {
-    let (fake, url) = FakeBoat::start();
-    let mut c = cloud(&url);
-    c.start_coordinator("");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let from = yaml.find("boat:\n").unwrap();
-    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
-    change_config(&mut c, &boat, "");
-    assert!(problem(&status_of(&c), "backend_not_configured").is_some());
-    let given_up = c.admin(&GIVE_UP);
-    assert_ok(&given_up, "give up");
-    for part in [
-        "forgotten here",
-        "lost the orb's files",
-        "cost money",
-        "name is amp-1",
-    ] {
-        assert!(
-            given_up.stdout.contains(part),
-            "{part}: {}",
-            given_up.stdout
-        );
-    }
-    assert!(problem(&status_of(&c), "backend_not_configured").is_none());
-    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
-}
-
 const GIVE_UP: [&str; 5] = ["orb", "delete", "--force", "--give-up", "amp-1"];
+const DROP: [&str; 4] = ["orb", "delete", "--drop-given-up", "amp-1"];
 
-/// Boat did not do a delete, but would now: it is asked again before the orb is forgotten.
-#[test]
-fn giving_up_deletes_what_boat_can_delete() {
-    let (fake, url) = FakeBoat::start();
-    let mut c = boat_cluster(&url);
-    c.start_coordinator("");
-    for orb in ["amp-1", "amp-2"] {
-        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
-    }
-    fake.lock().unwrap().down = true;
-    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
-    assert_ne!(c.dispatch("delete", "amp-1", &short).code, 0);
-    fake.lock().unwrap().down = false;
-    let deleted = c.admin(&GIVE_UP);
-    assert_ok(&deleted, "give up");
-    assert!(
-        deleted.stdout.contains("amp-1 deleted"),
-        "{}",
-        deleted.stdout
-    );
-    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
-
-    // It refuses the key, and so the delete.
-    fake.lock().unwrap().key_revoked = true;
-    let forgotten = c.admin(&["orb", "delete", "--force", "--give-up", "amp-2"]);
-    assert_ok(&forgotten, "give up");
-    let said = "amp-2 forgotten";
-    assert!(forgotten.stdout.contains(said), "{}", forgotten.stdout);
-    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
-    assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-2"));
+/// The configuration without its `boat:` section, after a restart. Returns the old one.
+fn remove_boat(c: &mut Cluster) -> String {
+    let yaml = std::fs::read_to_string(c.root().join("coordinator.yaml")).unwrap();
+    let from = yaml.find("boat:\n").unwrap();
+    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
+    change_config(c, &boat, "");
+    yaml
 }
 
-/// Boat is configured, but its key is gone.
+/// What `orbd status` says of the given-up amp-1.
+fn given_up(c: &Cluster) -> Option<String> {
+    let status = status_of(c);
+    let p = problem(&status, "orb_given_up")?;
+    assert_eq!(p["amp_orb_ids"], json!(["amp-1"]));
+    Some(p["message"].as_str().unwrap().to_owned())
+}
+
+fn wait_deleted(fake: &Mutex<FakeBoat>, c: &Cluster) {
+    wait_until(Duration::from_secs(60), "the delete", || {
+        fake.lock().unwrap().sandboxes.is_empty() && given_up(c).is_none()
+    });
+}
+
+/// Boat refuses the key: the thread is free at once, and the sandbox is listed until Boat has
+/// deleted it, also after a restart.
 #[test]
-fn an_orb_on_a_boat_that_is_not_started_can_be_given_up() {
-    let (_fake, url) = FakeBoat::start();
+fn a_given_up_orb_is_listed_until_boat_has_deleted_it() {
+    let (fake, url) = FakeBoat::start();
     let mut c = boat_cluster(&url);
     c.start_coordinator("");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    c.kill_coordinator();
-    std::fs::remove_file(c.root().join("boat-key")).unwrap();
-    c.start_coordinator("");
-    assert_ok(&c.admin(&GIVE_UP), "give up");
+    let id = fake
+        .lock()
+        .unwrap()
+        .sandboxes
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    fake.lock().unwrap().key_revoked = true;
+    let failed = c.dispatch("delete", "amp-1", &[]);
+    assert_ne!(failed.code, 0);
+    assert!(!output(&failed).contains("quota"), "{}", output(&failed));
+
+    let said = c.admin(&GIVE_UP);
+    assert_ok(&said, "give up");
+    for part in ["amp-1 given up", "lost its files", "cost money"] {
+        assert!(said.stdout.contains(part), "{part}: {}", said.stdout);
+    }
     assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-1"));
+    wait_until(Duration::from_secs(20), "Boat's refusal", || {
+        given_up(&c).unwrap().contains("(last: ")
+    });
+    let listed = given_up(&c).unwrap();
+    for part in [&id, "cost money", "goes on trying"] {
+        assert!(listed.contains(part), "{part}: {listed}");
+    }
+    let again = output(&c.admin(&GIVE_UP));
+    assert!(again.contains("given up already"), "{again}");
+
+    c.kill_coordinator();
+    fake.lock().unwrap().key_revoked = false;
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
 }
 
-/// `boat:` goes while a spawn is under way, whose end nobody can tell any more.
+/// The thread starts over while the old sandbox is deleted, and only that one.
 #[test]
-fn an_orb_with_an_unfinished_spawn_can_be_given_up() {
+fn a_thread_that_gave_its_orb_up_starts_an_empty_one() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let old = fake
+        .lock()
+        .unwrap()
+        .sandboxes
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb");
+    wait_until(Duration::from_secs(20), "the delete", || {
+        !fake.lock().unwrap().sandboxes.contains_key(&old)
+    });
+    assert_eq!(fake.lock().unwrap().only().state, "ready");
+    assert_ne!(c.admin(&DROP).code, 0, "nothing is given up any more");
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+/// `boat:` is gone: the sandbox stays listed until it is back, or the operator drops it.
+#[test]
+fn a_given_up_orb_waits_for_boat_to_be_configured() {
     let (fake, url) = FakeBoat::start();
     let mut c = cloud(&url);
     c.start_coordinator("");
-    fake.lock().unwrap().slow_create = Duration::from_secs(8);
-    let spawn = c.dispatch_bg("spawn", "amp-1", &[]);
-    wait_until(Duration::from_secs(20), "the create", || {
-        fake.lock().unwrap().creates() == 1
-    });
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let from = yaml.find("boat:\n").unwrap();
-    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
-    change_config(&mut c, &boat, "");
-    let began = std::time::Instant::now();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let with = remove_boat(&mut c);
+    assert!(problem(&status_of(&c), "backend_not_configured").is_some());
+    assert_ne!(c.admin(&DROP).code, 0, "it is not given up");
     assert_ok(&c.admin(&GIVE_UP), "give up");
-    assert!(began.elapsed() < Duration::from_secs(20), "it waited");
-    assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-1"));
-    drop(spawn);
+    assert!(problem(&status_of(&c), "backend_not_configured").is_none());
+    let listed = given_up(&c).unwrap();
+    let id = fake
+        .lock()
+        .unwrap()
+        .sandboxes
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    assert!(listed.contains(&id), "{listed}");
+    assert!(
+        listed.contains("`boat:` is in the configuration again"),
+        "{listed}"
+    );
+
+    std::fs::write(c.root().join("coordinator.yaml"), with).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    remove_boat(&mut c);
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    assert!(given_up(&c).is_some());
+    assert_ok(&c.admin(&DROP), "drop");
+    assert_eq!(given_up(&c), None);
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+/// Without its key Boat is configured but not started, and no command says otherwise.
+#[test]
+fn an_orb_on_a_boat_without_its_key_says_so() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_coordinator();
+    let key = c.root().join("boat-key");
+    std::fs::remove_file(&key).unwrap();
+    c.start_coordinator("");
+    let show = output(&c.admin(&["orb", "show", "amp-1"]));
+    assert!(show.contains("Boat was not started"), "{show}");
+    for said in [&show, &output(&c.admin(&["orb", "list"]))] {
+        assert!(!said.contains("configur"), "{said}");
+    }
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    let listed = given_up(&c).unwrap();
+    assert!(listed.contains("once boat is started"), "{listed}");
+
+    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+}
+
+/// The coordinator stops while Boat is down, until the delete's deadline has passed.
+#[test]
+fn a_given_up_orb_outlives_its_deadlines() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().down = true;
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    std::thread::sleep(Duration::from_secs(2));
+    c.kill_coordinator();
+    let dir = c.root().join("coordinator");
+    for (db, table) in [("coordinator", "commands"), ("boat", "receipts")] {
+        let db = rusqlite::Connection::open(dir.join(format!("{db}.sqlite"))).unwrap();
+        let sql = format!(
+            "UPDATE {table} SET work_deadline_ms = work_deadline_ms - 600000,
+                 cleanup_deadline_ms = cleanup_deadline_ms - 600000"
+        );
+        assert!(db.execute(&sql, []).unwrap() > 0);
+    }
+    c.start_coordinator("");
+    assert!(given_up(&c).is_some());
+    c.kill_coordinator();
+    fake.lock().unwrap().down = false;
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+}
+
+/// A spawn is under way when its orb is given up: it fails at once, and never starts the orb,
+/// whether Boat is there or comes back later.
+#[test]
+fn a_given_up_orb_does_not_start() {
+    for lose_key in [false, true] {
+        let (fake, url) = FakeBoat::start();
+        let mut c = boat_cluster(&url);
+        c.start_coordinator("");
+        fake.lock().unwrap().slow_create = Duration::from_secs(4);
+        let spawn = c.dispatch_bg("spawn", "amp-1", &[]);
+        wait_until(Duration::from_secs(20), "the create", || {
+            fake.lock().unwrap().creates() == 1
+        });
+        let key = c.root().join("boat-key");
+        if lose_key {
+            c.kill_coordinator();
+            std::fs::remove_file(&key).unwrap();
+            c.start_coordinator("");
+        }
+        let began = std::time::Instant::now();
+        assert_ok(&c.admin(&GIVE_UP), "give up");
+        assert!(began.elapsed() < Duration::from_secs(3), "it waited");
+        if lose_key {
+            assert!(given_up(&c).is_some());
+            c.kill_coordinator();
+            std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
+            c.start_coordinator("");
+        }
+        assert_ne!(spawn.join().unwrap().code, 0);
+        wait_until(Duration::from_secs(60), "the delete", || {
+            let f = fake.lock().unwrap();
+            f.keys.len() == 1 && f.sandboxes.is_empty()
+        });
+        let f = fake.lock().unwrap();
+        assert_eq!(f.count("/exec"), 0, "it was started: {:?}", f.calls);
+    }
+}
+
+/// Closing the last agent of an orb type sends its new orbs to Boat, which costs money.
+#[test]
+fn closing_an_agent_says_that_new_orbs_go_to_boat() {
+    let (_fake, url) = FakeBoat::start();
+    let (mut c, on_agent) = boat_first(&url);
+    c.start_all();
+    c.wait_connected(1);
+    let closed = c.admin(&["agent", "close", "agent-a"]);
+    assert_ok(&closed, "close");
+    let says = "go to Boat now, if it takes them (`orbd status` says so), and it bills for them";
+    assert!(closed.stdout.contains(says), "{}", closed.stdout);
+    assert!(closed.stdout.contains(&on_agent), "{}", closed.stdout);
 }
 
 /// An orb that never started follows its type out of Boat's pool, and in again.
