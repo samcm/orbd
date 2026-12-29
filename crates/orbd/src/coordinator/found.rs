@@ -14,10 +14,11 @@
 //! Nor does a new coordinator make any new orb until an operator says that all hosts are back
 //! ([`store::hosts_unconfirmed`]): an orb without a backup is not known before its host is.
 
-use super::core::{Core, Msg, demand};
+use super::core::{Core, Msg, Step, demand, refuse};
 use super::hosts::{OrbReply, name};
 use super::store::{self, sane_generation};
 use super::stored;
+use super::types::{Req, Status};
 use crate::backend::ObservedOrb;
 use crate::backend::fleet::backup;
 use crate::backend::fleet::backup::{At, Known, Said, Told};
@@ -111,6 +112,47 @@ impl Core {
             };
             let _ = tx.send(next(said)).await;
         });
+    }
+
+    /// An operator's delete of an orb whose agent was removed, and so cannot do it: the orb is
+    /// forgotten here, unless there is something to bring it back from.
+    pub(super) async fn delete_left_behind(&mut self, head: &Req, orb: OrbRecord) -> Result<Step> {
+        let (id, amp) = (orb.id, &orb.identity.amp_orb_id);
+        let stored = self
+            .db
+            .call(move |c| Ok(backup::last_backups(c)?.remove(&id)))
+            .await?
+            .filter(|r| r.damaged_ms.is_none());
+        let deleted = |u: &Unknown| matches!(u.state.last_known(), StableOrbState::Deleted);
+        let all = self.unknown_orbs.iter();
+        let mut others = all.filter(|((at, o), u)| *o == id && *at != orb.location && !deleted(u));
+        let instead = if stored.is_some() {
+            Some(format!(
+                "it is in the store: `orbd orb restore {amp}` says what would be lost, and brings \
+                 it back"
+            ))
+        } else if let Some(((at, _), _)) = others.next() {
+            let at = name(at);
+            Some(format!(
+                "{at} says that it has it: `orbd orb locate {amp} --on {at}` has that used"
+            ))
+        } else if self.backups.as_ref().is_some_and(|b| !b.is_ready()) {
+            Some("the store has not been read yet, and may have it: see `orbd status`".into())
+        } else {
+            None
+        };
+        let host = name(&orb.location);
+        if let Some(instead) = instead {
+            let why = format!("its agent {host} was removed, but {instead}");
+            let r = refuse(FailureCode::BackendUnavailable, why);
+            return self.finish_refused(head, Some(&orb), r).await;
+        }
+        tracing::warn!(orb = %id, %host, "an operator gives up an orb of a removed agent");
+        self.db
+            .call(move |c| store::give_up_orb(c, id, None, unix_ms_now()))
+            .await?;
+        let what = format!("delete: {host} was removed; the orb is forgotten here");
+        self.finish_plain(head, Status::Succeeded, &what).await
     }
 
     /// The agents other than `at` that say they have the orb, and may have it as it is.

@@ -919,6 +919,12 @@ impl Core {
                         .finish_plain(head, Status::Succeeded, "delete: orb already deleted")
                         .await;
                 }
+                if head.fingerprint == Some(store::by_operator(o.id))
+                    && self.orb_host(&o.location, o).removed
+                {
+                    let o = o.clone();
+                    return self.delete_left_behind(head, o).await;
+                }
                 // No host has it. Those with a copy are told to delete that, and the store what
                 // became of it.
                 if o.location.stored().is_some() {

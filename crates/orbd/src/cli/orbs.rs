@@ -795,7 +795,7 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     let host = o.host();
     if o.state == "lost" {
         h.push(format!(
-            "its agent {host} was removed, and no other agent has said that it has a copy. One that is away now may have one (`orbd agent list`), and says so once it is back; without a copy, the thread cannot go on"
+            "its agent {host} was removed, and no other agent has said that it has a copy. One that is away now may have one (`orbd agent list`), and says so once it is back. If the store has it, `orbd orb restore {id}` says what would be lost, and brings it back. Without either, `orbd orb delete --force {id}` lets its thread start over"
         ));
         return h;
     }

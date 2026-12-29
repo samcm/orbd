@@ -487,6 +487,9 @@ mod real_stores {
 
         refused(&c.admin(&["agent", "remove", A]), "its last backup is from");
         assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "agent remove");
+        // Its thread does not start over while there is this.
+        let delete = c.admin(&["orb", "delete", "amp-1", "--force"]);
+        refused(&delete, "`orbd orb restore amp-1`");
         refused(&restore(&c, &[]), "it was used again");
         let r = restore(&c, &["--lose-changes"]);
         assert_ok(&r, "restore");

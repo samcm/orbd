@@ -1291,8 +1291,8 @@ fn left_behind(agents: &[AgentJson], orbs: &[OrbJson], now: u64) -> Vec<Problem>
             .agent(id)
             .orbs(these().map(|o| o.amp_orb_id.as_str()))
             .hint(
-                "`orbd orb restore <orb> --to <agent>` brings one back from its backup; `orbd \
-                 orb delete --force <orb>` lets its thread start over"
+                "`orbd orb restore <orb> --to <agent>` brings one back from its backup; without \
+                 one, `orbd orb delete --force <orb>` lets its thread start over"
                     .into(),
             )
         })

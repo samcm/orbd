@@ -1403,6 +1403,18 @@ fn orbs_of_an_agent_removed_by_force_are_lost() {
         show.contains("no other agent has said that it has a copy"),
         "{show}"
     );
+
+    // As advised, the thread starts over: not by Amp's word.
+    c.start_agent("agent-b", "");
+    c.wait_connected(1);
+    let old = c.orb_id("amp-1");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0);
+    assert_ok(&c.admin(&["orb", "delete", "amp-1", "--force"]), "delete");
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains("was removed with these orbs"), "{status}");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ne!(c.orb_id("amp-1"), old, "a new orb");
+    assert!(c.fake_orb("agent-b", "amp-1").running);
 }
 
 /// A provider whose `amp` is this shell script, with one agent.
