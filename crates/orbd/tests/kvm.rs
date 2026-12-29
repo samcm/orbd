@@ -2223,6 +2223,8 @@ fn a_lost_host_is_restored_from_its_backup() {
     second.forward(store.url.rsplit(':').next().unwrap().parse().unwrap());
     let _vms = Vms(c.root().to_owned());
     c.start_all();
+    let begin = c.admin(&["orb", "backups", "--use-bucket"]);
+    assert_ok(&begin, "begin with the bucket");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     let on_a = orb_dir(&c);
     let on_b = c
@@ -2297,7 +2299,9 @@ fn a_lost_host_is_restored_from_its_backup() {
     assert_ok(&restored, "restore");
     eprintln!("restored in {:?}: {}", t.elapsed(), restored.stdout);
     assert!(
-        restored.stdout.contains("It was not used after that"),
+        restored
+            .stdout
+            .contains("No use of it after that is recorded"),
         "{}",
         restored.stdout
     );
