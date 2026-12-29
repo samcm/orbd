@@ -356,8 +356,9 @@ pub fn cancelled(c: &Connection) -> Result<HashSet<OperationId>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Records `orb` as deleted without a command: nobody has it any more.
-pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
+/// Records `orb` as deleted without a command: nobody has it any more. `after`: by the store,
+/// after this command, which this database may not know.
+pub fn give_up_orb(c: &mut Connection, orb: OrbId, after: Option<u64>, now: u64) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(rec) = get_orb(&tx, orb)? else {
         bail!("orb {orb} is gone");
@@ -367,7 +368,7 @@ pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
     }
     bury(&tx, &rec, now)?;
     // Later than anything that the store was told before.
-    let generation = rec.last_issued_generation + 1;
+    let generation = after.unwrap_or(rec.last_issued_generation + 1);
     tx.execute(
         "UPDATE orbs SET last_issued_generation = ?2 WHERE id = ?1",
         params![orb.to_string(), generation as i64],
@@ -1109,7 +1110,7 @@ pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
 
 /// Nothing is left of an orb that was given up, an operator says.
 pub fn drop_given_up(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
-    give_up_orb(c, orb, now)?;
+    give_up_orb(c, orb, None, now)?;
     let sql = "DELETE FROM delete_tombstones WHERE orb_id = ?1";
     c.execute(sql, [orb.to_string()])?;
     Ok(())

@@ -15,7 +15,7 @@ use super::core::{Core, Only, PlacementReport, Refusal, Step, demand, plus, refu
 use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
-use crate::backend::fleet::backup::{Handle, Stored};
+use crate::backend::fleet::backup::{Handle, Stored, deleted_later};
 use crate::backend::{CopyOrder, OrbHost};
 use crate::model::*;
 use anyhow::Result;
@@ -822,6 +822,23 @@ pub(super) enum Latest {
 }
 
 impl Core {
+    /// If the store says that `orb` was deleted, which this database, an old one, does not know:
+    /// records it. Nothing is deleted by that.
+    pub(super) async fn deleted_by_the_store(&self, orb: Option<&OrbRecord>) -> Result<bool> {
+        let read = self.backups.as_ref().is_some_and(|b| b.is_ready());
+        let Some(orb) = orb.filter(|_| read).cloned() else {
+            return Ok(false);
+        };
+        let call = self.db.call(move |c| {
+            let after = deleted_later(c, &orb)?;
+            if after.is_some() {
+                store::give_up_orb(c, orb.id, after, unix_ms_now())?;
+            }
+            Ok(after.is_some())
+        });
+        call.await
+    }
+
     /// Every start asks this first. This database may be an old one that was put back, or the orb
     /// used by another coordinator; what the store has tells. Until this process has read that,
     /// or if the store is not this coordinator's any more, no orb that is in the store starts.

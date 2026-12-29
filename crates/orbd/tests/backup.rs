@@ -1943,9 +1943,11 @@ fn restores_that_come_to_nothing() {
 }
 
 /// Puts `kept`, a database from before the orb went to agent-b, back: the store knows better,
-/// and nothing is done with the orb, nor said of it there, until an operator says where it is.
-fn an_older_database(store: &Store, c: &mut Cluster, kept: &[Option<Vec<u8>>], here: &str) {
+/// and nothing is done with the orb, nor said of it there, until agent-b says that it has it.
+fn an_older_database(store: &Store, c: &mut Cluster, kept: &[Option<Vec<u8>>]) {
+    let why = "which has that it was used on agent-b after that";
     let id = c.orb_id("amp-1");
+    used_on(c, store, B);
     c.kill_coordinator();
     c.signal_agent(B, "STOP"); // cut off; its orb runs
     put_db_back(c, kept);
@@ -1954,43 +1956,37 @@ fn an_older_database(store: &Store, c: &mut Cluster, kept: &[Option<Vec<u8>>], h
     c.start_agent(A, "");
     c.wait_connected(1);
     store_open(c);
-    let why = format!(
-        "the backup store says that the orb is on agent-b, and this database, which may be an \
-         old one, that it {here}"
-    );
-    refused(&c.dispatch("spawn", "amp-1", &[]), &why);
+    refused(&c.dispatch("spawn", "amp-1", &[]), why);
     // Longer than it takes to write to the store, or to back an orb up.
     std::thread::sleep(Duration::from_secs(6));
-    refused(&c.dispatch("spawn", "amp-1", &[]), &why);
-    assert_eq!(store.place(c)["agent"], B);
-    let locate = |on| c.admin(&["orb", "locate", "amp-1", "--on", on]);
-    assert_ne!(locate(A).code, 0);
-    if here.contains(A) {
-        let status = c.admin(&["status"]).stdout;
-        assert!(status.contains(&why), "{status}");
-    }
+    refused(&c.dispatch("spawn", "amp-1", &[]), why);
+    assert_eq!(store.place(c)["at"]["agent"], B);
+    let locate = c.admin(&["orb", "locate", "amp-1", "--on", A]);
+    assert_ne!(locate.code, 0, "{}", locate.stdout);
     c.signal_agent(B, "CONT");
-    c.wait_connected(2);
-    assert_ne!(locate(A).code, 0);
-    assert_ok(&locate(B), "locate");
+    wait_until(LONG, "the orb to be found", || info(c)["agent_id"] == B);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!((runs(c, A, id), runs(c, B, id)), (false, true));
-    assert_eq!((c.orb_id("amp-1"), &info(c)["agent_id"]), (id, &B.into()));
+    assert_eq!(c.orb_id("amp-1"), id);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     wait_backup(c);
 }
 
+/// The database is from when the orb ran on agent-a.
 #[test]
-fn an_old_database_and_a_restored_orb() {
+fn an_old_database_and_an_orb_that_ran() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-a");
     let kept = keep_db(&mut c, 2);
     store_open(&c);
+    change_disk(&disk(&c, A), 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
     lose(&mut c, A);
-    assert_ok(&restore(&c, &[]), "restore");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
-    an_older_database(&store, &mut c, &kept, "is on agent-a");
+    an_older_database(&store, &mut c, &kept);
 }
 
 #[test]
@@ -2005,20 +2001,26 @@ fn an_old_database_and_an_orb_that_was_brought_back() {
     let kept = keep_db(&mut c, 2);
     store_open(&c);
     assert_ok(&restore(&c, &["--deleted"]), "restore");
+    lose(&mut c, A);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
-    an_older_database(&store, &mut c, &kept, "was deleted");
+    an_older_database(&store, &mut c, &kept);
 }
 
-/// The database is from before agent-a was removed and its orb restored on agent-b, agent-a is
-/// back, the store does not answer, and a job for the orb is there at once.
+/// The database is from when the orb ran on agent-a, which is back; the orb woke on agent-b, the
+/// store does not answer, and a job for the orb is there at once.
 fn an_old_database_and_a_job_at_once(during: impl FnOnce(&Store)) -> (Cluster, Job) {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-a");
     let kept = keep_db(&mut c, 2);
     store_open(&c);
+    change_disk(&disk(&c, A), 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
     lose(&mut c, A);
-    assert_ok(&restore(&c, &[]), "restore");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    used_on(&c, &store, B);
     c.kill_coordinator();
     c.kill_agent(B);
     put_db_back(&c, &kept);
@@ -2041,42 +2043,47 @@ fn a_job_at_the_start_waits_for_the_store() {
     let (c, job) = an_old_database_and_a_job_at_once(|store| {
         store.fake.as_ref().unwrap().with(|s| s.fail = None);
     });
-    refused(&job, "the backup store says that the orb is on agent-b");
+    refused(&job, "which has that it was used on agent-b");
     assert!(!runs(&c, A, c.orb_id("amp-1")));
 }
 
-/// It does not wait long for a store that is away: here for the old copy, but nobody can know.
+/// It does not wait long for a store that is away. The agent itself does not start a copy.
 #[test]
 fn a_job_at_the_start_does_not_wait_long() {
     let (c, job) = an_old_database_and_a_job_at_once(|_| {});
-    assert_ok(&job, "spawn");
-    assert!(runs(&c, A, c.orb_id("amp-1")));
+    refused(&job, "this agent has only a copy of the orb");
+    assert!(!runs(&c, A, c.orb_id("amp-1")));
     let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
     assert!(log.contains("jobs go on without it"), "{log}");
 }
 
-/// Its agent says so too: the thread starts over.
+/// The store says so, or the agent that the database has it on: the thread starts over.
 #[test]
 fn an_old_database_and_a_deleted_orb() {
-    let store = Store::new("");
-    let mut c = asleep(&store, &[A], 3);
-    wait_backup(&c);
-    let old = c.orb_id("amp-1");
-    let kept = keep_db(&mut c, 1);
-    store_open(&c);
-    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
-    wait_until(LONG, "that it is deleted, in the store", || {
-        store.deleted(&c)
-    });
-    c.kill_coordinator();
-    put_db_back(&c, &kept);
-    c.start_coordinator("");
-    c.wait_connected(1);
-    store_open(&c);
-    let spawn = || c.dispatch("spawn", "amp-1", &[]).code == 0;
-    wait_until(LONG, "a new orb", spawn);
-    assert_ne!(c.orb_id("amp-1"), old);
-    assert!(store.deleted(&c));
+    for ran in [false, true] {
+        let store = Store::new("");
+        let mut c = asleep(&store, &[A], 3);
+        wait_backup(&c);
+        if ran {
+            assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        }
+        let old = c.orb_id("amp-1");
+        let kept = keep_db(&mut c, 1);
+        store_open(&c);
+        assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+        wait_until(LONG, "that it is deleted, in the store", || {
+            store.deleted(&c)
+        });
+        c.kill_coordinator();
+        put_db_back(&c, &kept);
+        c.start_coordinator("");
+        c.wait_connected(1);
+        store_open(&c);
+        let spawn = || c.dispatch("spawn", "amp-1", &[]).code == 0;
+        wait_until(LONG, "a new orb", spawn);
+        assert_ne!(c.orb_id("amp-1"), old);
+        assert!(store.deleted(&c));
+    }
 }
 
 /// A statement whose answer did not come may get there after the next one.
@@ -2086,12 +2093,15 @@ fn no_number_is_used_twice() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B, C], 3);
     wait_backup(&c);
+    use_it(&c, 1);
+    used_on(&c, &store, A);
     lose(&mut c, A);
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.fail_marks = true);
-    assert_ne!(restore(&c, &[]).code, 0);
+    assert_ne!(restore(&c, &["--lose-changes"]).code, 0);
     s.with(|s| s.fail_marks = false);
-    let to_c = c.admin(&["orb", "restore", "amp-1", "--to", C]);
+    let to_c = ["orb", "restore", "amp-1", "--lose-changes", "--to", C];
+    let to_c = c.admin(&to_c);
     assert_ok(&to_c, "restore on another agent");
     let log = s.with(|s| s.log.clone());
     let puts = log.iter().filter_map(|l| l.strip_prefix("PUT records/"));

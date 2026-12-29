@@ -920,7 +920,7 @@ impl Core {
                 if o.location.stored().is_some() {
                     let id = o.id;
                     self.db
-                        .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
+                        .call(move |c| store::give_up_orb(c, id, None, unix_ms_now()))
                         .await?;
                     tracing::info!(orb = %id, amp_orb_id = %head.amp_orb_id, "deleted an orb in the store");
                     return self
@@ -961,7 +961,13 @@ impl Core {
             }
             ReqAction::Spawn { .. } => {
                 let deleted = state.is_some_and(|s| is_known(s, &StableOrbState::Deleted));
-                if deleted {
+                if let Some(o) = orb.as_ref().filter(|_| deleted)
+                    && let Latest::No(r) = self.latest(o).await?
+                {
+                    // It was brought back since, and may run somewhere.
+                    return self.finish_refused(head, Some(o), r).await;
+                }
+                if deleted || self.deleted_by_the_store(orb.as_ref()).await? {
                     // Amp resets an orb by deleting it and spawning the same ORB_ID again.
                     // The deleted incarnation never runs again; the spawn creates a new
                     // one (new internal id, fresh disk, fresh placement).

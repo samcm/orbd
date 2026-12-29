@@ -927,7 +927,7 @@ pub(crate) fn overrule(c: &Connection, orb: OrbId) -> Result<()> {
 }
 
 /// What the store says of `orb` that is later than what this database has of it.
-fn later_than(c: &mut Connection, orb: &OrbRecord) -> Result<Option<String>> {
+fn later_than(c: &Connection, orb: &OrbRecord) -> Result<Option<String>> {
     let (at, issued, orb) = (At::of(orb), orb.last_issued_generation, orb.id);
     let mut overruled = c.prepare("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
     if overruled.exists([orb.to_string()])? {
@@ -958,6 +958,18 @@ fn later_than(c: &mut Connection, orb: &OrbRecord) -> Result<Option<String>> {
         (At::Store(_), _) => format!("another state of it, from {}", ago(word.at_ms)),
         (At::Deleted, _) => format!("that it was deleted {}", ago(word.at_ms)),
     }))
+}
+
+/// If the store says that `orb`, which this database has there, was deleted: after which of its
+/// commands. This database is an old one then.
+pub(crate) fn deleted_later(c: &Connection, orb: &OrbRecord) -> Result<Option<u64>> {
+    let mut overruled = c.prepare("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
+    if orb.location.stored().is_none() || overruled.exists([orb.id.to_string()])? {
+        return Ok(None);
+    }
+    let word = words(c, Some(orb.id))?.remove(&orb.id);
+    let later = |w: &Word| w.at == At::Deleted && w.generation >= orb.last_issued_generation;
+    Ok(word.filter(later).map(|w| w.generation))
 }
 
 /// A host refused to start `orb`, which is in the store as `v`: that was no use.
@@ -1850,12 +1862,15 @@ fn drop_task(c: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The orb as it is, if it is at rest at its agent and nothing wants it.
+/// The orb as it is, if it is at rest at its agent and nothing wants it. Not if the store knows of
+/// something later: a record of what an old database has would become the store's last word.
 fn resting(c: &Connection, id: OrbId) -> Result<Option<OrbRecord>> {
     let Some(orb) = store::get_orb(c, id)?.filter(|o| at_rest(&o.observation.state)) else {
         return Ok(None);
     };
-    let busy = store::open_command(c, id)?.is_some() || store::is_tombstoned(c, id)?;
+    let busy = store::open_command(c, id)?.is_some()
+        || store::is_tombstoned(c, id)?
+        || later_than(c, &orb)?.is_some();
     Ok((!busy).then_some(orb))
 }
 
@@ -2479,8 +2494,12 @@ impl Inner {
                     // What it read is this orb as it is.
                     true => resting_at(c, orb, &at)?
                         .is_some_and(|o| o.last_issued_generation == generation),
-                    false => store::get_orb(c, orb)?
-                        .is_some_and(|o| o.location == at || o.location.stored().is_some()),
+                    false => match store::get_orb(c, orb)? {
+                        Some(o) if o.location == at || o.location.stored().is_some() => {
+                            later_than(c, &o)?.is_none()
+                        }
+                        _ => false,
+                    },
                 })
             })
             .await

@@ -536,6 +536,14 @@ impl Core {
         }
         if let Some(k) = known.values().find(|k| !k.deleted) {
             let ago = crate::cli::age(unix_ms_now().saturating_sub(k.rest_ms));
+            if k.home.is_empty() && k.stored.is_some() {
+                return Ok(Some(format!(
+                    "the thread's orb is in the store as it was {ago} ago, which this \
+                     coordinator's database, an old one, does not know. `orbd orb restore {amp}` \
+                     brings it back, or let the thread start over (`orbd orb delete --force \
+                     {amp}`)"
+                )));
+            }
             return Ok(Some(format!(
                 "the thread's orb was on {}, which does not say now that it has it. Connect that \
                  agent, or bring the orb back from its backup, made {ago} ago (`orbd orb restore \
