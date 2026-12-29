@@ -178,6 +178,28 @@ impl Store {
         })
     }
 
+    fn names(&self, prefix: &str) -> Vec<String> {
+        let all = self.rt.block_on(self.remote().list(prefix)).unwrap();
+        all.into_iter().map(|(n, _)| n).collect()
+    }
+
+    fn put(&self, name: &str) {
+        let remote = self.remote();
+        self.rt.block_on(async {
+            remote.check().await.unwrap();
+            remote.put(name, vec![7; 99].into()).await.unwrap();
+        });
+    }
+
+    /// Whether `orbd status` says that nothing is cleared.
+    #[track_caller]
+    fn check_status(&self, c: &Cluster, wrong: bool) {
+        store_open(c);
+        let status = c.admin(&["status"]).stdout;
+        let says = status.contains("nothing is deleted from the store, which grows");
+        assert_eq!(says, wrong, "{status}");
+    }
+
     /// The newest statement of where the one orb is; null: there is none.
     fn place(&self, c: &Cluster) -> serde_json::Value {
         let names = self.check(c).into_iter();
@@ -238,6 +260,24 @@ impl Store {
             file.display()
         );
         std::fs::write(&path, format!("{yaml}{backup}")).unwrap();
+    }
+}
+
+/// The tasks that stored what is there of orbs.
+fn tasks(store: &Store) -> std::collections::BTreeSet<String> {
+    let names = store.names("data/").into_iter();
+    names
+        .map(|n| n.split('/').nth(2).unwrap().to_owned())
+        .collect()
+}
+
+/// Another start of the coordinator, with these failpoints; `agents`: waits for that many.
+fn restart(c: &mut Cluster, failpoints: &str, agents: usize) {
+    c.kill_coordinator();
+    c.start_coordinator(failpoints);
+    if agents > 0 {
+        c.wait_connected(agents);
+        store_open(c);
     }
 }
 
@@ -452,6 +492,60 @@ mod real_stores {
             "pause after the restore",
         );
         wait_backup(&c);
+    }
+
+    /// What nothing needs any more goes from the store: memory that was used, what later states
+    /// replaced, and what no record names. All that is needed stays, also if the coordinator dies
+    /// in between.
+    #[test]
+    fn a_store_is_cleared() {
+        let store = Store::new("cleared");
+        let mut c = asleep(&store, &[A, B], 24);
+        wait_backup(&c);
+        restart(&mut c, "coordinator::clear::times=return(1/3600)", 2);
+        let first = store.names("data/");
+        assert_eq!(
+            tasks(&store).len(),
+            2,
+            "of the disk and the memory: {first:?}"
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(store.names("data/"), first, "all is needed while it sleeps");
+        store.check(&c);
+
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        wait_until(LONG, "the used memory to go", || tasks(&store).len() == 1);
+        store.check(&c);
+        change_disk(&disk(&c, A), 1);
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        wait_backup(&c);
+        let id = c.orb_id("amp-1");
+        let stray = format!("data/orb-{id}/{0}/{0}", "ab".repeat(16));
+        store.put(&stray);
+        restart(
+            &mut c,
+            "coordinator::clear::times=return(1/3600);coordinator::clear::deleted=1*return",
+            0,
+        );
+        c.wait_coordinator_crash(LONG);
+        restart(&mut c, "coordinator::clear::times=return(1/3600)", 2);
+        wait_until(LONG, "what is replaced to go", || {
+            let records = store.names("records/");
+            let full = records.iter().filter(|n| n.ends_with("-full")).count();
+            full == 1 && !store.names("data/").contains(&stray)
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        store.check(&c);
+        assert_eq!(info(&c)["backup_current"], true);
+
+        // It is whole, with its memory.
+        let was = std::fs::read(disk(&c, A)).unwrap();
+        c.kill_agent(A);
+        c.wait_connected(1);
+        let j = c.dispatch("spawn", "amp-1", &[]);
+        assert_ok(&j, "spawn elsewhere");
+        assert!(said(&j).contains("restoring from memory checkpoint"));
+        assert!(std::fs::read(disk(&c, B)).unwrap() == was, "the same disk");
     }
 
     /// All that is left is the bucket and the key.
@@ -807,6 +901,84 @@ fn a_deleted_orb() {
     );
     wait_backup(&c);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete again");
+}
+
+/// A deleted orb can be brought back for a while. Then its disk goes from the store, and what says
+/// that it was deleted stays.
+#[test]
+fn a_deleted_orb_is_cleared() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    restart(&mut c, "coordinator::clear::times=return(1/8)", 2);
+    let disk_of = || store.names("data/").len();
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    wait_until(LONG, "that it is deleted, in the store", || {
+        store.deleted(&c)
+    });
+    assert_ok(&restore(&c, &["--deleted"]), "restore");
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(!tasks(&store).is_empty());
+    store.check(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete again");
+    wait_until(LONG, "its disk to go", || disk_of() == 0);
+    assert!(
+        store
+            .names("records/")
+            .iter()
+            .any(|n| n.ends_with("-place"))
+    );
+    let gone = "the store has nothing of its disk any more";
+    refused(&restore(&c, &["--deleted"]), gone);
+    assert!(!c.admin(&["orb", "backups"]).stdout.contains("amp-1"));
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains("damaged"), "{status}");
+    // A new coordinator does not take it for lost.
+    c.kill_coordinator();
+    let n = new_coordinator(&store, &c, &[]);
+    store_open(&n);
+    assert!(!n.admin(&["status"]).stdout.contains("damaged"));
+    refused(&restore(&n, &["--deleted"]), gone);
+}
+
+/// What is not known here may need anything: nothing of the orb goes then. Nor does anything where
+/// the store does not allow it, which the status says.
+#[test]
+fn what_is_not_cleared() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    let stray = format!("data/orb-{id}/{0}/{0}", "ab".repeat(16));
+    let unknown = format!("records/orb-{id}/999999999999-{}-full", "cd".repeat(16));
+    let goes = |c: &Cluster, what: &str| {
+        store.check_status(c, false);
+        wait_until(LONG, what, || !store.names("data/").contains(&stray));
+    };
+    store.put(&stray);
+    store.fake.as_ref().unwrap().with(|s| s.keeps_all = true);
+    let times = "coordinator::clear::times=return(1/3600)";
+    restart(&mut c, times, 1);
+    store.check_status(&c, true);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(store.names("data/").contains(&stray));
+    assert_eq!(info(&c)["backup_current"], true, "it does without");
+    store.fake.as_ref().unwrap().with(|s| s.keeps_all = false);
+    restart(&mut c, times, 1);
+    goes(&c, "the stray object");
+
+    store.put(&stray);
+    store.put(&unknown);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(store.names("data/").contains(&stray));
+    store
+        .fake
+        .as_ref()
+        .unwrap()
+        .with(|s| s.objects.remove(&unknown));
+    goes(&c, "the stray object once nothing is unknown");
+    store.check(&c);
 }
 
 /// An orb that was fetched is stored from there with little that is new. A record that cannot be

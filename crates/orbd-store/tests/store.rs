@@ -397,6 +397,15 @@ async fn a_real_store() {
         ..r.last().manifest
     };
     assert!(is_damage(&e.get(&gone).await.unwrap_err()));
+
+    e.remote.check_delete().await.unwrap().unwrap();
+    for _ in 0..2 {
+        e.remote
+            .delete(&r.last().manifest.name(SCOPE))
+            .await
+            .unwrap();
+    }
+    assert!(is_damage(&e.get(&r.last().manifest).await.unwrap_err()));
 }
 
 /// Not a test: prints how fast the file `ORBD_TEST_DISK` goes to the store in `ORBD_TEST_S3`

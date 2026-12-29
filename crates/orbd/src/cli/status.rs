@@ -656,6 +656,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
   backups_damaged     a backup is missing something in the store, or damaged there
+  store_not_cleared   what is not needed any more is not deleted from the store
+  store_large         the store holds more than `backup.warn_gib`
   backup_records_unreadable
                       records in the store that cannot be read
   orbs_left_behind    orbs whose agent was removed: bring them back from their backups
@@ -1389,6 +1391,9 @@ fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
             out += &format!(", {n} {what}");
         }
     }
+    if b.stored_bytes > 0 {
+        out += &format!("; the store holds {}", gib_short(b.stored_bytes));
+    }
     out + "\n"
 }
 
@@ -1534,6 +1539,33 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             format!("orbs are not backed up: {}", b.problem),
         ));
     }
+    if let Some(b) = &listed.backups {
+        if !b.not_cleared.is_empty() {
+            problems.push(
+                Problem::new(
+                    Severity::Warning,
+                    "store_not_cleared",
+                    format!(
+                        "nothing is deleted from the store, which grows: {}",
+                        b.not_cleared
+                    ),
+                )
+                .hint("`backup.access_key_id` has to be allowed to delete".into()),
+            );
+        }
+        if b.warn_bytes > 0 && b.stored_bytes > b.warn_bytes {
+            problems.push(Problem::new(
+                Severity::Warning,
+                "store_large",
+                format!(
+                    "the store holds {}, more than the {} of `backup.warn_gib`: once it is full, \
+                     no orb can be stored",
+                    gib_short(b.stored_bytes),
+                    gib_short(b.warn_bytes)
+                ),
+            ));
+        }
+    }
     let unreadable = listed.backups.iter().flat_map(|b| &b.unreadable).count();
     if unreadable > 0 {
         problems.push(
@@ -1647,6 +1679,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                     "running": b.running,
                     "not_covered": b.not_covered,
                     "waiting_since_unix_ms": since,
+                    "stored_bytes": b.stored_bytes,
+                    "not_cleared": Some(&b.not_cleared).filter(|p| !p.is_empty()),
                     "problem": Some(&b.problem).filter(|p| !p.is_empty()),
                 })
             }),

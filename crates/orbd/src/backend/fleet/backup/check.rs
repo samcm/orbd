@@ -32,6 +32,12 @@ pub(super) struct Check {
     done: Option<oneshot::Sender<pb::CheckReport>>,
 }
 
+impl Check {
+    pub(super) fn of(&self, scope: &str) -> bool {
+        self.scope == scope
+    }
+}
+
 /// What a check found.
 pub struct Checked {
     pub amp_orb_id: String,
@@ -98,21 +104,32 @@ impl Backups {
     /// Whether the store still has what the last whole backups need, by its listings: what is
     /// gone is found before it is needed.
     pub(super) async fn compare(&self, db: &Db) -> Result<()> {
-        for orb in db.call(|c| super::last_backups(c)).await?.into_keys() {
+        for (orb, row) in db.call(|c| super::last_backups(c)).await? {
+            if row.deleted_ms.is_some() {
+                continue;
+            }
             let last = super::last_record(orb, true, None);
             if let Some((row, sealed)) = db.call(last).await? {
                 let r = self.open_record(&row.name, &sealed)?;
-                let missing = self.lacks(&r).await?;
+                let missing = self.lacks(db, &row.name, &r).await?;
                 self.mark_bad(db, orb, missing).await?;
             }
         }
         Ok(())
     }
 
-    /// What the store lacks of the orb as it was, its memory too.
-    async fn lacks(&self, r: &super::Record) -> Result<Vec<String>> {
+    /// What the store lacks of the orb as it was, by the record `name`; of its memory only if that
+    /// is of use yet.
+    async fn lacks(&self, db: &Db, name: &str, r: &super::Record) -> Result<Vec<String>> {
+        let name = name.to_owned();
+        let keeps = move |c: &mut rusqlite::Connection| {
+            let mut st = c.prepare("SELECT 1 FROM memories WHERE backup = ?1")?;
+            Ok(st.exists([name])?)
+        };
         let mut missing = self.missing(&r.scope, r.disk()).await?;
-        if let Some(m) = &r.memory {
+        if let Some(m) = &r.memory
+            && db.call(keeps).await?
+        {
             missing.extend(self.absent(&r.scope, &m.manifest, &m.packs).await?);
         }
         Ok(missing)
@@ -152,7 +169,7 @@ impl Inner {
         let mut out = Checked {
             amp_orb_id: row.amp_orb_id,
             agent: agent.clone(),
-            damaged: b.lacks(&r).await.map_err(failed)?,
+            damaged: b.lacks(&self.db, &row.name, &r).await.map_err(failed)?,
             bytes: 0,
         };
         let away = || Status::unavailable(format!("{agent} is not connected"));

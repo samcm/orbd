@@ -136,7 +136,7 @@ pub struct BackupConfig {
     pub bucket: String,
     #[serde(default = "default_region")]
     pub region: String,
-    /// They need to read, write and list; not to delete. Agents never get them.
+    /// They need to read, write, list and delete. Agents never get them.
     pub access_key_id: String,
     pub secret_access_key_file: PathBuf,
     /// The key everything is encrypted with; made at the first start with an empty bucket.
@@ -153,6 +153,10 @@ pub struct BackupConfig {
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
+    /// `orbd status` warns when the store holds more: it cannot say how much room it has left.
+    /// Default 0: it does not.
+    #[serde(default)]
+    pub warn_gib: u64,
 }
 
 fn default_region() -> String {

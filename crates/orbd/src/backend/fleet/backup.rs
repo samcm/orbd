@@ -36,7 +36,7 @@
 //!   longest first.
 //! * An orb that sleeps is stored with its memory ([`Memory`]), which only this coordinator can
 //!   read.
-//! * Nothing is ever deleted from the store.
+//! * What nothing needs any more is deleted from the store ([`clear`]).
 //!
 //! ```text
 //! orbd.json                      which key the records need
@@ -47,12 +47,14 @@
 //! ```
 //!
 //! Crash points: `coordinator::backup::ordered`, `::recorded` (in the store, not yet here),
-//! `::saved`.
+//! `::saved`; `coordinator::clear::deleted` (from the store, not yet here).
 
 mod check;
+mod clear;
 mod owner;
 
 pub use check::Checked;
+pub use clear::cleared;
 
 use super::{AgentSlot, Inner, State};
 use crate::config::coordinator::BackupConfig;
@@ -383,6 +385,12 @@ struct Now {
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
+    /// What the store held when it was last listed.
+    bytes: u64,
+    /// Why the credentials may not delete, if so.
+    no_delete: Option<String>,
+    /// Why the last try to clear the store failed, if it did.
+    not_cleared: Option<String>,
     /// Orbs that are stored before any other, as soon as they are at rest.
     hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
@@ -395,6 +403,8 @@ pub struct Backups {
     /// Once the store is open.
     master: std::sync::OnceLock<crypto::Key>,
     after: Duration,
+    /// Bytes: more in the store is worth a warning. 0: never.
+    warn: u64,
     /// PEM, for the agents too.
     ca: String,
     /// Bytes a second of one transfer.
@@ -984,6 +994,7 @@ impl Backups {
                 .unwrap_or_else(|| state_dir.join("backup.key")),
             master: Default::default(),
             after: Duration::from_secs(c.after_secs),
+            warn: c.warn_gib.saturating_mul(1 << 30),
             ca,
             upload: c.upload_mbit.saturating_mul(1_000_000 / 8),
             download: c.download_mbit.saturating_mul(1_000_000 / 8),
@@ -1021,6 +1032,11 @@ impl Backups {
     async fn open(&self, db: &Db, use_bucket: bool) -> Result<()> {
         self.now().open = false;
         let by = self.remote.check().await?;
+        let no_delete = self.remote.check_delete().await?.err();
+        if let Some(why) = &no_delete {
+            tracing::error!(error = %why, "the store's credentials may not delete: nothing is cleared, and it grows without end");
+        }
+        self.now().no_delete = no_delete;
         let master = self.find_key(db, use_bucket).await?;
         let _ = self.master.set(master);
         // Not before the key fits: one that can do nothing there leaves it to the others.
@@ -1305,6 +1321,11 @@ impl Backups {
     /// The same, before the database says so.
     async fn will_be(&self, db: &Db, orb: OrbId, generation: u64, at: At) -> Result<()> {
         self.still_owns().await?;
+        let last = db.call(move |c| Ok(last_backups(c)?.remove(&orb)));
+        let deleted = last.await?.is_some_and(|r| r.deleted_ms.is_some());
+        if deleted && matches!(at, At::Store(_)) {
+            self.find(db, orb).await?; // it may just have been cleared
+        }
         let last = db.call(move |c| {
             let known = store::get_orb(c, orb)?.map(|o| o.last_issued_generation);
             let said = words(c, Some(orb))?.remove(&orb).map(|w| w.generation);
@@ -1385,6 +1406,11 @@ impl Backups {
         pb::BackupStatus {
             problem: now.problem.clone().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
+            stored_bytes: now.bytes,
+            warn_bytes: self.warn,
+            not_cleared: (now.no_delete.as_ref().or(now.not_cleared.as_ref()))
+                .cloned()
+                .unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -1412,6 +1438,10 @@ impl Backups {
         let missing = self.missing(&r.scope, r.disk()).await?;
         if !missing.is_empty() {
             let n = missing.len();
+            ensure!(
+                row.deleted_ms.is_none(),
+                "the orb was deleted, and the store has nothing of its disk any more"
+            );
             self.mark_bad(db, orb, missing).await?;
             bail!("the store lacks {n} of the backup's objects, or has them damaged");
         }
@@ -1633,12 +1663,14 @@ impl Inner {
             metrics::gauge!("orbd_backup_oldest_wait_seconds").set(waits as f64);
             let up = b.is_open() && b.now().problem.is_none();
             metrics::gauge!("orbd_backup_store_up").set(up as u8 as f64);
+            metrics::gauge!("orbd_backup_stored_bytes").set(n.stored_bytes as f64);
         }
     }
 
     async fn keep_backing_up(&self, b: &Backups) {
         while self.open_store(b).await {
             let mut compared: Option<Instant> = None;
+            let mut clearing = clear::Clearing::default();
             if let Err(e) = self.load_tasks(b).await {
                 tracing::warn!(error = %format!("{e:#}"), "the backups under way before are given up");
             }
@@ -1659,6 +1691,17 @@ impl Inner {
                     anyhow::Ok(())
                 };
                 let problem = tick.await.err().map(|e| format!("{e:#}"));
+                if problem.is_none() {
+                    let r = self.clear(b, &mut clearing).await;
+                    let why = r.err().map(|e| format!("{e:#}"));
+                    if let Some(e) = &why {
+                        tracing::warn!(error = %e, "the store is not cleared");
+                        clearing.give_up();
+                    }
+                    if clearing.is_done() || why.is_some() {
+                        b.now().not_cleared = why;
+                    }
+                }
                 let mut now = b.now();
                 if now.problem != problem {
                     match &problem {

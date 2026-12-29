@@ -10,7 +10,7 @@ use super::core::{
 use super::db::Db;
 use super::store::{self, CmdHistory, DeleteLeft};
 use super::types::{Req, ReqStatus, Status as ReqResult};
-use crate::backend::fleet::backup::last_backups;
+use crate::backend::fleet::backup::{cleared, last_backups};
 use crate::backend::{
     Availability, ComputeBackend, OrbDiskUse, PlacementCandidate, PlacementRequest,
 };
@@ -333,6 +333,7 @@ impl Orbs for OrbsService {
         let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
         let mut orbs: Vec<_> = stored
             .into_values()
+            .filter(|b| !b.deleted_ms.is_some_and(cleared))
             .map(|b| pb::StoredOrb {
                 later_unreadable: self.backups.later_unreadable(&b),
                 known: live.iter().any(|(o, ..)| o.id == b.orb),

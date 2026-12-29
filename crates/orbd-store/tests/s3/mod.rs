@@ -24,6 +24,8 @@ pub struct State {
     pub fail_data: bool,
     /// Takes no word of where an orb is (`records/...-place`).
     pub fail_marks: bool,
+    /// The credentials may not delete.
+    pub keeps_all: bool,
     /// Closes connections without an answer.
     pub cut: bool,
     /// Damages objects of these lengths, once their hash was checked.
@@ -221,6 +223,11 @@ fn answer(
                 return error(416, "InvalidRange");
             }
             (206, o.slice(a..(b + 1).min(o.len())))
+        }
+        "DELETE" if s.keeps_all => error(403, "AccessDenied"),
+        "DELETE" => {
+            s.objects.remove(&name);
+            (204, Bytes::new())
         }
         _ => error(405, "MethodNotAllowed"),
     }
