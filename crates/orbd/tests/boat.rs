@@ -410,7 +410,7 @@ fn new_orbs_spill_to_boat_only_when_the_agents_are_full() {
     c.wait_connected(1);
     let status = c.admin(&["status", "--json"]).stdout;
     assert!(
-        status.contains("pool_unused") && !status.contains("pool_empty"),
+        status.contains("pool_unused") && !status.contains("no_agent_for_type"),
         "{status}"
     );
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "third spawn");

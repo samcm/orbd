@@ -106,6 +106,7 @@ struct Listed {
     /// connect since.
     restored: Option<u64>,
     orb_type_pools: Vec<pb::OrbTypePool>,
+    wakes_agents: bool,
 }
 
 impl Listed {
@@ -128,49 +129,170 @@ impl Listed {
         }
     }
 
-    /// Orb types that no agent of their pool can take now, and agents in a pool of no type.
-    fn pool_problems(&self) -> Vec<Problem> {
-        if !self.named_pools() {
-            return Vec::new();
+    /// Orb types whose new orbs are all refused, for want of an agent rather than of room.
+    fn lacks(&self) -> Vec<Lack<'_>> {
+        let types = self.orb_type_pools.iter().filter(|t| !t.off_agents);
+        types.filter_map(|t| self.lack(t)).collect()
+    }
+
+    fn lack<'a>(&'a self, t: &'a pb::OrbTypePool) -> Option<Lack<'a>> {
+        let mut l = Lack {
+            orb_type: &t.orb_type,
+            pool: &t.pool,
+            nobody: true,
+            away: vec![],
+            astray: vec![],
+            unheard: vec![],
+        };
+        for a in self.agents.iter().filter(|a| a.state != "removed") {
+            let Some(pool) = &a.pool else {
+                l.unheard.push(a);
+                continue;
+            };
+            let here = *pool == t.pool;
+            l.nobody &= !here;
+            if !t.able_agents.contains(&a.agent_id) {
+                continue;
+            }
+            if here && a.state == "connected" {
+                return None;
+            } else if here {
+                l.away.push(a);
+            } else if self.unused(pool) {
+                l.astray.push(a);
+            }
         }
-        let agents = || self.agents.iter().filter(|a| a.state != "removed");
-        // One that has yet to connect since the coordinator started may be the one missed.
-        let unsure = agents().any(|a| a.pool.is_none());
-        let mut lacking: BTreeMap<(bool, &str), Vec<&str>> = BTreeMap::new();
-        for t in self.orb_type_pools.iter().filter(|t| !t.available) {
-            let key = (t.runnable, t.pool.as_str());
-            lacking.entry(key).or_default().push(&t.orb_type);
+        // It may connect one of these.
+        let woken = self.wakes_agents && !(l.away.is_empty() && l.unheard.is_empty());
+        (!woken).then_some(l)
+    }
+
+    fn unused(&self, pool: &str) -> bool {
+        self.orb_type_pools.iter().all(|t| t.pool != pool)
+    }
+
+    /// Orb types that no agent can take now, and agents in a pool of no type.
+    fn placement_problems(&self) -> Vec<Problem> {
+        let named = self.named_pools();
+        let lacks = self.lacks();
+        // Types that lack an agent for the same reason are one problem.
+        let mut causes: BTreeMap<(&str, Cause), Vec<&str>> = BTreeMap::new();
+        for l in &lacks {
+            let types = causes.entry((l.pool, l.cause(named))).or_default();
+            types.push(l.orb_type);
         }
         let mut out = Vec::new();
-        for ((runnable, pool), types) in lacking {
-            let types = types.join(", ");
-            out.push(if runnable {
-                let what = format!(
-                    "no agent of pool {pool} that can run new orbs of type {types} is connected"
-                );
-                Problem::new(Severity::Warning, "pool_away", what)
-            } else {
-                let severity = if unsure {
-                    Severity::Info
-                } else {
-                    Severity::Warning
-                };
-                let what =
-                    format!("no agent known to be in pool {pool} can run new orbs of type {types}");
-                Problem::new(severity, "pool_empty", what).hint(format!(
-                    "start one that can with ORBD_POOL={pool}, or correct `pool` of the orb types"
-                ))
-            });
+        for ((pool, cause), types) in causes {
+            let of = match named {
+                true => format!(" of pool {pool}"),
+                false => String::new(),
+            };
+            let what = format!(
+                "no agent{of} can take new orbs of type {} now: {}",
+                types.join(", "),
+                cause.why
+            );
+            out.push(Problem::new(cause.severity, "no_agent_for_type", what).hint(cause.remedy));
         }
-        for a in agents() {
-            let Some(pool) = &a.pool else { continue };
-            if self.orb_type_pools.iter().all(|t| t.pool != *pool) {
+        if !named {
+            return out;
+        }
+        let astray: Vec<&str> = lacks.iter().flat_map(|l| ids(&l.astray)).collect();
+        for a in self.agents.iter().filter(|a| a.state != "removed") {
+            let Some(pool) = a.pool.as_ref().filter(|p| self.unused(p)) else {
+                continue;
+            };
+            if !astray.contains(&a.agent_id.as_str()) {
                 let what = format!("{} is in pool {pool}, which no orb type uses", a.agent_id);
                 let p = Problem::new(Severity::Info, "pool_unused", what);
                 out.push(p.agent(&a.agent_id));
             }
         }
         out
+    }
+}
+
+/// An orb type that no agent can take now, and the agents that could if something changed.
+struct Lack<'a> {
+    orb_type: &'a str,
+    pool: &'a str,
+    /// No agent is known to be in its pool.
+    nobody: bool,
+    /// They can run it, and are in its pool, but not connected.
+    away: Vec<&'a AgentJson>,
+    /// They can run it, but are in a pool that no orb type uses: one of the two is misspelt.
+    astray: Vec<&'a AgentJson>,
+    /// Not connected since the coordinator started: whether they could is not known.
+    unheard: Vec<&'a AgentJson>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Cause {
+    severity: Severity,
+    why: String,
+    remedy: String,
+}
+
+fn ids<'a>(agents: &[&'a AgentJson]) -> Vec<&'a str> {
+    agents.iter().map(|a| a.agent_id.as_str()).collect()
+}
+
+impl Lack<'_> {
+    /// `named`: whether pools are used.
+    fn cause(&self, named: bool) -> Cause {
+        let (mut why, mut remedy) = (Vec::new(), Vec::new());
+        let (away, unheard) = (ids(&self.away), ids(&self.unheard));
+        let nobody = self.nobody && named;
+        if nobody {
+            why.push("no agent is known to be in it".to_owned());
+        } else if self.away.is_empty() && self.astray.is_empty() && self.unheard.is_empty() {
+            why.push("none can run them".into());
+        }
+        for a in &self.astray {
+            let pool = a.pool.as_deref().unwrap_or_default();
+            let id = &a.agent_id;
+            why.push(format!("{id} is in pool {pool}, which no orb type uses"));
+            remedy.push(format!(
+                "correct ORBD_POOL of {id}, or `pool` of the orb types"
+            ));
+        }
+        if !away.is_empty() {
+            why.push(format!("not connected: {}", away.join(", ")));
+        }
+        if !unheard.is_empty() {
+            let so = if named {
+                ", so their pool is not known"
+            } else {
+                ""
+            };
+            why.push(format!(
+                "not connected since the coordinator started{so}: {}",
+                unheard.join(", ")
+            ));
+        }
+        let away = [away, unheard].concat();
+        if !away.is_empty() {
+            remedy.push(format!("start {}", away.join(" or ")));
+        }
+        if nobody && self.astray.is_empty() {
+            remedy.push(format!(
+                "start one that can run them with ORBD_POOL={}, or correct `pool` of the orb types",
+                self.pool
+            ));
+        } else if remedy.is_empty() {
+            remedy.push("start one that can".into());
+        }
+        // One that is only away may often be. A pool that nobody is in is misspelt, unless one
+        // that has yet to connect is in it.
+        let error = !self.astray.is_empty() || nobody && self.unheard.is_empty();
+        Cause {
+            severity: match error {
+                true => Severity::Error,
+                false => Severity::Warning,
+            },
+            why: why.join("; "),
+            remedy: remedy.join("; or "),
+        }
     }
 }
 
@@ -185,6 +307,7 @@ async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
         agents: r.agents.iter().map(AgentJson::from_pb).collect(),
         restored: Some(r.restored_unix_ms).filter(|ms| *ms > 0),
         orb_type_pools: r.orb_type_pools,
+        wakes_agents: r.wakes_agents,
     })
 }
 
@@ -286,10 +409,9 @@ Problem kinds (stable; `kind` in --json), worst first:
   thread_checks_failing
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
-  pool_empty          no agent in an orb type's pool can run its orbs, so new ones are refused
-                      (info while agents have yet to connect; this and the next two only
-                      where a pool is named)
-  pool_away           the agents that can are not connected
+  no_agent_for_type   no agent can take new orbs of an orb type now, so they are refused: none
+                      that can run it is in its pool, or connected (warning; error where the
+                      name of a pool looks misspelt)
   pool_unused         an agent is in a pool that no orb type uses, so it gets no new orbs
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
@@ -691,6 +813,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                             .join("; ")
                     ),
                 ));
+            } else if let Some(why) = o.refused_and_placed_anew() {
+                out.push(p(
+                    Severity::Info,
+                    "orb_failing",
+                    format!(
+                        "{id} on {host}: spawn refused {times}, last {when} ago ({}); it never \
+                         started, and its next one is placed like a new orb: {why}",
+                        f.code
+                    ),
+                ));
             } else if o.refused_but_fits_now() {
                 out.push(p(
                     Severity::Info,
@@ -909,7 +1041,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )),
         );
     }
-    problems.extend(of_agents.pool_problems());
+    problems.extend(of_agents.placement_problems());
     problems.extend(of_agents.restored.map(|at| restored(agents, at, now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
@@ -1086,6 +1218,7 @@ mod tests {
             open_command: None,
             queued_requests: 0,
             next_spawn_deletes: None,
+            placed_anew: None,
         }
     }
 
@@ -1162,9 +1295,125 @@ mod tests {
                 pool: "spot".into(),
                 ..Default::default()
             }],
+            wakes_agents: false,
         };
         assert_eq!(l.pool_of(&l.agents[0]), "");
         assert!(l.pool_of(&l.agents[1]).contains("not known"));
+    }
+
+    /// Orb types `t` and `u` of `pool`; the agents, each as its id, pool ("?": not heard from),
+    /// whether it is connected and whether it can run them.
+    fn listed(pool: &str, agents: &[(&str, &str, bool, bool)]) -> Listed {
+        let able = agents.iter().filter(|a| a.3);
+        let of = |t: &str| pb::OrbTypePool {
+            orb_type: t.into(),
+            pool: pool.into(),
+            off_agents: false,
+            able_agents: able.clone().map(|a| a.0.into()).collect(),
+        };
+        let agent = |a: &(&str, &str, bool, bool)| {
+            let state = if a.2 { "connected" } else { "disconnected" };
+            let mut made = agent(a.0, state, 0, 0, false);
+            made.pool = Some(a.1.to_owned()).filter(|p| p != "?");
+            made
+        };
+        Listed {
+            agents: agents.iter().map(agent).collect(),
+            restored: None,
+            orb_type_pools: vec![of("t"), of("u")],
+            wakes_agents: false,
+        }
+    }
+
+    fn lacking(l: &Listed) -> Vec<(Severity, String, String)> {
+        let all = l.placement_problems().into_iter();
+        let mine = all.filter(|p| p.kind == "no_agent_for_type");
+        mine.map(|p| (p.severity, p.message, p.hint.unwrap()))
+            .collect()
+    }
+
+    /// Each reason no agent can take an orb type, with pools and without; an error where a name
+    /// looks misspelt.
+    #[test]
+    fn an_orb_type_without_an_agent_says_why() {
+        use Severity::{Error, Warning};
+        const D: &str = "default";
+        let says = |l: &Listed, severity, why: &str, remedy: &str| {
+            let of = match l.named_pools() {
+                true => format!(" of pool {}", l.orb_type_pools[0].pool),
+                false => String::new(),
+            };
+            let what = format!("no agent{of} can take new orbs of type t, u now: {why}");
+            assert_eq!(lacking(l), [(severity, what, remedy.to_owned())]);
+        };
+        let not_yet = "not connected since the coordinator started";
+        // Without pools.
+        assert_eq!(lacking(&listed(D, &[("a", D, true, true)])), []);
+        let one_away = listed(D, &[("a", D, false, true), ("arm", D, true, false)]);
+        says(&one_away, Warning, "not connected: a", "start a");
+        let unheard = listed(D, &[("a", "?", false, false), ("arm", D, true, false)]);
+        says(&unheard, Warning, &format!("{not_yet}: a"), "start a");
+        let unable = listed(D, &[("arm", D, true, false)]);
+        says(&unable, Warning, "none can run them", "start one that can");
+        says(
+            &listed(D, &[]),
+            Warning,
+            "none can run them",
+            "start one that can",
+        );
+        // The wake command may connect one that is away, and no other.
+        for (mut l, woken) in [(one_away, true), (unheard, true), (unable, false)] {
+            l.wakes_agents = true;
+            assert_eq!(lacking(&l).is_empty(), woken);
+        }
+        let mut l = listed(D, &[]);
+        l.orb_type_pools
+            .iter_mut()
+            .for_each(|t| t.off_agents = true);
+        assert_eq!(lacking(&l), [], "it has another place");
+
+        // With pools.
+        let ok = listed("spot", &[("a", D, true, true), ("s", "spot", true, true)]);
+        assert_eq!(lacking(&ok), []);
+        let away = listed("spot", &[("s", "spot", false, true)]);
+        says(&away, Warning, "not connected: s", "start s");
+        let unable = listed("spot", &[("s", "spot", true, false)]);
+        says(&unable, Warning, "none can run them", "start one that can");
+        let nobody = "no agent is known to be in it";
+        let start = "start one that can run them with ORBD_POOL=sopt, or correct `pool` of the orb \
+                     types";
+        // An agent that cannot run them is no sign of a misspelt name.
+        let misspelt = listed("sopt", &[("s", "spot", true, false)]);
+        says(&misspelt, Error, nobody, start);
+        let maybe = listed(
+            "sopt",
+            &[("s", "spot", true, false), ("a", "?", false, false)],
+        );
+        says(
+            &maybe,
+            Warning,
+            &format!("{nobody}; {not_yet}, so their pool is not known: a"),
+            &format!("start a; or {start}"),
+        );
+        let astray = "s is in pool spot, which no orb type uses";
+        let correct = "correct ORBD_POOL of s, or `pool` of the orb types";
+        let l = listed(
+            "sopt",
+            &[("s", "spot", true, true), ("a", "sopt", false, true)],
+        );
+        says(
+            &l,
+            Error,
+            &format!("{astray}; not connected: a"),
+            &format!("{correct}; or start a"),
+        );
+        let l = listed(
+            "sopt",
+            &[("s", "spot", true, true), ("a", "?", false, false)],
+        );
+        let why = format!("{nobody}; {astray}; {not_yet}, so their pool is not known: a");
+        says(&l, Error, &why, &format!("{correct}; or start a"));
+        assert_eq!(l.placement_problems().len(), 1, "s is named once");
     }
 
     #[test]

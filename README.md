@@ -770,9 +770,9 @@ or orb type that names none is in the pool `default`, and so is an agent with an
   given later. One that never started follows its type: its next spawn starts it in that pool.
 - `orbd orb move` to an agent of another pool needs `--change-pool`.
 - `orbd agent list` and `orbd status` say each agent's pool once one is named.
-  `orbd status` then warns of an orb type that no agent of its pool can run (`pool_empty`), e.g.
-  since the name is misspelt, or none that is connected (`pool_away`), and names agents whose
-  pool no type uses (`pool_unused`).
+  With or without pools, `orbd status` says which orb types no agent can take now, and why
+  (`no_agent_for_type`); it is an error if a pool looks misspelt. It also names agents whose pool
+  no type uses (`pool_unused`).
 - A pool steers placement and is no security boundary: it is what the agent says of itself. An
   agent started again without its `ORBD_POOL` is in `default`, and gets that pool's orbs.
 - Project snapshots stay on their agent: an orb does not leave its pool for one.
@@ -792,8 +792,11 @@ To start using pools:
 A type that a single agent can run cannot change pool without a gap in which its new orbs are
 refused.
 
-An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`. Take
-that out before going back to one; all agents then take all orbs. Nothing else needs undoing.
+To stop using them, take every `pool:` out of the configuration and restart the coordinator, then
+start each agent without its `ORBD_POOL`: until then it gets no new orbs. Orbs stay where they are.
+
+An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`: take
+that out before going back to one. All its agents take all orbs.
 
 ### Swapping an orb
 

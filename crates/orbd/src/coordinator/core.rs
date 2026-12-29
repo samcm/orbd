@@ -1063,18 +1063,9 @@ impl Core {
     /// host is not known.
     fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
         let offering = self.type_anew(head, old)?;
-        let spill = offering.spill_to.iter();
-        let places = spill.filter_map(|id| self.offerings.get(id));
-        let mut pools = std::iter::once(offering).chain(places);
-        let pool = pools.find_map(|o| o.pool.as_ref())?;
-        let host = match &old.location {
-            // Boat takes orbs of the default pool.
-            Location::External { .. } if pool.is_default() => return None,
-            Location::External { .. } => "none".to_owned(),
-            Location::Fleet { .. } => self.move_host(&old.location, old).pool?.to_string(),
-        };
-        let why = format!("its host is in pool {host}, its type in {pool}");
-        (host != pool.as_str()).then(|| (why, offering.clone()))
+        let host = self.move_host(&old.location, old).pool;
+        let why = outside_pool(&self.offerings, offering, &old.location, host)?;
+        Some((why, offering.clone()))
     }
 
     /// Whether the coordinator's refusal `r` of an orb at `location` says that host
@@ -1465,6 +1456,8 @@ impl Core {
                         if seen.kept_out {
                             report.kept_for_wakes = true;
                             r.message.push_str(ASK_FOR_ROOM);
+                        } else if seen.ask_operator {
+                            r.message.push_str(ASK_OPERATOR);
                         }
                         return Ok(Err(r));
                     }
@@ -1593,6 +1586,7 @@ impl Core {
             let hosts = backend.move_hosts(&offering.spec.target).into_iter();
             let unheard = hosts.filter(|(_, h)| pool.is_some() && !h.removed && h.pool.is_none());
             let unheard: Vec<String> = unheard.map(|(at, _)| super::moves::name(&at)).collect();
+            seen.ask_operator |= pool.is_some();
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
                 no_host_message(&offering.spec, &cands, pool, &unheard),
@@ -2878,6 +2872,7 @@ fn kept_for_wakes(short: &[(FailureCode, String)]) -> String {
 /// Ends a refusal for it. A thread's user reads it, who cannot make room; what the
 /// operator can do is in `orbd status`.
 const ASK_FOR_ROOM: &str = ". Ask the operator of these agents to make room (`orbd status`)";
+const ASK_OPERATOR: &str = ". Ask the operator of these agents (`orbd status` says what to do)";
 
 /// How long a host must have been gone (disconnected) before an orb that never started
 /// there is placed anew elsewhere: well beyond an agent's restart or upgrade.
@@ -3331,6 +3326,26 @@ impl SnapshotPlacement {
     }
 }
 
+/// Why an orb of `offering` that never started may not start `at` its host, which is in the pool
+/// `host` if that is known: another than its type's.
+pub(super) fn outside_pool(
+    offerings: &HashMap<OfferingId, Offering>,
+    offering: &Offering,
+    at: &Location,
+    host: Option<PoolId>,
+) -> Option<String> {
+    let places = offering.spill_to.iter().filter_map(|id| offerings.get(id));
+    let mut pools = std::iter::once(offering).chain(places);
+    let pool = pools.find_map(|o| o.pool.as_ref())?;
+    let host = match at {
+        // Boat takes orbs of the default pool.
+        Location::External { .. } if pool.is_default() => return None,
+        Location::External { .. } => "none".to_owned(),
+        Location::Fleet { .. } => host?.to_string(),
+    };
+    (host != pool.as_str()).then(|| format!("its host is in pool {host}, its type in {pool}"))
+}
+
 /// What placing a new orb found out about the hosts it tried.
 #[derive(Debug, Default)]
 struct Seen {
@@ -3342,6 +3357,8 @@ struct Seen {
     /// One could take the orb but keeps that room from new ones
     /// ([`Policy::keeps_wake_room`]).
     kept_out: bool,
+    /// None could, for a reason that only the operator can change.
+    ask_operator: bool,
 }
 
 /// What to report of a plan.

@@ -850,16 +850,18 @@ message ListAgentsResponse {
   bool checks_removal = 3;
   // The orb types (offerings) that run on agents.
   repeated OrbTypePool orb_type_pools = 5;
+  // The coordinator has a command that wakes sleeping agents for new orbs (`wake:`).
+  bool wakes_agents = 6;
 }
 
 message OrbTypePool {
   string orb_type = 1;
   string pool = 2;
-  // An agent of the pool can run it, as it said since the coordinator started, or it also has a
-  // place off the agents.
-  bool runnable = 3;
-  // The same, and that agent is connected.
-  bool available = 4;
+  // It also has a place off the agents.
+  bool off_agents = 3;
+  // The agents that can run it, connected or not and of whichever pool, as they said since the
+  // coordinator started.
+  repeated string able_agents = 4;
 }
 
 message TakeOverRequest {}
@@ -969,6 +971,9 @@ message OrbInfo {
   string moving_to = 23;
   // A move of the orb that is not finished, or what one left behind. Unset: neither.
   optional OrbMove move = 24;
+  // Set if the orb never started and does not start on its agent, but is placed like a new
+  // one: why. Its agent then blocks nothing (wake_blockers).
+  string placed_anew = 25;
 }
 
 message OrbMove {

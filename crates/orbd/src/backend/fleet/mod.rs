@@ -77,6 +77,8 @@ struct Inner {
     /// Contents of orbs on their way between two agents.
     transfers: transfer::Transfers,
     orb_types: Vec<OrbType>,
+    /// There is a command that wakes agents for new orbs.
+    wakes_agents: bool,
     shutdown: CancellationToken,
 }
 
@@ -159,7 +161,7 @@ impl AgentSlot {
     }
 }
 
-/// An orb type that agents run, as `orbd status` checks it against the agents of its pool.
+/// An orb type that agents run, as `orbd status` checks it against the agents.
 struct OrbType {
     id: String,
     pool: PoolId,
@@ -203,23 +205,22 @@ impl OrbType {
     }
 
     fn report(&self, st: &State) -> pb::OrbTypePool {
-        let runs = |slot: &&AgentSlot| {
+        let able = |slot: &AgentSlot| {
             let hello = slot.hello.as_ref().filter(|_| !slot.removed);
-            let can = |spec: &SpecTemplate| {
+            self.places.iter().any(|spec| {
                 let ExecutionTarget::Fleet { runtime } = &spec.target else {
                     return false;
                 };
                 let caps = hello.and_then(|h| capabilities::said(*runtime, h));
                 caps.is_some_and(|c| c.check(spec).is_empty())
-            };
-            slot.pool().as_ref() == Some(&self.pool) && self.places.iter().any(can)
+            })
         };
-        let mut able = st.agents.values().filter(runs).peekable();
+        let able = st.agents.iter().filter(|(_, slot)| able(slot));
         pb::OrbTypePool {
             orb_type: self.id.clone(),
             pool: self.pool.to_string(),
-            runnable: self.elsewhere || able.peek().is_some(),
-            available: self.elsewhere || able.any(|s| s.session.is_some()),
+            off_agents: self.elsewhere,
+            able_agents: able.map(|(id, _)| id.to_string()).collect(),
         }
     }
 }
@@ -257,6 +258,7 @@ impl FleetBackend {
             log_tx,
             transfers: Default::default(),
             orb_types: OrbType::all(config)?,
+            wakes_agents: config.wake.is_some(),
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;

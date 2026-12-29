@@ -63,13 +63,20 @@ fn json(c: &Cluster, args: &[&str]) -> serde_json::Value {
     serde_json::from_str(&j.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", j.stdout, j.stderr))
 }
 
+/// The problems of `orbd status` about pools and agents for orb types: severity and message.
 fn pool_problems(c: &Cluster) -> Vec<(String, String)> {
     let v = json(c, &["status", "--json"]);
     let all = v["problems"].as_array().unwrap().iter();
-    let mine = all.filter(|p| p["kind"].as_str().unwrap().starts_with("pool_"));
+    let mine = all.filter(|p| p["kind"] == "no_agent_for_type" || p["kind"] == "pool_unused");
     let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
     mine.map(|p| (text(&p["severity"]), text(&p["message"])))
         .collect()
+}
+
+/// Of new orbs of type `ty`.
+fn none_for(severity: &str, pool: &str, ty: &str, why: &str) -> (String, String) {
+    let what = format!("no agent of pool {pool} can take new orbs of type {ty} now: {why}");
+    problem(severity, &what)
 }
 
 /// However much room the other pool has.
@@ -179,37 +186,33 @@ fn a_pool_without_agents_is_reported() {
     let mut c = cluster(&[("base", "sopt", 8)]);
     refused(&c, "amp-1", &SPOT, "no agent in pool spot runs fake orbs");
     refused(&c, "amp-2", &[], "no agent in pool default runs fake orbs");
-    let empty = |severity: &str, pool: &str, ty: &str| {
-        let what = format!("no agent known to be in pool {pool} can run new orbs of type {ty}");
-        problem(severity, &what)
-    };
-    let spot = "fake-4vcpu-4gb";
-    let default = empty("warning", "default", OFFERING);
-    let unused = problem("info", "base is in pool sopt, which no orb type uses");
-    assert_eq!(
-        pool_problems(&c),
-        [
-            default.clone(),
-            empty("warning", "spot", spot),
-            unused.clone()
-        ]
-    );
+    refused(&c, "amp-2", &[], ". Ask the operator of these agents (");
+    let (spot, nobody) = ("fake-4vcpu-4gb", "no agent is known to be in it; ");
+    let astray = "base is in pool sopt, which no orb type uses";
+    let why = format!("{nobody}{astray}");
+    let default = none_for("error", "default", OFFERING, &why);
+    let misspelt = none_for("error", "spot", spot, &why);
+    assert_eq!(pool_problems(&c), [default.clone(), misspelt]);
+    assert_eq!(c.admin(&["status", "--check"]).code, 6);
     start(&mut c, "spot-1", "spot", 8, &[]);
     c.wait_connected(2);
-    assert_eq!(pool_problems(&c), [default.clone(), unused.clone()]);
+    assert_eq!(pool_problems(&c), std::slice::from_ref(&default));
     c.terminate_agent("spot-1", Duration::from_secs(30));
     c.wait_connected(1);
-    let away = format!("no agent of pool spot that can run new orbs of type {spot} is connected");
-    let away = problem("warning", &away);
-    assert_eq!(pool_problems(&c), [default, away, unused.clone()]);
+    let away = format!("{astray}; not connected: spot-1");
+    let away = none_for("error", "spot", spot, &away);
+    assert_eq!(pool_problems(&c), [default, away]);
     // After a restart it is not known which it was in.
     c.kill_coordinator();
     c.start_coordinator("");
     c.wait_connected(1);
-    let info = |pool, ty| empty("info", pool, ty);
+    let why = format!(
+        "{why}; not connected since the coordinator started, so their pool is not known: spot-1"
+    );
+    let lacks = |pool, ty| none_for("error", pool, ty, &why);
     assert_eq!(
         pool_problems(&c),
-        [info("default", OFFERING), info("spot", spot), unused]
+        [lacks("default", OFFERING), lacks("spot", spot)]
     );
     refused(&c, "amp-1", &SPOT, "so their pool is not known: spot-1)");
 }
@@ -224,14 +227,18 @@ fn a_pool_whose_agents_cannot_run_a_type_is_reported() {
     start(&mut c, "base", "", 8, &[]);
     start(&mut c, "spot-1", "spot", 8, &[]);
     c.wait_connected(2);
-    let what = "no agent known to be in pool spot can run new orbs of type fake-4vcpu-4gb";
-    assert_eq!(pool_problems(&c), [problem("warning", what)]);
+    let unable = none_for("warning", "spot", "fake-4vcpu-4gb", "none can run them");
+    assert_eq!(pool_problems(&c), [unable]);
     let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
     c.set_agent_yaml("arm", arm);
     start(&mut c, "arm", "spot", 8, &[]);
     c.wait_connected(3);
     assert_eq!(pool_problems(&c), []);
     assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
+    c.terminate_agent("arm", Duration::from_secs(30));
+    c.wait_connected(2);
+    let away = none_for("warning", "spot", "fake-4vcpu-4gb", "not connected: arm");
+    assert_eq!(pool_problems(&c), [away]);
 }
 
 /// An orb wakes where it is, whichever pools its agent and its type are in by then.
@@ -314,6 +321,19 @@ fn an_unstarted_orb_does_not_start_outside_its_types_pool() {
             "other"
         };
         c.wait_connected(1);
+        // Nothing promises that it starts there.
+        let host = if agent_changes { "other" } else { "spot" };
+        let leaves = format!("its host is in pool {host}, its type in {pool}");
+        for args in [&["orb", "show", "amp-1"][..], &["status"], &["orb", "list"]] {
+            let out = c.admin(args).stdout;
+            assert!(!out.contains("fits"), "{args:?}: {out}");
+            assert!(
+                args.contains(&"list") || out.contains(&leaves),
+                "{args:?}: {out}"
+            );
+        }
+        let shown = json(&c, &["orb", "show", "amp-1", "--json"]);
+        assert_eq!(shown["placed_anew"], leaves, "{shown}");
         let why = format!("no agent in pool {pool} runs fake orbs");
         refused(&c, "amp-1", &SPOT, &why);
         assert!(c.fake_orbs("x").iter().all(|o| !o.disk), "started on x");
@@ -347,7 +367,10 @@ fn pools_are_shown_only_where_one_is_named() {
         c.patient();
         c.serve_orb_types(if explicit { "    pool: default\n" } else { "" });
         c.start_coordinator("");
-        assert_eq!(pool_problems(&c), [], "no agents at all");
+        let none = "no agent can take new orbs of type fake-2vcpu-2gb, fake-4vcpu-4gb now: none \
+                    can run them";
+        let none = problem("warning", none);
+        assert_eq!(pool_problems(&c), [none], "no agents at all");
         start(
             &mut c,
             "base",
