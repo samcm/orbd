@@ -4,10 +4,13 @@
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Requests that do not run a command finish well within this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Boat's API counts as down after this many calls in a row that it did not answer.
+const DOWN_AFTER: u32 = 3;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ApiError {
@@ -34,6 +37,18 @@ impl ApiError {
             Self::Http { status, .. } => Some(*status),
             Self::Transport(_) => None,
         }
+    }
+
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Http { code, .. } => code,
+            Self::Transport(_) => "",
+        }
+    }
+
+    /// Boat gave no answer, or none that says whether the call took effect.
+    pub fn unanswered(&self) -> bool {
+        self.status().is_none_or(|s| s >= 500)
     }
 
     pub fn retry_after(&self) -> Option<Duration> {
@@ -77,7 +92,7 @@ pub struct Sandbox {
     pub state: String,
     #[serde(default)]
     pub error: Option<String>,
-    /// Set once Boat deleted the disk of a long-stopped sandbox (14 days).
+    /// Set once Boat deleted the disk of a sandbox stopped for at least 14 days.
     #[serde(default)]
     pub data_expired_at: Option<String>,
 }
@@ -94,17 +109,6 @@ pub struct CommandResult {
     pub timed_out: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandStatus {
-    pub running: bool,
-    pub exit_code: Option<i64>,
-    #[serde(default)]
-    pub stdout: String,
-    #[serde(default)]
-    pub stderr: String,
-}
-
 /// What a new sandbox is created with. The same value must be sent on every retry of
 /// one idempotency key.
 pub struct CreateSandbox<'a> {
@@ -118,6 +122,16 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     key: SecretString,
+    health: Mutex<Health>,
+}
+
+/// Whether Boat's API answers at all, and takes the key.
+#[derive(Default)]
+struct Health {
+    /// Calls in a row without an answer.
+    unanswered: u32,
+    /// Why no sandbox can start there now.
+    down: Option<String>,
 }
 
 impl Client {
@@ -132,10 +146,74 @@ impl Client {
             http,
             base: base.trim_end_matches('/').to_owned(),
             key,
+            health: Mutex::default(),
         })
     }
 
+    /// Why no sandbox can start now, while the API is down or refuses the key.
+    pub fn down(&self) -> Option<String> {
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        h.down.clone()
+    }
+
+    fn note(&self, outcome: Result<(), &ApiError>) {
+        let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let down = match outcome {
+            Err(e) if e.status() == Some(401) => Some(format!(
+                "Boat refuses the API key ({e}): put a valid one in `api_key_file` and restart \
+                 the coordinator (Boat's keys expire after 30 days unless made otherwise)"
+            )),
+            // It answers, though it has no machine free.
+            Err(e) if e.unanswered() && e.code() != "no_ready_machine" => {
+                h.unanswered += 1;
+                if h.unanswered < DOWN_AFTER {
+                    return;
+                }
+                Some(format!("Boat's API is down ({e})"))
+            }
+            _ => None,
+        };
+        if !outcome.is_err_and(ApiError::unanswered) {
+            h.unanswered = 0;
+        }
+        match (&h.down, &down) {
+            (None, Some(why)) => tracing::warn!("{why}; new orbs avoid Boat meanwhile"),
+            (Some(_), None) => tracing::info!("Boat's API answers again"),
+            _ => {}
+        }
+        h.down = down;
+    }
+
+    /// Asks for next to nothing, to learn whether the API answers and takes the key.
+    pub async fn probe(&self) -> Result<(), ApiError> {
+        let limit = [("limit", "1".to_owned())];
+        let get = reqwest::Method::GET;
+        self.call(get, "/sandboxes", &limit, &[], None, REQUEST_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
     async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        headers: &[(&str, String)],
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, ApiError> {
+        // Calls to a sandbox's machine say how that machine is, not the API.
+        let to_machine = path.ends_with("/commands") || path.ends_with("/files");
+        let r = self
+            .request(method, path, query, headers, body, timeout)
+            .await;
+        if !to_machine {
+            self.note(r.as_ref().map(drop));
+        }
+        r
+    }
+
+    async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -315,13 +393,15 @@ impl Client {
     }
 
     /// Starts (or joins the pending) stop: Boat saves the disk, then removes the machine.
+    /// `exact`: it freezes the programs and compares every file. A plain stop goes by
+    /// size and time, and so brings back a database written through memory (SQLite) corrupt.
     pub async fn stop(&self, id: &str) -> Result<(), ApiError> {
         self.call(
             reqwest::Method::POST,
             &format!("/sandboxes/{id}/stop"),
             &[],
             &[],
-            Some(json!({})),
+            Some(json!({ "exact": true })),
             REQUEST_TIMEOUT,
         )
         .await
@@ -384,37 +464,6 @@ impl Client {
                 Some(json!({ "command": command, "timeoutSeconds": timeout_secs })),
                 // A starting sandbox makes the call wait up to 60 s first.
                 Duration::from_secs(timeout_secs + 75),
-            )
-            .await?;
-        Self::parse(v, None)
-    }
-
-    /// Starts `command` in the background with no time limit; returns its process id.
-    pub async fn start_detached(&self, id: &str, command: &str) -> Result<u64, ApiError> {
-        let v = self
-            .call(
-                reqwest::Method::POST,
-                &format!("/sandboxes/{id}/commands"),
-                &[],
-                &[],
-                Some(json!({ "command": command, "detached": true })),
-                Duration::from_secs(90),
-            )
-            .await?;
-        v.get("processId").and_then(Value::as_u64).ok_or_else(|| {
-            ApiError::Transport("boat API: detached command has no processId".into())
-        })
-    }
-
-    pub async fn command_status(&self, id: &str, process: u64) -> Result<CommandStatus, ApiError> {
-        let v = self
-            .call(
-                reqwest::Method::GET,
-                &format!("/sandboxes/{id}/commands/{process}"),
-                &[("tailBytes", "4096".into())],
-                &[],
-                None,
-                REQUEST_TIMEOUT,
             )
             .await?;
         Self::parse(v, None)

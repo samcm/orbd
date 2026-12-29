@@ -1382,7 +1382,7 @@ impl Core {
                 let Some(backend) = self.backends.get(orb.location.backend_id()).cloned() else {
                     return Ok(Err(refuse(
                         FailureCode::BackendUnavailable,
-                        "backend not configured",
+                        super::not_configured(orb.location.backend_id()),
                     )));
                 };
                 // Existing orb: never re-placed (one that never started is retired and

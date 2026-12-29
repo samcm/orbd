@@ -1329,22 +1329,46 @@ and memory are a Boat size (`small` 2/4096, `default` 4/8192, `large` 8/16384, `
 16/32768; the free trial has only the first two) then run on Boat as `prefer` says:
 
 ```yaml
-idle_orb_ttl_days: 7                       # below Boat's 14 days, see below
+idle_orb_ttl_days: 7                       # below 14, see below
 boat:
   api_key_file: /etc/orbd/tokens/boat      # a boat_... API key
   capacity: { vcpus: 4, memory_mib: 8192 } # what running Boat orbs may hold together
-  auto_stop_secs: 86400                    # optional; Boat stops a forgotten orb (0: never)
+  auto_stop_secs: 7200                     # the free trial's most; default 86400, 0: never
 prefer: [boat, local]                      # Boat first, the agents once it is full
 ```
 
 Boat sizes the disk itself; `disk_gib` does not apply there.
 
 Orbs run on Boat's Ubuntu machine, not Amp's orb image; the first spawn installs the
-Amp CLI. Sandboxes get none of the Boat account's secrets (`noEnv`). A pause stops the
-sandbox: Boat keeps its disk, not its processes, and bills nothing for it, but deletes
-the disk after 14 days stopped, so keep `idle_orb_ttl_days` below 14 (an orb whose disk
-expired anyway starts again from a fresh sandbox). Project snapshots are not supported.
-The coordinator keeps its Boat bookkeeping in `boat.sqlite` in its state directory.
+Amp CLI. Sandboxes get none of the Boat account's secrets (`noEnv`). Project snapshots are
+not supported.
+
+A pause stops the sandbox: Boat keeps its disk, not its processes, and bills nothing for
+it. The stop is an exact one (`exact: true`): it takes a few seconds more, but a plain one
+can bring a database that was in use back corrupt. A spawn within about 10 minutes of the
+pause can get the same machine back with its processes; `amp orb bootstrap` is restarted
+there, never run twice.
+
+Boat keeps the disk of a stopped sandbox for at least 14 days and may delete it after that,
+so keep `idle_orb_ttl_days` below 14. An orb whose sandbox or disk is gone does not start as
+an empty one: its spawn fails and says why. If its files are not to be had back,
+`orbd orb delete --force <amp orb id>`, and its thread's next message starts a new orb.
+
+`auto_stop_secs` counts from each start, whether or not the orb is busy: Boat then stops the
+sandbox, and the next message wakes the orb from its disk. The free trial refuses
+sandboxes without an auto-stop or with one above 7200, so set it there. The coordinator
+looks every 30 seconds for sandboxes that Boat stopped by itself, and gives their
+capacity back.
+
+New orbs go to the agents, if their orb type can run there, while Boat's API is down or
+refuses the key, and for a while after it refused a start (a full quota, an empty wallet, a
+size that the plan lacks); the log says which. Orbs that are on Boat wait for it. Boat's API
+keys expire after 30 days unless made otherwise (`--ttl never`); the coordinator reads a new
+one when it starts.
+
+The coordinator keeps its Boat bookkeeping in `boat.sqlite` in its state directory. Keep
+`boat:` in its configuration while orbs live there: without it they can neither wake, pause
+nor be deleted, and `orbd status` and the log at the start say so.
 
 ## License
 

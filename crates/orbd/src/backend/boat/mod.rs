@@ -6,9 +6,9 @@
 //! * Spawn creates the sandbox (or resumes it), then starts `amp orb bootstrap` in it as
 //!   `user`. Boat's base machine is used, not Amp's orb image: the Amp CLI is installed
 //!   on first spawn.
-//! * Pause stops the sandbox. Boat keeps its disk, not its processes, for 14 days; set
-//!   `idle_orb_ttl_days` below that. A sandbox whose disk expired anyway is replaced by
-//!   a fresh one on its next spawn.
+//! * Pause stops the sandbox. Boat keeps its disk, not its processes, for at least 14 days;
+//!   set `idle_orb_ttl_days` below that. An orb whose sandbox or disk is gone is not
+//!   spawned: it would be an empty one.
 //! * Delete deletes the sandbox and its snapshots.
 //!
 //! Sandboxes are created with `noEnv` (none of the Boat account's secrets), labelled
@@ -114,6 +114,7 @@ impl BoatBackend {
             tx,
         )?;
         executor.recover().await?;
+        executor.watch();
         let backend = Arc::new(BoatBackend {
             id: BackendId::new(BOAT_BACKEND),
             ceiling: Resources {
@@ -189,6 +190,10 @@ impl ComputeBackend for BoatBackend {
         &self,
         request: PlacementRequest,
     ) -> Result<Vec<PlacementCandidate>, BackendError> {
+        let size = match &request.target {
+            ExecutionTarget::Provider { profile } => profile.0.as_str(),
+            _ => return Ok(Vec::new()),
+        };
         let (location, availability) = match request.existing {
             // An existing orb can live nowhere else; its pause and delete need no start.
             Some(loc) if self.check_location(&loc).is_ok() => (loc, Availability::Available),
@@ -199,8 +204,8 @@ impl ComputeBackend for BoatBackend {
                     scope: BackendScopeId::new(POOL),
                     allocation_id: AllocationId::generate(),
                 },
-                // While Boat refuses starts, new orbs spill to other offerings.
-                match self.executor.starts_refused() {
+                // While Boat cannot start one, new orbs spill to other offerings.
+                match self.executor.starts_refused(size) {
                     Some(reason) => Availability::Unavailable { reason },
                     None => Availability::Available,
                 },

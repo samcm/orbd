@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const API_KEY: &str = "boat_test-key";
 
@@ -15,6 +16,14 @@ const API_KEY: &str = "boat_test-key";
 struct Sandbox {
     state: String,
     create_body: Value,
+    /// Boat deleted its disk after a long stop: what `GET` says, unless `hidden`.
+    expired: bool,
+    /// Only a resume tells that it expired.
+    hidden: bool,
+    /// Its machine has run a bootstrap since it booted.
+    booted: bool,
+    /// `amp orb bootstrap` processes that run in it.
+    bootstraps: u32,
 }
 
 #[derive(Default)]
@@ -26,13 +35,24 @@ struct FakeBoat {
     calls: Vec<String>,
     /// (sandbox, path, content) of every file write.
     files: Vec<(String, String, String)>,
-    /// (sandbox, command, detached) of every command.
-    commands: Vec<(String, String, bool)>,
-    /// Close the connection instead of answering the next create (it still happens).
+    /// (sandbox, command) of every command.
+    commands: Vec<(String, String)>,
+    /// Close the connection instead of answering the next create, or the next start of the
+    /// bootstrap (it still happens).
     lose_next_create_response: bool,
-    /// Refuse every create and resume as over the start quota (429), as Boat does
-    /// once an account used its starts.
-    refuse_starts: bool,
+    lose_next_bootstrap_response: bool,
+    /// Refuse every create and resume, of `refuse_size` only if set: status and code.
+    refuse_starts: Option<(u16, &'static str)>,
+    refuse_size: Option<&'static str>,
+    /// Another key than the coordinator's is the valid one.
+    key_revoked: bool,
+    /// Close every connection unanswered.
+    down: bool,
+    /// The next sandbox gets no machine.
+    cancel_next_create: bool,
+    /// A resume gives back the same machine with its programs running, as within minutes
+    /// of the stop.
+    quick_resume: bool,
 }
 
 fn respond(s: &mut TcpStream, status: u16, body: Value) {
@@ -45,23 +65,29 @@ fn respond(s: &mut TcpStream, status: u16, body: Value) {
     );
 }
 
-fn error(code: &str) -> Value {
-    json!({ "ok": false, "code": code, "message": code })
+/// Boat's error envelope (<https://docs.boat.dev/api/v1>).
+fn error(status: u16, code: &str) -> Value {
+    json!({ "ok": false, "type": "sandbox.error", "status": status, "code": code,
+            "message": code, "error": { "code": code, "message": code, "status": status,
+            "details": {} }, "requestId": "req_1" })
 }
 
-/// Boat's answer to a start over its quota (<https://docs.boat.dev/limits>).
-fn rate_limited(conn: &mut TcpStream) {
-    respond(
-        conn,
-        429,
-        json!({ "ok": false, "code": "rate_limited", "window": "day", "limit": 200,
-                "cause": "plan", "retryAfterSeconds": 3600,
-                "message": "You used your 200 starts for the last 24 hours" }),
-    );
+fn refuse(conn: &mut TcpStream, status: u16, code: &str) {
+    let mut body = error(status, code);
+    if code == "rate_limited" {
+        body["retryAfterSeconds"] = json!(3600);
+        body["message"] = json!("You used your 200 starts for the last 24 hours");
+    }
+    respond(conn, status, body);
 }
 
 fn sandbox_json(id: &str, sb: &Sandbox) -> Value {
-    json!({ "id": id, "state": sb.state, "labels": sb.create_body["labels"] })
+    if sb.state == "cancelled" {
+        return json!({ "id": id, "state": "cancelled", "error": "no machine" });
+    }
+    let expired = (sb.expired && !sb.hidden).then_some("2026-01-01T00:00:00Z");
+    json!({ "id": id, "name": id, "state": sb.state, "error": null,
+            "dataExpiredAt": expired, "labels": sb.create_body["labels"] })
 }
 
 impl FakeBoat {
@@ -78,6 +104,27 @@ impl FakeBoat {
             }
         });
         (fake, url)
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls.iter().filter(|c| c.ends_with(call)).count()
+    }
+
+    fn creates(&self) -> usize {
+        self.count("POST /sandboxes")
+    }
+
+    fn only(&mut self) -> &mut Sandbox {
+        assert_eq!(self.sandboxes.len(), 1);
+        self.sandboxes.values_mut().next().unwrap()
+    }
+
+    /// The sandbox of an Amp orb.
+    fn of(&mut self, amp_orb: &str) -> &mut Sandbox {
+        self.sandboxes
+            .values_mut()
+            .find(|sb| sb.create_body["labels"]["amp-orb"] == amp_orb)
+            .unwrap()
     }
 }
 
@@ -108,29 +155,51 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {API_KEY}")) {
-        return respond(&mut conn, 401, error("unauthorized"));
-    }
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let path = path.strip_prefix("/api/v1").unwrap_or(path).to_owned();
     let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let mut f = fake.lock().unwrap();
+    if f.down {
+        return;
+    }
+    let bearer = format!("Bearer {API_KEY}");
+    if f.key_revoked || headers.get("authorization") != Some(&bearer) {
+        return refuse(&mut conn, 401, "unauthorized");
+    }
     f.calls.push(format!("{method} {path}"));
+    let size = match seg.as_slice() {
+        ["sandboxes"] => body["type"].clone(),
+        ["sandboxes", id, ..] => f
+            .sandboxes
+            .get(*id)
+            .map_or(Value::Null, |sb| sb.create_body["type"].clone()),
+        _ => Value::Null,
+    };
+    let refused = f
+        .refuse_starts
+        .filter(|_| f.refuse_size.is_none_or(|s| size == s));
     match (method.as_str(), seg.as_slice()) {
-        ("POST", ["sandboxes"]) if f.refuse_starts => rate_limited(&mut conn),
-        ("POST", ["sandboxes", _, "resume"]) if f.refuse_starts => rate_limited(&mut conn),
+        ("POST", ["sandboxes"] | ["sandboxes", _, "resume"]) if refused.is_some() => {
+            let (status, code) = refused.unwrap();
+            refuse(&mut conn, status, code);
+        }
         ("POST", ["sandboxes"]) => {
             let key = headers.get("idempotency-key").cloned().unwrap_or_default();
             assert!(!key.is_empty(), "create without an idempotency key");
             let id = match f.keys.get(&key) {
                 Some(id) => id.clone(),
                 None => {
-                    let id = format!("bx_{:08}", f.sandboxes.len() + 2);
+                    let id = format!("bx_{:08}", f.keys.len() + 2);
+                    let state = match std::mem::take(&mut f.cancel_next_create) {
+                        true => "cancelled",
+                        false => "provisioning",
+                    };
                     f.sandboxes.insert(
                         id.clone(),
                         Sandbox {
-                            state: "provisioning".into(),
+                            state: state.into(),
                             create_body: body,
+                            ..Sandbox::default()
                         },
                     );
                     f.keys.insert(key, id.clone());
@@ -170,49 +239,79 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
         }
         ("GET", ["sandboxes", id]) => {
             let Some(sb) = f.sandboxes.get_mut(*id) else {
-                return respond(&mut conn, 404, error("not_found"));
+                return refuse(&mut conn, 404, "not_found");
             };
             let shown = sandbox_json(id, sb);
             // Each state in progress is seen once, then completes.
             sb.state = match sb.state.as_str() {
                 "provisioning" => "ready".into(),
                 "archiving" => "archived".into(),
+                // Said once; then Boat no longer knows it.
+                "cancelled" => {
+                    f.sandboxes.remove(*id);
+                    return respond(&mut conn, 200, json!({ "ok": true, "sandbox": shown }));
+                }
                 s => s.into(),
             };
             respond(&mut conn, 200, json!({ "ok": true, "sandbox": shown }));
         }
-        ("POST", ["sandboxes", id, action]) => {
+        ("POST", ["sandboxes", id, "stop"]) => {
+            assert_eq!(body, json!({ "exact": true }), "not an exact stop");
             let Some(sb) = f.sandboxes.get_mut(*id) else {
-                return respond(&mut conn, 404, error("not_found"));
+                return refuse(&mut conn, 404, "not_found");
             };
-            sb.state = match *action {
-                "stop" => "archiving".into(),
-                "resume" => "provisioning".into(),
-                "commands" => {
-                    let id = id.to_string();
-                    let cmd = body["command"].as_str().unwrap().to_owned();
-                    let detached = body["detached"].as_bool().unwrap_or(false);
-                    f.commands.push((id, cmd, detached));
-                    return if detached {
-                        respond(&mut conn, 200, json!({ "ok": true, "processId": 7 }))
-                    } else {
-                        respond(
-                            &mut conn,
-                            200,
-                            json!({ "ok": true, "exitCode": 0, "stdout": "0.0.1 (fake)\n",
-                                    "stderr": "", "timedOut": false }),
-                        )
-                    };
-                }
-                other => panic!("unexpected action {other}"),
-            };
-            respond(&mut conn, 202, json!({ "ok": true }));
+            if sb.state == "archived" {
+                return respond(&mut conn, 200, json!({ "ok": true, "id": id }));
+            }
+            sb.state = "archiving".into();
+            respond(&mut conn, 202, json!({ "ok": true, "id": id }));
         }
-        ("GET", ["sandboxes", _, "commands", "7"]) => respond(
-            &mut conn,
-            200,
-            json!({ "ok": true, "running": true, "exitCode": null, "stdout": "", "stderr": "" }),
-        ),
+        ("POST", ["sandboxes", id, "resume"]) => {
+            let quick = f.quick_resume;
+            let Some(sb) = f.sandboxes.get_mut(*id) else {
+                return refuse(&mut conn, 404, "not_found");
+            };
+            if sb.expired {
+                return refuse(&mut conn, 409, "snapshot_data_expired");
+            }
+            assert_eq!(sb.state, "archived", "a resume of a sandbox that runs");
+            if !quick {
+                (sb.booted, sb.bootstraps) = (false, 0);
+            }
+            sb.state = "provisioning".into();
+            respond(&mut conn, 202, json!({ "ok": true, "id": id }));
+        }
+        ("POST", ["sandboxes", id, "commands"]) => {
+            let Some(sb) = f.sandboxes.get_mut(*id) else {
+                return refuse(&mut conn, 404, "not_found");
+            };
+            if sb.state != "ready" {
+                return refuse(&mut conn, 409, "machine_not_running");
+            }
+            let cmd = body["command"].as_str().unwrap().to_owned();
+            let mut stdout = "0.0.1 (fake)\n";
+            let starts = cmd.contains("amp orb bootstrap");
+            if starts {
+                // A unit is there once, and a stop ends it; anything else adds one.
+                let unit = cmd.contains("systemctl stop \"$unit\"")
+                    && cmd.contains("systemd-run --quiet --unit=\"$unit\"");
+                sb.bootstraps = if unit { 1 } else { sb.bootstraps + 1 };
+                stdout = match std::mem::replace(&mut sb.booted, true) {
+                    true => "same boot\n",
+                    false => "new boot\n",
+                };
+            }
+            f.commands.push((id.to_string(), cmd));
+            if starts && std::mem::take(&mut f.lose_next_bootstrap_response) {
+                return;
+            }
+            respond(
+                &mut conn,
+                200,
+                json!({ "ok": true, "exitCode": 0, "stdout": stdout, "stderr": "",
+                        "timedOut": false }),
+            );
+        }
         ("PUT", ["sandboxes", id, "files"]) => {
             use base64::Engine;
             let content = base64::engine::general_purpose::STANDARD
@@ -232,11 +331,11 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                 Some(*id)
             );
             if f.sandboxes.remove(*id).is_none() {
-                return respond(&mut conn, 404, error("not_found"));
+                return refuse(&mut conn, 404, "not_found");
             }
             respond(&mut conn, 202, json!({ "ok": true }));
         }
-        _ => respond(&mut conn, 404, error("not_found")),
+        _ => refuse(&mut conn, 404, "not_found"),
     }
 }
 
@@ -297,9 +396,7 @@ fn boat_orb_lifecycle() {
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].1, "/home/user/.config/amp/orbd-bootstrap.env");
         assert!(env[0].2.contains(&format!("ORB_TOKEN=\"{TOKEN}\"")));
-        let detached: Vec<_> = f.commands.iter().filter(|(_, _, d)| *d).collect();
-        assert_eq!(detached.len(), 1);
-        assert!(detached[0].1.ends_with("exec amp orb bootstrap"));
+        assert_eq!(sb.bootstraps, 1);
     }
 
     assert_ok(
@@ -323,13 +420,13 @@ fn boat_orb_lifecycle() {
             f.calls.iter().filter(|c| *c == "POST /sandboxes").count(),
             2
         );
-        assert_eq!(f.commands.iter().filter(|(_, _, d)| *d).count(), 3);
+        assert_eq!(f.sandboxes.values().next().unwrap().bootstraps, 1);
     }
 
     assert_ok(&c.dispatch("delete", "amp-boat-1", &[]), "delete");
     let f = fake.lock().unwrap();
     assert!(f.sandboxes.is_empty());
-    for (_, cmd, _) in &f.commands {
+    for (_, cmd) in &f.commands {
         assert!(!cmd.contains(TOKEN), "orb token in a command line");
     }
     assert!(!c.logs().contains(TOKEN), "orb token in a log");
@@ -417,89 +514,311 @@ fn new_orbs_spill_to_boat_only_when_the_agents_are_full() {
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
-/// New orbs prefer Boat and spill to the agent. Once Boat refuses a start with 429, the
-/// orb that hit it fails saying so, and the next new orb goes to the agent without
-/// trying Boat.
-#[test]
-fn new_orbs_spill_to_the_agent_while_boat_refuses_starts() {
-    let (fake, url) = FakeBoat::start();
-    let mut c = Cluster::new(&["agent-a"], 2);
+/// Agent "agent-a" and Boat, whose sizes `small` and `default` new orbs prefer; they spill
+/// to the agent. Not started.
+fn boat_first(url: &str) -> (Cluster, String) {
+    let mut c = Cluster::new(&["agent-a"], 8);
     let key = c.root().join("boat-key");
     std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
     let path = c.root().join("coordinator.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap();
-    let agent_offering = c.offering.clone();
+    let on_agent = c.offering.clone();
     let head = yaml.split("offerings:").next().unwrap();
     std::fs::write(
         &path,
         format!(
-            "{head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
+            "{head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 32, memory_mib: 65536 }}\n  \
              auto_stop_secs: 7200\n  api_url: {url}\n\
-             offerings:\n  - id: boat-2vcpu-4gb\n    runtime: boat\n    \
+             offerings:\n  - id: boat-small\n    runtime: boat\n    \
              resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n    \
-             spill_to: [{agent_offering}]\n  - id: {agent_offering}\n    runtime: fake\n    \
+             spill_to: [{on_agent}]\n  - id: boat-default\n    runtime: boat\n    \
+             resources: {{ vcpus: 4, memory_mib: 8192, disk_gib: 51 }}\n    \
+             spill_to: [agent-big]\n  - id: agent-big\n    runtime: fake\n    \
+             resources: {{ vcpus: 4, memory_mib: 8192, disk_gib: 4 }}\n  - id: {on_agent}\n    runtime: fake\n    \
              resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 4 }}\n",
             key.display()
         ),
     )
     .unwrap();
-    c.offering = "boat-2vcpu-4gb".into();
+    c.offering = "boat-small".into();
+    (c, on_agent)
+}
+
+fn output(j: &Job) -> String {
+    format!("{}{}", j.stdout, j.stderr)
+}
+
+/// Boat refuses a start: the orb that hit it fails with `says`, the next new orb goes to
+/// the agent without trying Boat, and a retry of the first asks Boat again.
+fn new_orbs_avoid_boat_after(status: u16, code: &'static str, says: &str) {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, _) = boat_first(&url);
     c.start_all();
-    fake.lock().unwrap().refuse_starts = true;
-    let creates = |f: &FakeBoat| f.calls.iter().filter(|c| *c == "POST /sandboxes").count();
+    fake.lock().unwrap().refuse_starts = Some((status, code));
 
     let first = c.dispatch("spawn", "amp-1", &[]);
     assert_ne!(first.code, 0, "a spawn Boat refused succeeded");
-    let out = format!("{}{}", first.stdout, first.stderr);
+    let out = output(&first);
     assert!(
-        out.contains("Boat's sandbox start quota is full") && out.contains("about 1h"),
-        "the failure does not name Boat's start quota:\n{out}"
+        out.contains(says),
+        "the failure does not say {says:?}:\n{out}"
     );
-    assert_eq!(creates(&fake.lock().unwrap()), 1);
+    assert_eq!(fake.lock().unwrap().creates(), 1);
     assert!(c.fake_orbs("agent-a").is_empty());
 
     let second = c.dispatch("spawn", "amp-2", &[]);
     assert_ok(&second, "a new orb while Boat refuses starts");
-    assert_eq!(
-        c.fake_orbs("agent-a").len(),
-        1,
-        "the new orb did not spill to the agent"
-    );
-    assert_eq!(
-        creates(&fake.lock().unwrap()),
-        1,
-        "the new orb tried Boat again"
-    );
+    assert_eq!(c.fake_orbs("agent-a").len(), 1, "it did not spill");
+    assert_eq!(fake.lock().unwrap().creates(), 1, "it tried Boat again");
 
-    // The refused orb lives on Boat: its retry asks Boat again and fails the same way.
     let retry = c.dispatch("spawn", "amp-1", &[]);
     assert_ne!(retry.code, 0);
-    let out = format!("{}{}", retry.stdout, retry.stderr);
+    let out = output(&retry);
     assert!(
-        out.contains("Boat's sandbox start quota is full"),
-        "the retry does not name Boat's start quota:\n{out}"
+        out.contains(says),
+        "the retry does not say {says:?}:\n{out}"
     );
-    assert_eq!(creates(&fake.lock().unwrap()), 2);
+    assert_eq!(fake.lock().unwrap().creates(), 2);
+}
 
-    // Its type gets a pool, which Boat is not in: it goes there, or nowhere.
-    c.kill_coordinator();
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let yaml = yaml
-        .replace("runtime: boat\n", "runtime: fake\n    pool: spot\n")
-        .replace(&format!("    spill_to: [{agent_offering}]\n"), "");
-    std::fs::write(&path, yaml).unwrap();
+#[test]
+fn new_orbs_avoid_boat_while_its_start_quota_is_full() {
+    new_orbs_avoid_boat_after(429, "rate_limited", "Boat's sandbox start quota is full");
+}
+
+#[test]
+fn new_orbs_avoid_boat_while_the_wallet_is_empty() {
+    new_orbs_avoid_boat_after(
+        402,
+        "billing_required",
+        "Boat's wallet does not cover a start",
+    );
+}
+
+/// A size the plan lacks keeps only orbs of that size away.
+#[test]
+fn new_orbs_avoid_a_boat_size_that_the_plan_lacks() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, _) = boat_first(&url);
+    c.start_all();
+    {
+        let mut f = fake.lock().unwrap();
+        f.refuse_starts = Some((403, "trial_machine_class_not_allowed"));
+        f.refuse_size = Some("default");
+    }
+    c.offering = "boat-default".into();
+    let first = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(first.code, 0);
+    let out = output(&first);
+    assert!(out.contains("does not include default sandboxes"), "{out}");
+    assert_ok(
+        &c.dispatch("spawn", "amp-2", &[]),
+        "another orb of that size",
+    );
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+
+    c.offering = "boat-small".into();
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "a small orb");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+/// With no orb having tried: the coordinator notices by itself that Boat cannot be used,
+/// and that it can again.
+fn new_orbs_avoid_boat_while(broken: fn(&mut FakeBoat, bool), says: &str) {
+    let (fake, url) = FakeBoat::start();
+    broken(&mut fake.lock().unwrap(), true);
+    let (mut c, _) = boat_first(&url);
+    c.start_all();
+    wait_until(Duration::from_secs(20), says, || c.logs().contains(says));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb without Boat");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1, "it did not spill");
+
+    broken(&mut fake.lock().unwrap(), false);
+    wait_until(Duration::from_secs(40), "Boat's return", || {
+        c.logs().contains("Boat's API answers again")
+    });
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "a new orb on Boat");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+#[test]
+fn new_orbs_avoid_boat_while_it_refuses_the_key() {
+    new_orbs_avoid_boat_while(|f, on| f.key_revoked = on, "Boat refuses the API key");
+}
+
+#[test]
+fn new_orbs_avoid_boat_while_its_api_is_down() {
+    new_orbs_avoid_boat_while(|f, on| f.down = on, "Boat's API is down");
+}
+
+/// Within minutes of a stop Boat gives the same machine back, its programs running: the
+/// bootstrap there is replaced, not joined by a second one, also when Boat's answer to its
+/// start is lost. It gets the new credentials.
+#[test]
+fn a_quick_resume_leaves_one_bootstrap() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
     c.start_coordinator("");
-    c.wait_connected(1);
-    let refused = c.dispatch("spawn", "amp-1", &[]);
-    assert_ne!(refused.code, 0);
-    let why = "no agent in pool spot runs fake orbs";
-    assert!(refused.stderr.contains(why), "{}", refused.stderr);
-    c.pools.insert("spot-1".into(), "spot".into());
-    c.start_agent("spot-1", "");
-    c.wait_connected(2);
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 in its pool");
-    assert!(c.fake_orb("spot-1", "amp-1").running);
-    assert_eq!(creates(&fake.lock().unwrap()), 2, "Boat was asked again");
+    fake.lock().unwrap().quick_resume = true;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "first spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_eq!(fake.lock().unwrap().only().bootstraps, 1);
+    fake.lock().unwrap().lose_next_bootstrap_response = true;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "quick resume");
+    let mut f = fake.lock().unwrap();
+    assert_eq!(f.only().bootstraps, 1, "a second bootstrap runs");
+    assert!(!f.lose_next_bootstrap_response);
+    assert_eq!(f.files.len(), 2, "the new credentials were not written");
+}
+
+/// An orb whose sandbox or disk is gone is not started empty; its spawn says why and what
+/// to do, which then works.
+fn gone_is_refused(lose: fn(&mut FakeBoat), says: &str) {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "first spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    lose(&mut fake.lock().unwrap());
+
+    for _ in 0..2 {
+        let j = c.dispatch("spawn", "amp-1", &[]);
+        assert_ne!(j.code, 0, "an orb whose files are gone started");
+        let out = output(&j);
+        for want in [
+            says,
+            "not starting an empty orb",
+            "orbd orb delete --force amp-1",
+        ] {
+            assert!(out.contains(want), "no {want:?} in:\n{out}");
+        }
+    }
+    assert_eq!(
+        fake.lock().unwrap().creates(),
+        1,
+        "an empty sandbox was made"
+    );
+    // It holds no capacity (there is room for two).
+    for orb in ["amp-2", "amp-3"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        assert_ok(&c.dispatch("delete", orb, &[]), orb);
+    }
+
+    assert_ok(&c.admin(&["orb", "delete", "--force", "amp-1"]), "way out");
+    assert!(fake.lock().unwrap().sandboxes.is_empty());
+}
+
+#[test]
+fn an_orb_whose_sandbox_is_gone_is_not_started_empty() {
+    gone_is_refused(|f| f.sandboxes.clear(), "no longer exists");
+}
+
+#[test]
+fn an_orb_whose_disk_expired_is_not_started_empty() {
+    gone_is_refused(|f| f.only().expired = true, "Boat deleted the disk");
+}
+
+#[test]
+fn an_orb_whose_resume_says_expired_is_not_started_empty() {
+    gone_is_refused(
+        |f| (f.only().expired, f.only().hidden) = (true, true),
+        "Boat deleted the disk",
+    );
+}
+
+/// A sandbox that never got a machine had no files: another takes its place.
+#[test]
+fn a_sandbox_that_never_ran_is_replaced() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().cancel_next_create = true;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let mut f = fake.lock().unwrap();
+    assert_eq!(f.creates(), 2);
+    assert_eq!(f.only().state, "ready");
+}
+
+/// Boat's auto-stop ends an orb without a word: its capacity is given back, and it wakes
+/// from its disk later.
+#[test]
+fn a_sandbox_that_boat_stopped_gives_its_capacity_back() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    let running = |c: &Cluster| {
+        let list = c.admin(&["orb", "list", "--json", "--state", "running"]);
+        let v: Value = serde_json::from_str(&list.stdout).unwrap();
+        v["orbs"].as_array().unwrap().len()
+    };
+    assert_eq!(running(&c), 2);
+    fake.lock().unwrap().of("amp-1").state = "archived".into();
+    wait_until(Duration::from_secs(45), "the stop to be noticed", || {
+        running(&c) == 1
+    });
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "an orb in its room");
+    assert_ok(&c.dispatch("delete", "amp-3", &[]), "delete");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "its wake");
+    let mut f = fake.lock().unwrap();
+    assert_eq!(f.of("amp-1").state, "ready");
+    assert_eq!(f.creates(), 3);
+}
+
+/// `boat:` taken out of the configuration while orbs live there: the log says so at the
+/// start, and `orbd status` for as long as it lasts.
+#[test]
+fn a_missing_boat_section_is_reported() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, on_agent) = boat_first(&url);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on Boat");
+    let status = c.admin(&["status", "--json"]);
+    assert!(!status.stdout.contains("backend_not_configured"));
+
+    let path = c.root().join("coordinator.yaml");
+    let with = std::fs::read_to_string(&path).unwrap();
+    let head = with.split("boat:").next().unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{head}offerings:\n  - id: {on_agent}\n    runtime: fake\n    \
+             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 4 }}\n"
+        ),
+    )
+    .unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    assert!(
+        c.logs()
+            .contains("1 orbs live on boat, which is not configured")
+    );
+    let status = c.admin(&["status", "--json"]);
+    let v: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(v["healthy"], false);
+    let p = v["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "backend_not_configured")
+        .expect("status does not say it");
+    assert_eq!(p["severity"], "error");
+    assert_eq!(p["amp_orb_ids"], json!(["amp-1"]));
+    let j = c.dispatch("delete", "amp-1", &[("AMP_ORB_JOB_TIMEOUT", "5")]);
+    assert_ne!(j.code, 0, "a delete that nobody carried out succeeded");
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+
+    std::fs::write(&path, with).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    wait_until(Duration::from_secs(20), "the delete", || {
+        c.dispatch("delete", "amp-1", &[]).code == 0
+    });
+    assert!(fake.lock().unwrap().sandboxes.is_empty());
 }
 
 /// `wake_room_orbs` is for agents: Boat's room is only a quota, and its new orbs may use
