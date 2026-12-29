@@ -156,6 +156,11 @@ struct FakeBoat {
     slow_create: Duration,
     /// Sandboxes are said not to exist, though they do.
     hide: bool,
+    hide_only: Option<String>,
+    /// Reads of this sandbox take so long.
+    slow_get: Option<(String, Duration)>,
+    /// Resumes are answered 500.
+    fail_resumes: bool,
     /// Stops are accepted, but the disk cannot be saved yet: the sandbox runs on.
     refuse_stops: bool,
     /// So many stops are answered 502.
@@ -361,7 +366,18 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
         ("GET" | "DELETE", ["sandboxes", _]) | ("POST", ["sandboxes", _, "stop"]) if f.hide => {
             refuse(&mut conn, 404, "not_found")
         }
+        ("GET", ["sandboxes", id]) if f.hide_only.as_deref() == Some(*id) => {
+            refuse(&mut conn, 404, "not_found")
+        }
+        ("POST", ["sandboxes", _, "resume"]) if f.fail_resumes => {
+            refuse(&mut conn, 500, "http_500")
+        }
         ("GET", ["sandboxes", id]) => {
+            if let Some((_, d)) = f.slow_get.clone().filter(|(slow, _)| slow == id) {
+                drop(f);
+                std::thread::sleep(d);
+                f = fake.lock().unwrap();
+            }
             let saves = !f.refuse_stops;
             let Some(sb) = f.sandboxes.get_mut(*id) else {
                 return refuse(&mut conn, 404, "not_found");
@@ -945,7 +961,7 @@ fn a_passing_error_or_404_loses_no_sandbox() {
     assert_eq!(f.only().state, "ready");
     f.hide = false;
     drop(f);
-    wait_until(Duration::from_secs(45), "the stop that was owed", || {
+    wait_until(Duration::from_secs(90), "the stop that was owed", || {
         fake.lock().unwrap().only().state == "archived"
     });
     assert_eq!(running(&c), 0);
@@ -953,7 +969,7 @@ fn a_passing_error_or_404_loses_no_sandbox() {
     fake.lock().unwrap().hide = true;
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     fake.lock().unwrap().hide = false;
-    wait_until(Duration::from_secs(45), "its delete", || {
+    wait_until(Duration::from_secs(90), "its delete", || {
         fake.lock().unwrap().sandboxes.is_empty()
     });
 }
@@ -1038,12 +1054,153 @@ fn an_orb_is_found_again_without_the_store() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     c.kill_coordinator();
-    for f in ["boat.sqlite", "boat.sqlite-wal", "boat.sqlite-shm"] {
-        let _ = std::fs::remove_file(c.root().join("coordinator").join(f));
-    }
+    lose_store(&c);
     c.start_coordinator("");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     assert_eq!(fake.lock().unwrap().creates(), 2);
+}
+
+fn lose_store(c: &Cluster) {
+    for f in ["boat.sqlite", "boat.sqlite-wal", "boat.sqlite-shm"] {
+        let _ = std::fs::remove_file(c.root().join("coordinator").join(f));
+    }
+}
+
+/// Nor is a sandbox in `error` then taken for one that never ran, and deleted, however often
+/// it is looked at before the spawn.
+#[test]
+fn a_sandbox_in_error_is_kept_without_the_store() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_coordinator();
+    lose_store(&c);
+    let id = {
+        let mut f = fake.lock().unwrap();
+        f.only().state = "error".into();
+        f.fail_resumes = true;
+        f.sandboxes.keys().next().unwrap().clone()
+    };
+    c.start_coordinator("");
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    assert_ne!(c.dispatch("spawn", "amp-1", &short).code, 0);
+    fake.lock().unwrap().fail_resumes = false;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    let f = fake.lock().unwrap();
+    assert_eq!(f.creates(), 1, "an empty orb");
+    assert!(f.sandboxes.contains_key(&id), "its files were deleted");
+}
+
+/// The coordinator looks at another sandbox while an orb whose stop was owed is woken.
+#[test]
+fn a_woken_orb_is_not_stopped_for_an_old_pause() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    let mut ids = Vec::new();
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        let f = fake.lock().unwrap();
+        let new = f.sandboxes.keys().find(|id| !ids.contains(*id)).unwrap();
+        ids.push(new.clone());
+    }
+    let (other, id) = (&ids[0], &ids[1]);
+    fake.lock().unwrap().hide_only = Some(id.clone());
+    fake.lock().unwrap().refuse_stops = true;
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    let look = format!("GET /sandboxes/{other}");
+    let looks = {
+        let mut f = fake.lock().unwrap();
+        f.slow_get = Some((other.clone(), Duration::from_secs(20)));
+        f.count(&look)
+    };
+    wait_until(Duration::from_secs(60), "a look at the other", || {
+        fake.lock().unwrap().count(&look) > looks
+    });
+    fake.lock().unwrap().hide_only = None;
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "wake");
+    let stop = format!("{id}/stop");
+    let stops = fake.lock().unwrap().count(&stop);
+    std::thread::sleep(Duration::from_secs(30));
+    let f = fake.lock().unwrap();
+    assert_eq!(f.count(&stop), stops, "a woken orb was stopped");
+}
+
+/// Boat refused its start, and a pause in between does not make it one that started.
+#[test]
+fn an_unstarted_orb_leaves_boat_also_after_a_pause() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, _) = boat_first(&url);
+    c.start_all();
+    fake.lock().unwrap().refuse_starts = Some((402, "billing_required"));
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    for _ in 0..2 {
+        assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    }
+    // Refused three times in a row.
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "elsewhere");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+}
+
+/// Its type gets a pool, which Boat is not in: it goes there, or nowhere.
+#[test]
+fn an_unstarted_orb_follows_its_type_off_boat() {
+    let (fake, url) = FakeBoat::start();
+    let (mut c, on_agent) = boat_first(&url);
+    c.start_all();
+    fake.lock().unwrap().refuse_starts = Some((429, "rate_limited"));
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+
+    c.kill_coordinator();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let on_boat = "id: boat-small\n    runtime: boat\n";
+    assert!(yaml.contains(on_boat));
+    let yaml = yaml
+        .replace(
+            on_boat,
+            "id: boat-small\n    runtime: fake\n    pool: spot\n",
+        )
+        .replace(&format!("    spill_to: [{on_agent}]\n"), "");
+    std::fs::write(&path, yaml).unwrap();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let refused = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(refused.code, 0);
+    let why = "no agent in pool spot runs fake orbs";
+    assert!(refused.stderr.contains(why), "{}", refused.stderr);
+    c.pools.insert("spot-1".into(), "spot".into());
+    c.start_agent("spot-1", "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 in its pool");
+    assert!(c.fake_orb("spot-1", "amp-1").running);
+    assert_eq!(fake.lock().unwrap().creates(), 1, "Boat was asked again");
+}
+
+/// What orbd can do without does not hold a command up: Boat's word on an orb that was stopped
+/// when last seen, and a resume of one that runs.
+#[test]
+fn a_command_goes_on_without_what_it_can_spare() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().fail_resumes = true;
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "90000")];
+    assert_ok(&c.dispatch("spawn", "amp-1", &short), "a running orb");
+    fake.lock().unwrap().fail_resumes = false;
+
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    fake.lock().unwrap().down = true;
+    assert_ok(&c.dispatch("pause", "amp-1", &short), "pause again");
+    // Should it run after all, it is stopped.
+    fake.lock().unwrap().only().state = "ready".into();
+    fake.lock().unwrap().down = false;
+    wait_until(Duration::from_secs(90), "the stop that was owed", || {
+        fake.lock().unwrap().only().state == "archived"
+    });
 }
 
 /// Boat cannot be started (here for a store of another version): the coordinator runs without
