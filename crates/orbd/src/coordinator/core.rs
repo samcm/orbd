@@ -2631,7 +2631,7 @@ impl Core {
             })
             .await?;
         crate::crash_point!("coordinator::result_committed");
-        let ack = end != End::Unanswered;
+        let ack = matches!(end, End::Told | End::Refused);
         let location = match applied {
             Applied::Unknown => {
                 tracing::warn!(operation = %key.operation_id, "completion for unknown command ignored");
@@ -2712,7 +2712,7 @@ impl Core {
                         "cancelled before the executor accepted it",
                     ),
                 );
-                self.complete(key, outcome, End::Unanswered).await?;
+                self.complete(key, outcome, End::Cancelled).await?;
             }
             OperationStatus::NotAccepted => {
                 // A delivery may still be in flight, so this alone is not terminal.

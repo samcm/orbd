@@ -1585,6 +1585,8 @@ pub enum End {
     Told,
     /// Its host says that it did not take it.
     Refused,
+    /// Its host says that it has not taken it, and will not.
+    Cancelled,
     /// It was never sent, or will never be answered.
     Unanswered,
 }
@@ -1607,8 +1609,8 @@ pub struct Done {
 /// sealed payload and the requests attached to the command.
 ///
 /// An orb that this command took out of the store is there again, as the version it was, if
-/// no host took the command: only a clear answer says so, or that the host is gone
-/// for good and never said that it took it.
+/// no host took the command: it was never sent, or its host says so. One that was sent and will
+/// never be answered may have run: the word that it was taken may just not have come.
 pub fn apply_completion(
     c: &mut Connection,
     key: CommandKey,
@@ -1659,7 +1661,12 @@ pub fn apply_completion(
         }
     }
     // Not by its status, which is `unknown` again once its deadline has passed.
-    let not_taken = end != End::Told && !cmd.accepted;
+    let not_taken = !cmd.accepted
+        && match end {
+            End::Told => false,
+            End::Refused | End::Cancelled => true,
+            End::Unanswered => cmd.submitted_ms.is_none(),
+        };
     if end == End::Told {
         super::stored::taken(&tx, &cmd)?;
     }
@@ -1839,6 +1846,55 @@ pub fn running_reservations(c: &Connection) -> Result<std::collections::HashMap<
 pub(crate) mod tests {
     use super::*;
 
+    /// A host that said it took the orb has it, also once the deadline passed.
+    #[test]
+    fn an_accepted_wake_past_its_deadline_is_still_taken() {
+        let asleep = OrbState::known(StableOrbState::Sleeping {
+            checkpoint: SleepCheckpointRef { generation: 3 },
+        });
+        let mut c = crate::coordinator::db::test_connection();
+        let id = orb(&c, &asleep, 0);
+        let stored = Location::Stored {
+            backend_id: BackendId::new("fleet"),
+            version: OrbVersion("v5".into()),
+        };
+        relocate(&c, id, &stored).unwrap();
+        let p = CreatePlan {
+            invocation_id: InvocationId::generate(),
+            new_orb: None,
+            orb_id: id,
+            prev_generation: 5,
+            generation: 6,
+            operation_id: OperationId::generate(),
+            to: Some(fleet("agent-b")),
+            action: Action::Resume,
+            command_digest: "d".into(),
+            fingerprint: None,
+            work_deadline_ms: 0,
+            cleanup_deadline_ms: 0,
+            reservation: None,
+            tombstone: None,
+            sealed: None,
+            retire: None,
+        };
+        create_command(&mut c, &p).unwrap();
+        mark_accepted(&c, p.operation_id, 1).unwrap();
+        mark_unknown(&c, p.operation_id).unwrap();
+        let key = CommandKey {
+            operation_id: p.operation_id,
+            orb_id: id,
+            generation: 6,
+        };
+        let failure = CommandFailure {
+            code: FailureCode::BackendUnavailable,
+            message: "removed".into(),
+        };
+        let outcome = synthetic_outcome(asleep, failure);
+        apply_completion(&mut c, key, &outcome, End::Unanswered, 2).unwrap();
+        let at = get_orb(&c, id).unwrap().unwrap().location;
+        assert_eq!(at, fleet("agent-b"));
+    }
+
     /// A start takes an orb out of the store, to one host and as one version; it is back there
     /// only if that host certainly has not taken it.
     #[test]
@@ -1851,8 +1907,12 @@ pub(crate) mod tests {
         let cases = [
             (Pending, End::Refused, true),
             (Unknown, End::Refused, true),
+            (Pending, End::Cancelled, true),
+            (Unknown, End::Cancelled, true),
+            (Accepted, End::Cancelled, false),
+            // It was not sent.
             (Pending, End::Unanswered, true),
-            (Unknown, End::Unanswered, true),
+            (Unknown, End::Unanswered, false),
             (Accepted, End::Unanswered, false),
             // Nor what it says later: it may have lost its database.
             (Accepted, End::Refused, false),
@@ -1901,6 +1961,10 @@ pub(crate) mod tests {
             let cmd = get_command(&c, p.operation_id).unwrap().unwrap();
             assert_eq!(cmd.location, fleet("agent-b"));
             assert_eq!(cmd.version.as_ref(), stored.stored());
+            if status != Pending || late {
+                mark_submitted(&c, p.operation_id, 1).unwrap();
+            }
+            let back = back && !(late && end == End::Unanswered);
             match status {
                 Accepted => mark_accepted(&c, p.operation_id, 1).unwrap(),
                 Unknown => mark_unknown(&c, p.operation_id).unwrap(),
