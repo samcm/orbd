@@ -187,8 +187,7 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    ```
 
    An agent first downloads and unpacks Amp's image, several GB. Until its log says `image
-   ready`, new orbs fail there with `image not ready`. `orbd status` does not notice a wrong
-   provider token.
+   ready`, new orbs fail there with `image not ready`.
 
 Threads you create on that provider in Amp then run on your hosts; `docker exec orbd orbd orb
 list` shows their orbs. See also [When something is down](#when-something-is-down), [Updating
@@ -980,9 +979,9 @@ other hosts. Nothing else needs doing: bring it back, and the agent starts with 
 connects by itself. Orbs keep their files. Those that ran go on where they were if the agent had
 time to save them (Docker's own stop time counts too, see `TimeoutStopSec` above). After a crash
 or a power cut they boot from their disks, without their processes and without what was not yet
-written to disk. Do not leave a host off for more than a month: an agent's certificate lasts 90
-days and is renewed from day 60 while it runs, `orbd agent list` shows what is left, and an
-agent whose certificate has expired is refused for good.
+written to disk. A host may stay off for as long as you like: an agent whose certificate has expired
+renews it when it starts. If a host or its disk leaves your hands, run `orbd agent remove`: its key
+works until then.
 
 **A host is gone for good.** Its orbs are gone with its disk. If the disk still works, put it
 into another machine and start the agent there with the same state directory. If not, `orbd agent
