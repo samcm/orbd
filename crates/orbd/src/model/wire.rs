@@ -373,8 +373,12 @@ impl From<&Command> for pb::Command {
         let action = match &c.action {
             Action::Spawn => A::Spawn(pb::SpawnAction {}),
             Action::Resume => A::Resume(pb::ResumeAction {}),
-            Action::Pause { publish_snapshot } => A::Pause(pb::PauseAction {
+            Action::Pause {
+                publish_snapshot,
+                keep_running,
+            } => A::Pause(pb::PauseAction {
                 project_snapshot_key: publish_snapshot.as_ref().map(|k| k.0.clone()),
+                keep_running: *keep_running,
             }),
             Action::Delete => A::Delete(pb::DeleteAction {}),
         };
@@ -398,6 +402,7 @@ impl TryFrom<&pb::Command> for Command {
             Some(A::Resume(_)) => Action::Resume,
             Some(A::Pause(p)) => Action::Pause {
                 publish_snapshot: p.project_snapshot_key.clone().map(ProjectSnapshotKey),
+                keep_running: p.keep_running,
             },
             Some(A::Delete(_)) => Action::Delete,
             None => return err("unknown or missing command action"),

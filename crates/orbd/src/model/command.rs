@@ -51,6 +51,10 @@ pub enum Action {
     Resume,
     Pause {
         publish_snapshot: Option<ProjectSnapshotKey>,
+        /// If its memory cannot be saved the orb runs on, whatever its pause policy says: it
+        /// is put to sleep only to be moved.
+        #[serde(default)]
+        keep_running: bool,
     },
     Delete,
 }

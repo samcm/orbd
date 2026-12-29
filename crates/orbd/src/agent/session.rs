@@ -836,6 +836,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             assert_eq!(
@@ -880,6 +881,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             let c = command(&restricted, action);

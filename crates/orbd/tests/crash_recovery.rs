@@ -964,9 +964,9 @@ fn an_orb_recorded_asleep_that_runs_is_corrected() {
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "there is room again");
 }
 
-/// Queues a wake of `orb` that is not Amp's, as the coordinator itself does, which finds it at
-/// its next tick.
-fn resume(c: &Cluster, orb: &str) {
+/// Queues a job for `orb` that is not Amp's, as the coordinator itself does, which finds it at
+/// its next tick. It has `secs` seconds, and as many again to clean up.
+fn queue(c: &Cluster, orb: &str, action: &str, secs: i64) {
     c.wait_connected(1);
     let now = orbd::model::unix_ms_now() as i64;
     let n = db(c)
@@ -974,24 +974,31 @@ fn resume(c: &Cluster, orb: &str) {
             "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id,
                 action_json, status, start_ms, work_deadline_ms, cleanup_deadline_ms,
                 dispatch_deadline_ms)
-             SELECT ?1, offering_id, amp_endpoint, amp_orb_id, '{\"kind\":\"resume\"}', 'queued',
-                ?2, ?2 + 20000, ?2 + 25000, ?2 + 28000
-             FROM orbs WHERE amp_orb_id = ?3",
-            rusqlite::params![uuid::Uuid::new_v4().to_string(), now, orb],
+             SELECT ?1, offering_id, amp_endpoint, amp_orb_id, ?2, 'queued', ?3, ?3 + ?4,
+                ?3 + 2 * ?4, ?3 + 2 * ?4 + 1000
+             FROM orbs WHERE amp_orb_id = ?5",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                action,
+                now,
+                secs * 1000,
+                orb
+            ],
         )
         .unwrap();
     assert_eq!(n, 1);
 }
 
-/// The outcome of the `n`th resume, once it has one.
-fn resumed(c: &Cluster, n: usize) -> String {
+/// The outcome of the `n`th command of a `kind`, once it has one.
+fn outcome(c: &Cluster, kind: &str, n: i64) -> String {
     let mut outcome = None;
-    wait_until(Duration::from_secs(20), "the resume to end", || {
+    wait_until(Duration::from_secs(30), "the command to end", || {
         outcome = db(c)
             .query_row(
-                "SELECT outcome_json FROM commands WHERE action_json = '{\"kind\":\"resume\"}'
-                 ORDER BY generation LIMIT 1 OFFSET ?1",
-                [n as i64 - 1],
+                "SELECT outcome_json FROM commands
+                 WHERE json_extract(action_json, '$.kind') = ?1
+                 ORDER BY generation LIMIT 1 OFFSET ?2",
+                rusqlite::params![kind, n - 1],
                 |r| r.get::<_, Option<String>>(0),
             )
             .ok()
@@ -1000,6 +1007,8 @@ fn resumed(c: &Cluster, n: usize) -> String {
     });
     outcome.unwrap()
 }
+
+const RESUME: &str = r#"{"kind":"resume"}"#;
 
 /// An orb can wake without a spawn from Amp: it goes on as it slept, with its clock and network
 /// set and no bootstrap, also if its agent dies in the middle of it.
@@ -1017,12 +1026,12 @@ fn an_orb_wakes_without_a_spawn() {
         c.kill_agent("agent-a");
         c.start_agent("agent-a", points);
         let before = c.only_orb("agent-a");
-        resume(&c, "amp-1");
+        queue(&c, "amp-1", RESUME, 15);
         if crashes {
             c.wait_agent_crash("agent-a", Duration::from_secs(10));
             c.start_agent("agent-a", "");
         }
-        let outcome = resumed(&c, n);
+        let outcome = outcome(&c, "resume", n);
         assert!(outcome.contains(r#""Ok""#), "{points}: {outcome}");
         assert_eq!(outcome.contains("could not be set"), warns, "{outcome}");
         let now = c.only_orb("agent-a");
@@ -1049,11 +1058,46 @@ fn an_orb_without_memory_waits_for_its_spawn() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     c.lose_checkpoints("agent-a", "amp-1");
-    resume(&c, "amp-1");
-    let outcome = resumed(&c, 1);
+    queue(&c, "amp-1", RESUME, 15);
+    let outcome = outcome(&c, "resume", 1);
     assert!(outcome.contains("boots on its next spawn"), "{outcome}");
     assert!(!c.only_orb("agent-a").running);
     assert_eq!(booked(&c), 0);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert!(c.only_orb("agent-a").running);
+}
+
+/// An orb that is put to sleep only to go on elsewhere never pays for it with its processes:
+/// if its memory cannot be saved, or not in time, or the save hears nothing until long after
+/// every deadline, it runs on, and the command ends only then.
+#[test]
+fn a_sleep_that_must_not_lose_processes_lets_the_orb_run_on() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let before = c.only_orb("agent-a").counters;
+    let sleep = r#"{"kind":"pause","snapshot_id":null,"keep_running":true}"#;
+    for (n, points) in [
+        (1, "fake::checkpoint_and_stop=return"),
+        (2, "fake::checkpoint_and_stop::late=return"),
+        (3, "fake::checkpoint_and_stop::stuck=return(6000)"),
+    ] {
+        c.kill_agent("agent-a");
+        c.start_agent("agent-a", points);
+        queue(&c, "amp-1", sleep, 2);
+        let outcome = outcome(&c, "pause", n);
+        assert!(outcome.contains(r#""Err""#), "{points}: {outcome}");
+        let now = c.only_orb("agent-a");
+        assert!(now.running, "{points}: {outcome}");
+        assert_eq!(now.counters.cold_stops, before.cold_stops, "{points}");
+        assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    }
+    // One that works puts it to sleep as any other does.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    queue(&c, "amp-1", sleep, 15);
+    let outcome = outcome(&c, "pause", 4);
+    assert!(outcome.contains(r#""Ok""#), "{outcome}");
+    assert!(!c.only_orb("agent-a").running);
+    assert_eq!((states(&c), booked(&c)), (vec!["asleep".into()], 0));
 }

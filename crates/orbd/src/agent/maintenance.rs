@@ -26,7 +26,7 @@ use super::{Shared, executor};
 use crate::model::{
     OperationId, OrbDefinition, OrbId, OrbState, PausePolicy, SleepCheckpointRef, StableOrbState,
 };
-use crate::runtime::{LogStream, OpContext, Runtime, RuntimeObservation, StartSource};
+use crate::runtime::{LogStream, OpContext, Runtime, RuntimeObservation, Sleep, StartSource};
 use orbd_proto::control::v1 as pb;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -407,7 +407,7 @@ async fn checkpoint(
     } else {
         // Never held: the agent is stopping, and its orbs' memory with it.
         match rt
-            .checkpoint_and_stop(orb, intent.checkpoint.generation, false, &ctx)
+            .checkpoint_and_stop(orb, intent.checkpoint.generation, Sleep::Write, &ctx)
             .await
         {
             Ok(cp) => {

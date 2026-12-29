@@ -1913,7 +1913,13 @@ impl Core {
     /// mind. See the module docs.
     pub(super) async fn job_while_moving(&mut self, head: &Req) -> Result<Option<Step>> {
         // The orb is stopped: a plain pause has nothing to do.
-        if matches!(head.action, ReqAction::Pause { snapshot_id: None }) {
+        if matches!(
+            head.action,
+            ReqAction::Pause {
+                snapshot_id: None,
+                ..
+            }
+        ) {
             return Ok(None);
         }
         let (ep, aid) = (head.amp_endpoint.clone(), head.amp_orb_id.clone());

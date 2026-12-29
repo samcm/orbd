@@ -48,6 +48,9 @@ pub enum ReqAction {
     Resume,
     Pause {
         snapshot_id: Option<String>,
+        /// See [`Action::Pause`]: never for a pause of Amp's.
+        #[serde(default)]
+        keep_running: bool,
     },
     Delete,
 }
@@ -62,8 +65,11 @@ impl ReqAction {
         match self {
             Self::Pause {
                 snapshot_id: Some(_),
+                ..
             } => JobBudget::SNAPSHOT_PAUSE,
-            Self::Pause { snapshot_id: None }
+            Self::Pause {
+                snapshot_id: None, ..
+            }
             | Self::Spawn { .. }
             | Self::Resume
             | Self::Delete => JobBudget::STANDARD,
@@ -277,6 +283,7 @@ impl CmdRow {
             (
                 Action::Pause {
                     publish_snapshot: Some(_),
+                    ..
                 },
                 Some(waiting_ms),
             ) => self
@@ -313,10 +320,12 @@ mod tests {
     fn pause(snapshot_id: Option<&str>) -> ReqAction {
         ReqAction::Pause {
             snapshot_id: snapshot_id.map(str::to_owned),
+            keep_running: false,
         }
     }
 
-    /// The queries of `store` look for these names.
+    /// The queries of `store` look for these names. A pause from before `keep_running` is one
+    /// of Amp's.
     #[test]
     fn actions_are_stored_by_name() {
         for a in [ReqAction::Resume, pause(None), ReqAction::Delete] {
@@ -326,6 +335,15 @@ mod tests {
         }
         let json = serde_json::to_string(&Action::Resume).unwrap();
         assert_eq!(json, r#"{"kind":"resume"}"#);
+        let old = r#"{"kind":"pause","publish_snapshot":null}"#;
+        let old: Action = serde_json::from_str(old).unwrap();
+        let expected = Action::Pause {
+            publish_snapshot: None,
+            keep_running: false,
+        };
+        assert_eq!(old, expected);
+        let old = r#"{"kind":"pause","snapshot_id":null}"#;
+        assert_eq!(serde_json::from_str::<ReqAction>(old).unwrap(), pause(None));
     }
 
     /// Only a pause that saves a project snapshot gets Amp's ten minutes. Every budget
@@ -377,6 +395,7 @@ mod tests {
             generation: 1,
             action: Action::Pause {
                 publish_snapshot: publish.then(|| crate::model::ProjectSnapshotKey("k".into())),
+                keep_running: false,
             },
             command_digest: String::new(),
             fingerprint: None,

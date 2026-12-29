@@ -29,7 +29,7 @@ use crate::model::{
 };
 use crate::runtime::{
     BootstrapRequest, GuestError, LogStream, OpContext, Runtime, RuntimeError, RuntimeObservation,
-    StartSource,
+    Sleep, StartSource,
 };
 use crate::secrets::PermittedGuestEnv;
 use std::sync::Arc;
@@ -590,9 +590,14 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
         Some(Err(Flow::Interrupted))
     } else {
         // Runtimes must honour ctx.cancel; if one hangs, give it until the cleanup
-        // deadline and then abandon the call.
+        // deadline and then abandon the call. Not one that has to see to it that the orb
+        // runs on ([`Sleep::OrRunOn`]): nobody else would, for as long as the VMM is busy.
+        let waits = run.keeps_running();
         let hard_stop = async {
             work_cancel.cancelled().await;
+            if waits {
+                std::future::pending::<()>().await;
+            }
             tokio::time::sleep_until(cleanup_dl.into()).await;
         };
         tokio::select! {
@@ -753,6 +758,7 @@ impl Run {
         match &self.receipt.command.action {
             Action::Pause {
                 publish_snapshot: Some(_),
+                ..
             } => SnapshotDisposition::NotPublished { reason: why.into() },
             _ => SnapshotDisposition::NotRequested,
         }
@@ -795,7 +801,11 @@ impl Run {
         if self.receipt.command.action == Action::Resume {
             return self.woken_late().await;
         }
-        let Action::Pause { .. } = self.receipt.command.action else {
+        let Action::Pause {
+            keep_running: false,
+            ..
+        } = self.receipt.command.action
+        else {
             return None;
         };
         let PausePolicy::MemoryPreserving {
@@ -862,7 +872,9 @@ impl Run {
         match self.receipt.command.action.clone() {
             Action::Spawn => self.spawn().await,
             Action::Resume => self.resume().await,
-            Action::Pause { publish_snapshot } => self.pause(publish_snapshot).await,
+            Action::Pause {
+                publish_snapshot, ..
+            } => self.pause(publish_snapshot).await,
             Action::Delete => self.delete().await,
         }
     }
@@ -1058,6 +1070,11 @@ impl Run {
     /// not stopping, and the host would still fit another orb of this size without
     /// writing one (so admissions rarely wait on a write).
     fn may_hold(&self) -> Option<super::hold::Reservation<'_>> {
+        // A move writes the memory to disk at once anyway, and only now can the orb still run
+        // on if that fails.
+        if self.keeps_running() {
+            return None;
+        }
         // A pause that publishes a project snapshot holds too: the disk is copied from
         // the paused VM (see `clone_disk`).
         if self.sh.config.agent.sleep_hold.is_none()
@@ -1506,6 +1523,17 @@ impl Run {
         Ok(fin)
     }
 
+    /// Whether this pause must not cost the orb its processes.
+    fn keeps_running(&self) -> bool {
+        matches!(
+            self.receipt.command.action,
+            Action::Pause {
+                keep_running: true,
+                ..
+            }
+        )
+    }
+
     async fn stop_running(&mut self) -> Result<Finished, Flow> {
         let orb_id = self.orb().id;
         let op = self.receipt.operation_id;
@@ -1523,6 +1551,10 @@ impl Run {
                 ))
             }
             PausePolicy::MemoryPreserving { on_failure } => {
+                let on_failure = match self.keeps_running() {
+                    true => CheckpointFailurePolicy::KeepRunning,
+                    false => on_failure,
+                };
                 if self.progress.checkpoint_failed.is_none() {
                     let generation = match self.progress.pause {
                         Some(PausePlan::Checkpoint { generation }) => generation,
@@ -1543,12 +1575,16 @@ impl Run {
                     self.check()?;
                     // Held until the pause is done: concurrent pauses count it.
                     let reservation = self.may_hold();
-                    let hold = reservation.is_some();
+                    let sleep = match reservation {
+                        _ if self.keeps_running() => Sleep::OrRunOn,
+                        Some(_) => Sleep::Hold,
+                        None => Sleep::Write,
+                    };
                     self.log("going to sleep");
                     let started = Instant::now();
                     let saved = self
                         .rt
-                        .checkpoint_and_stop(self.orb(), generation, hold, &self.ctx)
+                        .checkpoint_and_stop(self.orb(), generation, sleep, &self.ctx)
                         .await;
                     drop(reservation);
                     if saved.is_ok() && !super::hold::is_held(&*self.rt, orb_id) {

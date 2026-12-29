@@ -2118,6 +2118,7 @@ pub(crate) mod tests {
 
         // Nor did a pause that found nothing start it.
         let pause = Action::Pause {
+            keep_running: false,
             publish_snapshot: None,
         };
         let paused = Ok(ActionResult::Paused { checkpoint: None });
