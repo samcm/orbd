@@ -552,7 +552,6 @@ impl OrbsService {
             .map_err(internal)
     }
 
-    /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
     /// The orb with a backup that an operator means by `name`, and the agent it is or was on.
     async fn stored_orb(&self, name: &str) -> Result<(OrbId, String), Status> {
         let live = self.live().await?;
@@ -588,6 +587,7 @@ impl OrbsService {
         Ok((orb, at))
     }
 
+    /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
     async fn snapshot(&self, orbs: &[Live], commands: u32) -> Result<Snapshot, Status> {
         let ids: Vec<(OrbId, bool)> = orbs.iter().map(|(o, _, tomb)| (o.id, *tomb)).collect();
         let used = orbs

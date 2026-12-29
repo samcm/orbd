@@ -1667,6 +1667,33 @@ fn no_number_is_used_twice() {
     );
 }
 
+/// Without a store: an operator takes over the orbs of the hosts that joined again.
+#[test]
+fn a_lost_coordinator_without_a_store() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    make_disk(&disk(&c, A), 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let (id, was) = (c.orb_id("amp-1"), std::fs::read(disk(&c, A)).unwrap());
+    c.kill_coordinator();
+    let state = c.root().join("coordinator");
+    std::fs::remove_dir_all(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    c.start_coordinator("");
+    rejoin(&mut c, A);
+    c.wait_connected(1);
+    wait_until(LONG, "what agent-a has", || {
+        c.admin(&["status"]).stdout.contains("agent-a has orbs")
+    });
+    let locate = "orbd orb locate amp-1 --on agent-a";
+    refused(&c.dispatch("spawn", "amp-1", &[]), locate);
+    assert_ok(&c.admin(&["orb", "locate", "amp-1", "--on", A]), "locate");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!((c.orb_id("amp-1"), runs(&c, A, id)), (id, true));
+    assert!(std::fs::read(disk(&c, A)).unwrap() == was, "the same disk");
+}
+
 /// The coordinator is lost, and `first` is the first host to be back. It has a copy of the orb
 /// that is on `on` by the store: nothing runs, and nothing is taken over.
 fn an_old_copy_is_back(c: &mut Cluster, first: &str, on: &str) {

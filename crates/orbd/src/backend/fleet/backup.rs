@@ -1908,6 +1908,9 @@ impl Handle {
     }
     /// Writes to the store that `orb` will be on `agent`. To be kept until the database says so.
     pub async fn will_be_on(&self, orb: OrbId, agent: &AgentId) -> Said {
+        if !self.is_configured() {
+            return Ok(Told::default());
+        }
         let b = match self.open() {
             Ok(b) => b,
             Err(e) => {
