@@ -151,6 +151,8 @@ pub struct Core {
     pub backends: HashMap<BackendId, Arc<dyn ComputeBackend>>,
     pub self_tx: mpsc::Sender<Msg>,
     subs: HashMap<InvocationId, EventTx>,
+    /// The jobs that were told that they wait for the store, and when.
+    pub(super) told_store: HashMap<InvocationId, Instant>,
     logs: LogStore,
     last_submit: HashMap<OperationId, Instant>,
     last_cancel: HashMap<OperationId, Instant>,
@@ -295,6 +297,7 @@ impl Core {
             backends,
             self_tx,
             subs: HashMap::new(),
+            told_store: HashMap::new(),
             logs: LogStore::default(),
             last_submit: HashMap::new(),
             last_cancel: HashMap::new(),
@@ -794,6 +797,7 @@ impl Core {
             return Ok(false);
         }
         if self.hold_jobs.is_some() {
+            self.say_store_awaited(&head);
             return Ok(false);
         }
         match self.start(&head).await? {
@@ -995,7 +999,10 @@ impl Core {
                 Latest::Yes => {}
                 // One that is on a host does not wait for the store.
                 Latest::Asked if o.location.stored().is_none() => {}
-                Latest::Asked => return Ok(Step::Waiting),
+                Latest::Asked => {
+                    self.say_store_awaited(head);
+                    return Ok(Step::Waiting);
+                }
                 Latest::No(r) => return self.finish_refused(head, Some(o), r).await,
             }
         }
@@ -2913,6 +2920,8 @@ impl Core {
             metrics::gauge!("orbd_running_orbs", "pool" => pool).set(u.running as f64);
         }
         self.subs.retain(|_, tx| !tx.is_closed());
+        let subs = &self.subs;
+        self.told_store.retain(|inv, _| subs.contains_key(inv));
         Ok(())
     }
 

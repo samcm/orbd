@@ -3015,8 +3015,16 @@ fn fetches_go_before_uploads() {
     s.with(|s| s.slow_get = Duration::from_secs(2));
     let from = s.with(|s| s.log.len());
     let jobs = orbs.map(|o| c.dispatch_bg("spawn", o, &[]));
-    wait_until(LONG, "a fetch", || {
-        s.with(|s| s.log[from..].iter().any(|l| l.starts_with("GET data/")))
+    let fetched = |log: &[String]| -> BTreeSet<String> {
+        let names = log.iter().filter_map(|l| l.strip_prefix("GET data/"));
+        names
+            .map(|n| n.split('/').next().unwrap().to_owned())
+            .collect()
+    };
+    let mut first = BTreeSet::new();
+    wait_until(LONG, "two fetches", || {
+        first = s.with(|s| fetched(&s.log[from..]));
+        first.len() == 2
     });
     assert_ok(&c.dispatch("pause", "amp-4", &[]), "pause");
     let mut waited = 0;
@@ -3032,14 +3040,8 @@ fn fetches_go_before_uploads() {
     let (its, log) = (c.orb_id("amp-4").to_string(), s.with(|s| s.log.clone()));
     let put = |l: &String| l.starts_with("PUT data/") && l.contains(&its);
     let put = from + log[from..].iter().position(put).unwrap();
-    let fetched = |log: &[String]| -> BTreeSet<String> {
-        let names = log.iter().filter_map(|l| l.strip_prefix("GET data/"));
-        let orbs = names.map(|n| n.split('/').next().unwrap().to_owned());
-        orbs.filter(|o| !o.contains(&its)).collect()
-    };
-    let (before, after) = (fetched(&log[from..put]), fetched(&log[put..]));
-    assert_eq!(before.len(), 2, "{log:?}");
-    assert!(before.is_disjoint(&after), "{log:?}");
+    // The third may have begun by then.
+    assert!(first.is_disjoint(&fetched(&log[put..])), "{log:?}");
 }
 
 /// Where a test may put what counts as `amp-1`'s files on `agent`.

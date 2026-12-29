@@ -438,6 +438,27 @@ impl Core {
         Ok(placed.map(|(c, ..)| c.location))
     }
 
+    /// Nothing is said while the store is only asked about one orb: that takes no time.
+    pub(super) fn say_store_awaited(&mut self, head: &Req) {
+        let Some(store) = self.backups.as_ref().filter(|s| !s.is_ready()) else {
+            return;
+        };
+        let inv = head.invocation_id;
+        if self
+            .told_store
+            .get(&inv)
+            .is_some_and(|t| t.elapsed() < TELL)
+        {
+            return;
+        }
+        self.told_store.insert(inv, Instant::now());
+        let m = match store.problem() {
+            Some(why) => format!("waits for the backup store: {why}"),
+            None => "waits until the backup store has been read".to_owned(),
+        };
+        self.send_progress(inv, m);
+    }
+
     fn say_how_far(&mut self, head: &Req, orb: OrbId, store: &Handle) {
         let queued = self.pulls.queued(orb);
         let Some(t) = self.pulls.trips.get_mut(&orb) else {
