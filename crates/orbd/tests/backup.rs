@@ -558,7 +558,7 @@ mod real_stores {
         c.wait_connected(1);
         let j = c.dispatch("spawn", "amp-1", &[]);
         assert_ok(&j, "spawn elsewhere");
-        assert!(said(&j).contains("restoring from memory checkpoint"));
+        assert!(said(&j).contains("the orb woke from memory, with its programs"));
         assert!(std::fs::read(disk(&c, B)).unwrap() == was, "the same disk");
     }
 
@@ -1277,13 +1277,18 @@ fn several_at_once() {
         tasks() == 2 && s.names("data/").len() > before
     });
     c.kill_coordinator();
-    c.start_coordinator("");
+    // The agents go on asking as soon as the store is open.
+    c.start_coordinator("coordinator::backup::opened=1*sleep(2000)");
     c.wait_connected(2);
     s.with(|s| s.slow_put = Duration::ZERO);
     wait_until(LONG, "both current", || {
         let l = c.admin(&["orb", "list", "--json"]).stdout;
         l.matches("\"backup_current\": true").count() == 2
     });
+    for agent in [A, B] {
+        let log = std::fs::read_to_string(c.root().join(format!("agent-{agent}.log"))).unwrap();
+        assert!(!log.contains("no such backup is under way"), "{log}");
+    }
     store.check(&c);
     // In one go each: nothing was begun anew.
     let of = |scope: &str| {
@@ -2464,7 +2469,8 @@ fn a_move_goes_through_the_store() {
     let store = Store::new("");
     let mut c = Cluster::new(&[A, B, C], 4);
     c = asleep_in(c, &store, &[A], 6, "");
-    c.start_agent(B, "");
+    // Its log does not decide what is said of the wake.
+    c.start_agent(B, "agent::log_lost=return");
     std::fs::write(c.root().join("other-cpu.yaml"), OTHER_CPU).unwrap();
     c.start_agent_with(C, "", &OFF);
     c.wait_connected(3);
@@ -2484,7 +2490,7 @@ fn a_move_goes_through_the_store() {
     // Both have it, and it wakes where it was sent.
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn");
-    assert!(said(&j).contains("restoring from memory checkpoint"));
+    assert!(said(&j).contains("the orb woke from memory, with its programs"));
     assert_eq!(info(&c)["agent_id"], B);
 
     // It runs, and Amp asks for it on its way.
@@ -2578,7 +2584,7 @@ fn an_orb_wakes_on_another_host() {
         assert_ok(&j, "spawn with the orb's host away");
         for says in [
             "fetches the orb from the store",
-            "restoring from memory checkpoint",
+            "the orb woke from memory, with its programs",
         ] {
             assert!(said(&j).contains(says), "{says}: {}", said(&j));
         }
@@ -2665,7 +2671,7 @@ fn wake_elsewhere_and_kill(at_agent: bool, point: &str) {
     c.wait_connected(1);
     let j = first.join().unwrap();
     assert_eq!(j.code, 0, "[{point}] {}", said(&j));
-    let how = "restoring from memory checkpoint";
+    let how = "the orb woke from memory, with its programs";
     assert!(said(&j).contains(how), "[{point}] {}", said(&j));
     assert_eq!(info(&c)["agent_id"], B, "[{point}]");
     let same = std::fs::read(disk(&c, B)).unwrap() == was;
@@ -2697,7 +2703,7 @@ fn an_orb_that_is_not_stored_stays() {
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn at home");
     assert!(
-        said(&j).contains("restoring from memory checkpoint"),
+        said(&j).contains("the orb woke from memory, with its programs"),
         "{}",
         said(&j)
     );
@@ -2718,7 +2724,7 @@ fn memory_decides_which_host() {
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn on agent-c");
     assert!(
-        said(&j).contains("restoring from memory checkpoint"),
+        said(&j).contains("the orb woke from memory, with its programs"),
         "{}",
         said(&j)
     );
@@ -2733,7 +2739,7 @@ fn memory_decides_which_host() {
     assert_ok(&j, "spawn on agent-b");
     assert!(said(&j).contains("it boots from its disk"), "{}", said(&j));
     assert!(
-        !said(&j).contains("restoring from memory checkpoint"),
+        !said(&j).contains("the orb woke from memory, with its programs"),
         "{}",
         said(&j)
     );
@@ -2791,7 +2797,7 @@ fn a_host_that_restarts_is_waited_for() {
     let j = job.join().unwrap();
     assert_ok(&j, "spawn once it is back");
     assert!(
-        said(&j).contains("restoring from memory checkpoint"),
+        said(&j).contains("the orb woke from memory, with its programs"),
         "{}",
         said(&j)
     );
@@ -2842,7 +2848,7 @@ fn a_copy_whose_host_cannot_restore_it_any_more() {
     c.wait_connected(2);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn");
-    let how = "restoring from memory checkpoint";
+    let how = "the orb woke from memory, with its programs";
     assert!(said(&j).contains(how), "{}", said(&j));
     assert_eq!(info(&c)["agent_id"], B);
 }
@@ -2883,7 +2889,7 @@ fn a_copy_without_memory() {
         let j = job.join().unwrap();
         assert_ok(&j, "spawn");
         assert_eq!(info(&c)["agent_id"], A);
-        let how = "restoring from memory checkpoint";
+        let how = "the orb woke from memory, with its programs";
         assert!(said(&j).contains(how), "{}", said(&j));
     }
 }
@@ -3017,7 +3023,7 @@ fn a_copy_goes_after_a_while() {
     gone(&c);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn from the store alone");
-    assert!(said(&j).contains("restoring from memory checkpoint"));
+    assert!(said(&j).contains("the orb woke from memory, with its programs"));
 }
 
 /// The store lacks something of the orb, or does not answer: the host's copy stays past its time,

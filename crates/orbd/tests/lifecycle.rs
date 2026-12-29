@@ -404,7 +404,10 @@ fn orbs_whose_vm_died_with_the_host_are_stopped_when_it_returns() {
         "spawn 2 in amp-1's room",
     );
     assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause 2");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake 1");
+    let woke = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&woke, "wake 1");
+    let how = "the orb booted from its disk, without the programs it had";
+    assert!(woke.stderr.contains(how), "{}", woke.stderr);
     let one = c
         .fake_orbs("agent-a")
         .into_iter()

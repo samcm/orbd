@@ -2097,7 +2097,7 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     eprintln!("woke elsewhere in {:?}: {}", t.elapsed(), output(&job));
     for says in [
         "fetches the orb from the store",
-        "restoring from memory checkpoint",
+        "the orb woke from memory, with its programs",
     ] {
         assert!(output(&job).contains(says), "{says}: {}", output(&job));
     }
