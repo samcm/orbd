@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// An orb is on its host until a version of it is recorded in the store, and from then on
 /// stored until a start is sent to a host, which names that version. Nothing else changes
 /// it: not that the agent is offline, that the first execution fails, or that a disk is
-/// missing. (Moves, `coordinator::moves`, still do.)
+/// missing. A database that was wrong is set right (`coordinator::found`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Location {

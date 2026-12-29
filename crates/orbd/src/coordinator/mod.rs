@@ -6,8 +6,8 @@
 //!   database with another one is refused, unchanged.
 //! * `store` — typed queries and the multi-statement transactions.
 //! * `core` — the single actor owning admission, queueing, delivery and results.
-//! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
-//!   say something else than this database.
+//! * `hosts` — what is asked of the hosts of orbs.
+//! * `found` — orbs that agents have and this database does not know, or has elsewhere.
 //! * `errand` — orbs that an operator sends to an agent, through the store.
 //! * `restore` — which stored version of an orb counts, on an operator's word.
 //! * `service` — the tonic `Dispatch` service (validation only).
@@ -18,8 +18,8 @@ pub(crate) mod db;
 pub(crate) mod epoch;
 mod errand;
 mod found;
+mod hosts;
 mod logs;
-mod moves;
 pub mod orbs;
 mod pull;
 pub(crate) mod removal;
@@ -27,11 +27,9 @@ mod restore;
 mod service;
 pub(crate) mod store;
 mod stored;
-mod strays;
 mod types;
 mod wake;
 
-pub(crate) use moves::holding_move;
 pub(crate) use pull::trip;
 pub(crate) use stored::{add_copy, holders};
 

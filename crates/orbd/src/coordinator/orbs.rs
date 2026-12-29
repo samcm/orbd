@@ -35,7 +35,7 @@ pub struct OrbsService {
     pub(super) offerings: Arc<HashMap<OfferingId, Offering>>,
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
-    pub(super) moves: super::moves::Views,
+    pub(super) moves: super::hosts::Views,
     pub(super) providers_down: crate::amp::provider::Down,
     pub(super) unknown: super::found::Views,
     pub(super) backups: crate::backend::fleet::backup::Handle,
@@ -72,8 +72,6 @@ struct Snapshot {
     own: HashMap<OrbId, Resources>,
     /// What is left of each orb whose delete failed.
     failed_deletes: HashMap<OrbId, DeleteLeft>,
-    /// Where orbs being moved are going.
-    moving_to: HashMap<OrbId, String>,
     /// Started, and on an agent that was removed.
     lost: HashSet<OrbId>,
     /// Who has a copy of each orb in the store, as it is there.
@@ -233,7 +231,7 @@ impl Orbs for OrbsService {
         if r.to_agent.is_empty() {
             return Err(Status::invalid_argument("which agent to move it to?"));
         }
-        ours(&self.live().await?, &r.amp_orb_id, true)?;
+        ours(&self.live().await?, &r.amp_orb_id)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
         self.ask(|reply| Msg::MoveOrb {
             amp_orb_id,
@@ -250,14 +248,10 @@ impl Orbs for OrbsService {
         request: Request<pb::CancelMoveRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let r = request.into_inner();
-        ours(&self.live().await?, &r.amp_orb_id, true)?;
+        ours(&self.live().await?, &r.amp_orb_id)?;
         let amp_orb_id = self.named(&r.amp_orb_id).await?;
-        self.ask(|reply| Msg::CancelMove {
-            amp_orb_id,
-            old_copy: r.old_copy,
-            reply,
-        })
-        .await
+        self.ask(|reply| Msg::CancelMove { amp_orb_id, reply })
+            .await
     }
 
     async fn restore_orb(
@@ -265,7 +259,7 @@ impl Orbs for OrbsService {
         request: Request<pb::RestoreOrbRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let r = request.into_inner();
-        ours(&self.live().await?, &r.orb, true)?;
+        ours(&self.live().await?, &r.orb)?;
         let (orb, _) = self.stored_orb(&r.orb).await?;
         let found = Box::new(self.backups.find(orb).await?);
         self.ask(|reply| Msg::RestoreOrb {
@@ -357,18 +351,21 @@ impl Orbs for OrbsService {
         Ok(Response::new(pb::ListBackupsResponse { orbs }))
     }
 
-    async fn delete_copy(
-        &self,
-        request: Request<pb::CopyRequest>,
-    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        self.copy(request.into_inner(), true).await
-    }
-
     async fn locate(
         &self,
-        request: Request<pb::CopyRequest>,
+        request: Request<pb::LocateRequest>,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        self.copy(request.into_inner(), false).await
+        let r = request.into_inner();
+        ours(&self.live().await?, &r.amp_orb_id)?;
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::Locate {
+            amp_orb_id,
+            agent: crate::model::AgentId::new(r.agent_id),
+            force: r.force,
+            said: None,
+            reply,
+        })
+        .await
     }
 }
 
@@ -384,10 +381,9 @@ fn amp_id(query: &str) -> Option<String> {
 }
 
 /// Refuses what is only done with orbs on agents if `query` names another.
-fn ours(live: &[Live], query: &str, stored_too: bool) -> Result<(), Status> {
+fn ours(live: &[Live], query: &str) -> Result<(), Status> {
     let found = resolve_exact(live, query);
-    let found = found.filter(|(o, ..)| !(stored_too && o.location.stored().is_some()));
-    match found.and_then(|(o, ..)| super::moves::not_ours(o)) {
+    match found.and_then(|(o, ..)| super::hosts::not_ours(o)) {
         Some(why) => Err(Status::failed_precondition(why)),
         None => Ok(()),
     }
@@ -649,7 +645,6 @@ impl OrbsService {
                     pools,
                     own: store::running_reservations(c)?,
                     failed_deletes,
-                    moving_to: super::moves::moving_to(c)?,
                     copies: super::stored::all_holders(c)?,
                     backups: last_backups(c)?,
                 })
@@ -783,14 +778,9 @@ impl OrbsService {
                     }
                 }
             }
-            let doubt = |v: &pb::OrbMove| v.phase.is_empty() && !v.problem.is_empty();
-            let views = self.moves.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = views.get(&orb.id).filter(|v| doubt(v)) {
-                wake_blockers.push(blocker(FailureCode::BackendUnavailable, v.problem.clone()));
-            }
-            // With a move that is not over, or a copy elsewhere, there may be one to go back to.
-            let lost = snap.lost.contains(&orb.id) && !views.contains_key(&orb.id);
-            drop(views);
+            // If a copy of it is elsewhere, there may be one to go back to.
+            let lost = snap.lost.contains(&orb.id)
+                && !(self.moves.lock().unwrap_or_else(|e| e.into_inner())).contains_key(&orb.id);
             let mut failures = failing(&outcomes(orb, *created, commands, &snap.requests));
             let failures_since_success = failures.len() as u32;
             failures.truncate(MAX_FAILURES);
@@ -864,7 +854,6 @@ impl OrbsService {
                 backup,
                 stored: orb.location.stored().is_some(),
                 copies_on,
-                moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
                 r#move: self
                     .moves
                     .lock()
@@ -1065,7 +1054,7 @@ impl OrbsService {
                 ));
             }
         };
-        let host = super::moves::name(&orb.location);
+        let host = super::hosts::name(&orb.location);
         match cands.into_iter().find(|c| c.location == orb.location) {
             None => Err(unavailable(format!("{host} is not a known host"))),
             Some(c) => match &c.availability {
@@ -1081,7 +1070,7 @@ impl OrbsService {
     /// Sends the core a request about a move and waits for its answer.
     async fn ask(
         &self,
-        msg: impl FnOnce(super::moves::MoveReply) -> Msg,
+        msg: impl FnOnce(super::hosts::OrbReply) -> Msg,
     ) -> Result<Response<pb::MoveOrbResponse>, Status> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.core
@@ -1095,24 +1084,6 @@ impl OrbsService {
             )
         })??;
         Ok(Response::new(pb::MoveOrbResponse { message }))
-    }
-
-    async fn copy(
-        &self,
-        r: pb::CopyRequest,
-        delete: bool,
-    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        ours(&self.live().await?, &r.amp_orb_id, false)?;
-        let amp_orb_id = self.named(&r.amp_orb_id).await?;
-        self.ask(|reply| Msg::Copy {
-            amp_orb_id,
-            agent: crate::model::AgentId::new(r.agent_id),
-            delete,
-            force: r.force,
-            said: None,
-            reply,
-        })
-        .await
     }
 
     /// The Amp id of the orb named exactly by `query` (see [`resolve_exact`]).

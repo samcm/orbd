@@ -621,14 +621,19 @@ impl Inner {
             .and_then(|s| s.hello.as_ref())
             .map(|h| h.runtimes.as_slice())
             .unwrap_or_default();
+        let store = self.backups.is_some();
         Abilities {
             forced: false,
+            stays: match store {
+                true => "its agent does without the store",
+                false => "orbs move only through the store, and the coordinator has none",
+            },
             said: Vec::new(),
             unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),
             moves: runtimes
                 .iter()
-                .filter(|r| r.moves.is_some())
+                .filter(|r| store && store_host(r).is_some())
                 .map(|r| r.kind)
                 .collect(),
         }

@@ -12,7 +12,7 @@
 //! the orb boots from its disk.
 
 use super::core::{Core, Only, Refusal, Step, demand, plus, refuse};
-use super::moves::{RESEND, name};
+use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
 use crate::backend::MoveHost;
@@ -194,7 +194,7 @@ impl Core {
             return away("it is not in the store".into());
         };
         let its = name(to);
-        match self.latest(orb, v).await? {
+        match self.latest(orb).await? {
             Latest::Yes => {}
             Latest::Asked => return Ok(Ok(())), // tried again
             Latest::No(r) => return Ok(Err(r)),
@@ -587,12 +587,11 @@ pub(super) enum Latest {
 }
 
 impl Core {
-    /// Every start of an orb in the store asks this first. This database may be an old one that
-    /// was put back, or the orb used by another coordinator; what the store has tells. While the
-    /// store is away for longer than a moment, nothing does, and the database is believed: else no
-    /// orb could wake then.
-    pub(super) async fn latest(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Latest> {
-        let Some(store) = &self.backups else {
+    /// Every start asks this first. This database may be an old one that was put back, or the orb
+    /// used by another coordinator; what the store has tells. While the store is away for longer
+    /// than a moment, nothing does, and the database is believed: else no orb could wake then.
+    pub(super) async fn latest(&self, orb: &OrbRecord) -> Result<Latest> {
+        let Some(store) = self.backups.as_ref().filter(|s| s.is_configured()) else {
             return Ok(Latest::Yes);
         };
         if !store.is_ready() {
@@ -601,7 +600,7 @@ impl Core {
                 false => Latest::Yes,
             });
         }
-        Ok(match store.later(orb.id, v).await? {
+        Ok(match store.later(orb).await? {
             None => Latest::Yes,
             Some(why) => Latest::No(refuse(
                 FailureCode::BackendUnavailable,

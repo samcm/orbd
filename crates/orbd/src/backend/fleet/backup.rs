@@ -524,8 +524,8 @@ pub(crate) struct Known {
     pub used_after: Option<u64>,
 }
 
-/// Of these orbs, or of the thread `amp`: those that this database has backups of, but does
-/// not know.
+/// Of all orbs, or of the thread `amp`: those that this database has backups of, but does not
+/// know, or not as they were by then: it is an old one.
 pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId, Known>> {
     let mut st = c.prepare_cached(
         "SELECT b.orb_json, b.rest_ms,
@@ -536,7 +536,8 @@ pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId
              WHERE w.orb_id = b.orb_id AND w.used_ms IS NOT NULL)
          FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id AND p.seq > b.seq
          WHERE (?1 IS NULL OR b.amp_orb_id = ?1)
-            AND NOT EXISTS (SELECT 1 FROM orbs o WHERE o.id = b.orb_id)
+            AND NOT EXISTS (SELECT 1 FROM orbs o WHERE o.id = b.orb_id
+                AND o.last_issued_generation >= coalesce(p.generation, b.generation))
          ORDER BY b.seq",
     )?;
     let rows = st.query_map([amp], |r| {
@@ -788,8 +789,7 @@ struct Unsaid {
 fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
     // Where these are is not decided.
     let mut busy = c.prepare_cached(
-        "SELECT 1 FROM moves WHERE orb_id = ?1 AND phase IN ('fencing', 'copying')
-         UNION SELECT 1 FROM commands WHERE orb_id = ?1 AND status IN ('pending', 'unknown')
+        "SELECT 1 FROM commands WHERE orb_id = ?1 AND status IN ('pending', 'unknown')
             AND json_extract(action_json, '$.kind') IN ('spawn', 'resume') AND created_ms > ?2",
     )?;
     let mut overruled = c.prepare_cached("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
@@ -839,14 +839,22 @@ pub(crate) fn overrule(c: &Connection, orb: OrbId) -> Result<()> {
     Ok(())
 }
 
-/// What the store says of `orb` that is later than its version `v`, which this database takes for
-/// the last.
-fn later_than(c: &mut Connection, orb: OrbId, v: &OrbVersion) -> Result<Option<String>> {
+/// What the store says of `orb` that is later than what this database has of it.
+fn later_than(c: &mut Connection, orb: &OrbRecord) -> Result<Option<String>> {
+    let (at, issued, orb) = (At::of(orb), orb.last_issued_generation, orb.id);
+    let mut overruled = c.prepare("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
+    if overruled.exists([orb.to_string()])? {
+        return Ok(None); // an operator said so, and the store has yet to hear of it
+    }
+    drop(overruled);
     let Some(word) = words(c, Some(orb))?.remove(&orb) else {
         return Ok(None); // lost there: a host with a copy stores it again
     };
     let ago = |ms| format!("{} ago", crate::cli::age(unix_ms_now().saturating_sub(ms)));
-    if word.at == At::Store(v.clone()) {
+    if matches!(at, At::Agent(_)) && (word.at == at || issued > word.generation) {
+        return Ok(None); // the store has yet to hear what its own agent said
+    }
+    if word.at == at {
         let last = last_backups(c)?.remove(&orb).and_then(|r| r.used_ms);
         return Ok(last.map(|t| format!("that it was used after that, {}", ago(t))));
     }
@@ -1572,9 +1580,7 @@ fn resting(c: &Connection, id: OrbId) -> Result<Option<OrbRecord>> {
     let Some(orb) = store::get_orb(c, id)?.filter(|o| at_rest(&o.observation.state)) else {
         return Ok(None);
     };
-    let busy = store::open_command(c, id)?.is_some()
-        || store::is_tombstoned(c, id)?
-        || crate::coordinator::holding_move(c, id)?.is_some();
+    let busy = store::open_command(c, id)?.is_some() || store::is_tombstoned(c, id)?;
     Ok((!busy).then_some(orb))
 }
 
@@ -2525,17 +2531,17 @@ impl Handle {
     pub fn later_unreadable(&self, row: &Row) -> bool {
         self.get().is_some_and(|b| b.later_unreadable(row))
     }
-    /// What the store has of `orb` that is later than `v`, the version that this database takes for
-    /// the last one.
-    pub async fn later(&self, orb: OrbId, v: &OrbVersion) -> Result<Option<String>> {
-        let v = v.clone();
+    /// What the store has of `orb` that is later than what this database has.
+    pub async fn later(&self, orb: &OrbRecord) -> Result<Option<String>> {
+        let orb = orb.clone();
+        let stored = orb.location.stored().is_some();
         let (row, why) = self
             .0
             .db
-            .call(move |c| Ok((last_backups(c)?.remove(&orb), later_than(c, orb, &v)?)))
+            .call(move |c| Ok((last_backups(c)?.remove(&orb.id), later_than(c, &orb)?)))
             .await?;
         let unreadable = || {
-            let r = row.filter(|r| self.later_unreadable(r));
+            let r = row.filter(|r| stored && self.later_unreadable(r));
             r.map(|_| "a later record of it, which cannot be read".into())
         };
         Ok(why.or_else(unreadable))

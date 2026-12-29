@@ -1,20 +1,23 @@
-//! Orbs that an agent has and this database does not know: it is a new coordinator's, or an
-//! older copy.
+//! Orbs that an agent has and this database does not know, or has elsewhere: it is a new
+//! coordinator's, or an older copy, or an operator gave the orb up while its agent was away.
 //!
-//! One that the backup store places on that agent is taken over by itself, unless the store
-//! knows of a use that the agent does not ([`doubt`]). Any other takes an operator's word
-//! (`orbd orb locate <orb> --on <agent>`): the agent may have an old copy, and which orbs it has
-//! is all it is trusted with. So does what the agent itself calls a copy of what is stored: another
-//! may have woken the orb since. Until then, and while the store has a backup of a thread's orb
-//! that no agent reported, a spawn for the thread is refused: a new orb would hide the one it
-//! has.
+//! One that the backup store places on that agent, while this database has an older state of it or
+//! none, is taken over by itself, unless the store knows of a use that the agent does not
+//! ([`doubt`]). Any other takes an operator's word (`orbd orb locate <orb> --on <agent>`): the
+//! agent may have an old copy, and which orbs it has is all it is trusted with. So does what the
+//! agent itself calls a copy of what is stored: another may have woken the orb since. Until then,
+//! and while the store has a backup of a thread's orb that no agent reported, a spawn for the
+//! thread is refused: a new orb would hide the one it has.
+//!
+//! Nothing here starts or deletes what an agent has: it stays there, and `orbd status` lists it.
 //!
 //! Nor does a new coordinator make any new orb until an operator says that all hosts are back
 //! ([`store::hosts_unconfirmed`]): an orb without a backup is not known before its host is.
 
 use super::core::{Core, Msg, demand};
-use super::moves::{self, name};
-use super::store;
+use super::hosts::{OrbReply, name};
+use super::store::{self, sane_generation};
+use super::stored;
 use crate::backend::ObservedOrb;
 use crate::backend::fleet::backup;
 use crate::backend::fleet::backup::{At, Known, Said, Told};
@@ -24,6 +27,7 @@ use orbd_proto::control::v1 as pb;
 use rusqlite::TransactionBehavior;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tonic::Status as GrpcStatus;
 
 pub type Views = Arc<Mutex<Vec<pb::UnknownOrb>>>;
@@ -38,16 +42,26 @@ pub(super) struct Unknown {
     /// It says that this is only a copy, of this version.
     pub copy: Option<OrbVersion>,
     pub definition: Option<OrbDefinition>,
-    /// It set the orb aside to move there, and that agent may have it by now.
-    pub aside: Option<String>,
+    /// What this database says of it, if it knows it: its thread, and where it is.
+    pub recorded: Option<(AmpOrbId, String)>,
+}
+
+fn recorded(orb: &OrbRecord) -> (AmpOrbId, String) {
+    let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
+    let place = match (deleted, orb.location.stored()) {
+        (true, _) => "as deleted".into(),
+        (_, Some(_)) => "in the store".into(),
+        _ => format!("on {}", name(&orb.location)),
+    };
+    (orb.identity.amp_orb_id.clone(), place)
 }
 
 /// Why what `at` has may be older than the orb, by its own word and what the store says.
 fn doubt(k: Option<&Known>, at: &Location, u: &Unknown) -> Option<String> {
-    if let Some(peer) = &u.aside {
-        return Some(format!("it was moving to {peer}, which may have it"));
-    }
-    let k = k?;
+    let Some(k) = k else {
+        let (_, place) = u.recorded.as_ref()?;
+        return Some(format!("this coordinator has the orb {place}"));
+    };
     if k.deleted {
         return Some("the backup store says that the orb was deleted".into());
     }
@@ -115,18 +129,118 @@ impl Core {
         let all = self.unknown_orbs.iter();
         let ours = all.filter(|((_, id), u)| {
             let said = |d: &OrbDefinition| d.identity.amp_orb_id == *amp;
-            known.contains_key(id) || u.definition.as_ref().is_some_and(said)
+            known.contains_key(id)
+                || u.definition.as_ref().is_some_and(said)
+                || u.recorded.as_ref().is_some_and(|(a, _)| a == amp)
         });
         ours.map(|((at, id), u)| (at, *id, u)).collect()
     }
 
-    /// Whether `agent` says that it has an orb of the thread which is not known here.
-    pub(super) async fn has_unknown(&self, amp: &AmpOrbId, agent: &AgentId) -> Result<bool> {
-        let thread = amp.as_str().to_owned();
-        let known = move |c: &mut _| backup::unknown(c, Some(&thread));
-        let known = self.db.call(known).await?;
-        let mut found = self.unknown_of(amp, &known).into_iter();
-        Ok(found.any(|(at, ..)| name(at) == agent.as_str()))
+    /// `at` lists `orb` among those it has. If this database has it there, the agent may be ahead of
+    /// it. If not, that is no copy of what is in the store, and nothing here explains it.
+    pub(super) async fn heard_of(&mut self, at: &Location, o: &ObservedOrb) -> Result<()> {
+        let (id, key) = (o.id, (at.clone(), o.id));
+        let was = self.unknown_orbs.remove(&key);
+        let of = at.clone();
+        let (known, copy) = self
+            .db
+            .call(move |c| Ok((store::get_orb(c, id)?, stored::has_copy(c, id, &of)?)))
+            .await?;
+        if let Some(rec) = known.as_ref().filter(|r| r.location == *at) {
+            // One that was only saved for a restart is what it is once its agent is back.
+            let state = (!o.saved).then_some(&o.state);
+            return self.catch_up(rec, o.generation, state).await;
+        }
+        let none = matches!(
+            o.state.last_known(),
+            StableOrbState::Deleted | StableOrbState::Uncreated
+        );
+        if !none && (known.is_none() || (!copy && o.copy.is_none())) {
+            let u = Unknown {
+                generation: o.generation,
+                state: o.state.clone(),
+                saved: o.saved,
+                copy: o.copy.clone(),
+                definition: was.and_then(|u| u.definition),
+                recorded: known.as_ref().map(recorded),
+            };
+            self.unknown_orbs.insert(key, u);
+        }
+        Ok(())
+    }
+
+    /// The orb's own agent took commands for it that this database does not know, or of which it
+    /// knows the number alone (`state`: None, as an agent about to restart said no more).
+    pub(super) async fn catch_up(
+        &self,
+        orb: &OrbRecord,
+        said: u64,
+        state: Option<&OrbState>,
+    ) -> Result<()> {
+        let (id, issued) = (orb.id, orb.last_issued_generation);
+        if said <= issued {
+            let told = said <= orb.observation.generation;
+            // An open command's outcome will tell.
+            let open = move |c: &mut _| Ok(store::open_command(c, id)?.is_some());
+            if told || self.db.call(open).await? {
+                return Ok(());
+            }
+        }
+        if sane_generation(issued, said).is_none() {
+            tracing::error!(orb = %id, agent = %name(&orb.location), recorded = issued, generation = said, "an orb's agent says that it took far more commands than were ever issued; ignored");
+            return Ok(());
+        }
+        tracing::warn!(orb = %id, recorded = issued, generation = said, "an orb's agent is ahead of this database");
+        let state = state.cloned();
+        self.db
+            .call(move |c| store::catch_up(c, id, said, state.as_ref(), unix_ms_now()))
+            .await
+    }
+
+    /// What `at` has that nothing here explains: each orb's name, and a line on it.
+    pub(super) fn unexplained(&self, at: &Location) -> Vec<(String, String)> {
+        let all = self.unknown_orbs.iter().filter(|((l, _), _)| l == at);
+        let mut out: Vec<_> = all
+            .map(|((_, id), u)| match &u.recorded {
+                None => (
+                    id.to_string(),
+                    "it has this orb, which is not known in this database".to_owned(),
+                ),
+                Some((amp, place)) => (
+                    amp.to_string(),
+                    format!(
+                        "it has this orb, which this database has {place}. `orbd orb locate {amp} \
+                         --on {}` takes it from there",
+                        name(at)
+                    ),
+                ),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// What this database says of these orbs may have changed since they were heard of.
+    async fn look_again(&mut self) -> Result<()> {
+        let keys: Vec<_> = self.unknown_orbs.keys().cloned().collect();
+        let now = self.db.call(move |c| {
+            let mut out = Vec::new();
+            for (at, id) in keys {
+                let rec = store::get_orb(c, id)?;
+                let here = rec.as_ref().is_some_and(|r| r.location == at);
+                let copy = rec.is_some() && stored::has_copy(c, id, &at)?;
+                out.push(((at, id), here || copy, rec.as_ref().map(recorded)));
+            }
+            Ok(out)
+        });
+        for (key, explained, recorded) in now.await? {
+            if explained {
+                self.unknown_orbs.remove(&key);
+            } else if let Some(u) = self.unknown_orbs.get_mut(&key) {
+                u.recorded = recorded;
+            }
+        }
+        Ok(())
     }
 
     /// Takes over the orbs that the store's records place where they are, and tells the
@@ -139,6 +253,7 @@ impl Core {
                 .clear();
             return Ok(());
         }
+        self.look_again().await?;
         let known = self.db.call(|c| backup::unknown(c, None)).await?;
         let mut due = Vec::new();
         for ((at, id), u) in &self.unknown_orbs {
@@ -156,10 +271,15 @@ impl Core {
         let left = self.unknown_orbs.iter().map(|((at, id), u)| {
             let said = u.definition.as_ref().map(|d| &d.identity);
             let amp = known.get(id).map(|k| &k.orb.identity).or(said);
+            let (amp, recorded) = match &u.recorded {
+                Some((amp, place)) => (Some(amp), place.clone()),
+                None => (amp.map(|i| &i.amp_orb_id), String::new()),
+            };
             pb::UnknownOrb {
                 agent_id: name(at),
                 orb_id: id.to_string(),
-                amp_orb_id: amp.map_or_else(String::new, |i| i.amp_orb_id.to_string()),
+                amp_orb_id: amp.map_or_else(String::new, AmpOrbId::to_string),
+                recorded,
             }
         });
         let mut left: Vec<_> = left.collect();
@@ -178,7 +298,7 @@ impl Core {
         let Some(u) = self.unknown_orbs.get(&(at.clone(), id)).cloned() else {
             return Ok(Err(format!("{} does not say that it has it", name(at))));
         };
-        let Some(said) = moves::sane_generation(orb.last_issued_generation, u.generation) else {
+        let Some(said) = sane_generation(orb.last_issued_generation, u.generation) else {
             return Ok(Err("it took far more commands than were ever issued".into()));
         };
         let now = unix_ms_now();
@@ -200,26 +320,22 @@ impl Core {
         };
         let (copy, from) = (u.copy.clone(), at.clone());
         let need = demand(&self.policy, &orb.spec.template);
+        let was_at = self
+            .db
+            .call(move |c| Ok(store::get_orb(c, id)?.map(|o| o.location)))
+            .await?;
         let taken = self
             .db
             .call(move |c| {
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let i = &orb.identity;
-                let (ep, amp) = (i.amp_endpoint.as_str(), i.amp_orb_id.as_str());
-                if let Some(o) = store::get_orb_by_identity(&tx, ep, amp)? {
-                    if !matches!(o.observation.state.last_known(), StableOrbState::Deleted) {
-                        return Ok(Err(format!(
-                            "the thread has another orb by now, {} on {}. If that one is not \
-                             needed, `orbd orb delete --force {amp}` it first",
-                            o.id,
-                            name(&o.location)
-                        )));
-                    }
-                    store::retire_orb(&tx, o.id)?;
+                if crate::backend::fleet::is_removed(&tx, &from)? {
+                    return Ok(Err(format!("{} was removed meanwhile", name(&from))));
                 }
-                store::insert_found_orb(&tx, &orb, now)?;
+                if let Err(why) = store::adopt(&tx, &orb, now)? {
+                    return Ok(Err(why));
+                }
                 if let Some(v) = &copy {
-                    super::stored::add_copy(&tx, orb.id, &from, v)?;
+                    stored::add_copy(&tx, orb.id, &from, v)?;
                 }
                 if *orb.observation.state.last_known() == StableOrbState::Running {
                     store::reserve_running(&tx, orb.id, need)?;
@@ -251,22 +367,26 @@ impl Core {
                 *o != id
             });
             for (l, o) in copies {
-                self.copy_reported(&l, &o).await?;
+                self.heard_of(&l, &o).await?;
+            }
+            // What the one before has is now what nothing explains.
+            if let Some(l) = was_at.filter(|l| l != at && matches!(l, Location::Fleet { .. })) {
+                self.reconcile_location(l, Duration::ZERO);
             }
         }
         Ok(taken)
     }
 
-    /// An operator says that `agent` has the thread's orb, which is not known here.
-    pub(super) async fn locate_found(
+    /// An operator says that `agent` has the thread's orb.
+    pub(super) async fn locate(
         &mut self,
         amp: &AmpOrbId,
         agent: &AgentId,
         force: bool,
         said: Option<Said>,
-        reply: moves::MoveReply,
+        reply: OrbReply,
     ) -> Result<()> {
-        let no = |reply: moves::MoveReply, why| {
+        let no = |reply: OrbReply, why| {
             let _ = reply.send(Err(GrpcStatus::failed_precondition(why)));
             Ok(())
         };
@@ -299,6 +419,18 @@ impl Core {
             };
             if let Some(k) = k {
                 found.push((at.clone(), k.orb.clone(), u.generation, there));
+            } else if u.recorded.is_some() {
+                let Some(orb) = self.db.call(move |c| store::get_orb(c, id)).await? else {
+                    continue;
+                };
+                // Two would run it.
+                let runs = *orb.observation.state.last_known() == StableOrbState::Running;
+                if runs && self.move_host(&orb.location, &orb).connected {
+                    let on = name(&orb.location);
+                    let why = format!("{amp} runs on {on}: `orbd orb pause {amp}` it there first");
+                    return no(reply, why);
+                }
+                found.push((at.clone(), orb, u.generation, there));
             } else if let Some(d) = &u.definition {
                 let orb = OrbRecord {
                     id: d.id,
@@ -319,7 +451,9 @@ impl Core {
         }
         let Some((at, orb, generation, there)) = found.pop().filter(|_| found.is_empty()) else {
             let why = match found.is_empty() {
-                true => format!("no orb {amp}: {agent} does not say that it has one either"),
+                true => {
+                    format!("{agent} does not say that it has an orb of {amp} besides those known")
+                }
                 false => format!("{agent} has several orbs of {amp}"),
             };
             return no(reply, why);
@@ -328,10 +462,9 @@ impl Core {
             // The store hears of it first, and then this is asked again.
             None => {
                 let (amp_orb_id, agent) = (amp.clone(), agent.clone());
-                self.say_first(orb.id, generation, there, move |said| Msg::Copy {
+                self.say_first(orb.id, generation, there, move |said| Msg::Locate {
                     amp_orb_id,
                     agent,
-                    delete: false,
                     force,
                     said: Some(said),
                     reply,
@@ -444,7 +577,7 @@ impl Core {
                     orb.observation.state = OrbState::known(StableOrbState::Deleted);
                     orb.observation.observed_at_unix_ms = now;
                     if !k.deleted {
-                        store::insert_found_orb(&tx, &orb, now)?;
+                        store::adopt(&tx, &orb, now)?.map_err(anyhow::Error::msg)?;
                         store::retire_orb(&tx, orb.id)?;
                         any = true;
                     }

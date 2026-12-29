@@ -2056,134 +2056,34 @@ impl Drop for SecondHost {
     }
 }
 
-/// `orb move` between two agents: a sleep held in RAM is written, moves with its memory
-/// and wakes on the other agent with its processes; there its disk is archived, moves
-/// back as it is and boots.
-#[test]
-#[ignore = "needs KVM; see the module docs"]
+/// A store for the cluster's coordinator, which has yet to start.
 #[cfg(target_os = "linux")]
-fn orbs_move_between_agents() {
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
-        return;
-    }
-    let mut c = cluster(1);
-    // Checkpoints older than an hour are dropped, as in the archive gate.
-    set_agent_env(&mut c, "ORBD_CHECKPOINT_MAX_AGE_HOURS", "1");
-    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
-    let second = SecondHost::new(&c);
-    let _vms = Vms(c.root().to_owned());
+fn with_store(c: &Cluster) -> (tokio::runtime::Runtime, s3::S3) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let store = rt.block_on(s3::S3::start());
+    std::fs::write(c.root().join("s3-secret"), "secret").unwrap();
+    let yaml = c.root().join("coordinator.yaml");
+    let config = format!(
+        "{}\nbackup:\n  endpoint: {}\n  bucket: orbs\n  access_key_id: id\n  \
+         secret_access_key_file: {}\n  after_secs: 1\n",
+        std::fs::read_to_string(&yaml).unwrap().trim_end(),
+        store.url,
+        c.root().join("s3-secret").display()
+    );
+    std::fs::write(&yaml, config).unwrap();
+    (rt, store)
+}
+
+#[cfg(target_os = "linux")]
+fn port(store: &s3::S3) -> u16 {
+    store.url.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn start_with_bucket(c: &mut Cluster) {
     c.start_all();
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    let on_a = orb_dir(&c);
-    let on_b = c
-        .root()
-        .join("agents/agent-b/state/orbs")
-        .join(on_a.file_name().unwrap());
-    let (_, id) = wait_marker(&on_a);
-    wait_progress(&on_a, (0, 0));
-    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
-    second.start(&mut c, "agent-b", "");
-    c.wait_connected(2);
-
-    let refused = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
-    assert_ne!(refused.code, 0, "a running orb moved");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
-    assert!(on_a.join("held.json").is_file(), "held in RAM");
-
-    // A message for the orb while its memory is being written: the orb wakes where it is,
-    // once Firecracker is done (it cannot stop a write), with its processes.
-    let mark = agent_log(&c).len();
-    let bg = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
-        .args(["orb", "move", "amp-1", "--to", "agent-b", "--config"])
-        .arg(c.root().join("coordinator.yaml"))
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // What `orb show` says of a move is up to a second old: a fast disk is done by then.
-    wait_until(Duration::from_secs(20), "the move to begin", || {
-        since(&agent_log(&c), mark).contains("writing memory checkpoint")
-    });
-    let t = Instant::now();
-    let job = c.dispatch("spawn", "amp-1", &[]);
-    assert_ok(&job, "spawn during the memory write");
-    eprintln!("woke in {:?}: {}", t.elapsed(), output(&job));
-    let with = ["woke from RAM", "restored checkpoint"];
-    assert!(
-        with.iter().any(|w| output(&job).contains(w)),
-        "{}",
-        output(&job)
-    );
-    let given_up = bg.wait_with_output().unwrap();
-    assert!(!given_up.status.success(), "the move was given up");
-    assert_continuous(&on_a);
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held again)");
-
-    let (last_pid, last) = *samples(&console(&on_a)).0.last().unwrap();
-    let t = Instant::now();
-    let moved = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
-    assert_ok(&moved, "move");
-    eprintln!("moved in {:?}: {}", t.elapsed(), moved.stdout);
-    assert!(moved.stdout.contains("with its memory"), "{}", moved.stdout);
-    assert!(vmm_pids(c.root()).is_empty(), "the held VMM ended");
-    wait_until(Duration::from_secs(20), "the source's copy deleted", || {
-        !on_a.exists()
-    });
-    assert_eq!(checkpoint_files(&on_b).len(), 1);
-
-    let job = c.dispatch("spawn", "amp-1", &[]);
-    assert_ok(&job, "wake on the other agent");
-    assert!(
-        output(&job).contains("restored checkpoint"),
-        "{}",
-        output(&job)
-    );
-    assert!(!on_a.exists());
-    wait_progress(&on_b, (0, 0));
-    let (pid, first) = samples(&console(&on_b)).0[0];
-    assert_eq!(pid, last_pid, "the same process");
-    assert!(first > last, "it went on: {first} after {last}");
-    assert_continuous(&on_b);
-
-    // Drop its checkpoint and archive its disk there, then move it back.
-    assert_ok(
-        &c.dispatch("pause", "amp-1", &[]),
-        "pause on the other agent",
-    );
-    c.kill_agent("agent-b");
-    age_checkpoints(&on_b);
-    wait_until(Duration::from_secs(20), "agent session ended", || {
-        c.connected_agents() == Some(1)
-    });
-    second.start(
-        &mut c,
-        "agent-b",
-        "agent::checkpoint_age::first_check_secs=return(1);\
-         agent::archive::first_check_secs=return(8);agent::archive::after_secs=return(0)",
-    );
-    c.wait_connected(2);
-    wait_until(Duration::from_secs(120), "the disk archived", || {
-        !on_b.join("disk.raw").exists() && on_b.join("disk.raw.zst").is_file()
-    });
-    wait_until(Duration::from_secs(20), "the archive reported", || {
-        c.admin(&["orb", "list"]).stdout.contains("disk archived")
-    });
-    let moved = c.admin(&["orb", "move", "amp-1", "--to", "agent-a"]);
-    assert_ok(&moved, "move back");
-    wait_until(Duration::from_secs(20), "the source's copy deleted", || {
-        !on_b.exists()
-    });
-    assert!(
-        on_a.join("disk.raw.zst").is_file() && !on_a.join("disk.raw").exists(),
-        "an archive moves as it is"
-    );
-    assert_ok(
-        &c.dispatch("spawn", "amp-1", &[]),
-        "spawn after the move back",
-    );
-    assert_eq!(wait_marker(&on_a), (false, id), "the same disk");
-    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
-    assert!(!on_a.exists() && !on_b.exists());
+    let begin = c.admin(&["orb", "backups", "--use-bucket"]);
+    assert_ok(&begin, "begin with the bucket");
 }
 
 /// An orb that slept on one host wakes on another through the store when the first is lost: its
@@ -2197,26 +2097,13 @@ fn an_orb_wakes_on_another_host_through_the_store() {
         eprintln!("NOTICE: only Firecracker orbs are backed up; skipped");
         return;
     }
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let store = rt.block_on(s3::S3::start());
     let mut c = cluster(1);
     set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
-    std::fs::write(c.root().join("s3-secret"), "secret").unwrap();
-    let yaml = c.root().join("coordinator.yaml");
-    let config = format!(
-        "{}backup:\n  endpoint: {}\n  bucket: orbs\n  access_key_id: id\n  \
-         secret_access_key_file: {}\n  after_secs: 1\n",
-        std::fs::read_to_string(&yaml).unwrap(),
-        store.url,
-        c.root().join("s3-secret").display()
-    );
-    std::fs::write(&yaml, config).unwrap();
+    let (_rt, store) = with_store(&c);
     let second = SecondHost::new(&c);
-    second.forward(store.url.rsplit(':').next().unwrap().parse().unwrap());
+    second.forward(port(&store));
     let _vms = Vms(c.root().to_owned());
-    c.start_all();
-    let begin = c.admin(&["orb", "backups", "--use-bucket"]);
-    assert_ok(&begin, "begin with the bucket");
+    start_with_bucket(&mut c);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     let on_a = orb_dir(&c);
     let on_b = c
@@ -2307,9 +2194,11 @@ fn memory_does_not_move_to_a_different_host() {
         return;
     }
     let mut c = cluster(1);
+    let (_rt, store) = with_store(&c);
     let second = SecondHost::new(&c);
+    second.forward(port(&store));
     let _vms = Vms(c.root().to_owned());
-    c.start_all();
+    start_with_bucket(&mut c);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     let on_a = orb_dir(&c);
     let (_, id) = wait_marker(&on_a);
@@ -3397,9 +3286,11 @@ fn a_moved_orb_keeps_its_restricted_egress() {
     )
     .unwrap();
     c.agent_env.push(("ORBD_DNS".into(), upstream::ADDR.into()));
+    let (_rt, store) = with_store(&c);
     let second = SecondHost::new(&c);
+    second.forward(port(&store));
     let _vms = Vms(c.root().to_owned());
-    c.start_all();
+    start_with_bucket(&mut c);
     let spawn = |c: &Cluster, probe: &[&str]| {
         let envs = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_PROBE";
         let env = [("E2E_PROBE", &*probe.join(" ")), ("ORB_ENVS", envs)];
@@ -3441,19 +3332,15 @@ fn a_moved_orb_keeps_its_restricted_egress() {
             .output();
         String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
     };
-    let move_to = |to: &str, from: &Path| {
+    let move_to = |to: &str| {
         assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
         let j = c.admin(&["orb", "move", "amp-1", "--to", to]);
         assert_ok(&j, to);
-        assert!(j.stdout.contains("with its memory"), "{}", j.stdout);
-        wait_until(Duration::from_secs(20), "the source's copy deleted", || {
-            !from.exists()
-        });
     };
 
     // That agent's namespace reaches nothing outside: its rules are looked at instead, and
     // that the orb reaches its DNS proxy.
-    move_to("agent-b", &on_a);
+    move_to("agent-b");
     let from = console(&on_b).len();
     let said = spawn(&c, &["denied.orbd.test:443", "1.1.1.1:443"]);
     assert!(said.contains("restored checkpoint"), "{said}");
@@ -3468,7 +3355,7 @@ fn a_moved_orb_keeps_its_restricted_egress() {
     assert!(!table(None).contains(": goto egress"), "{}", table(None));
 
     // And back, where the internet is.
-    move_to("agent-a", &on_b);
+    move_to("agent-a");
     let from = console(&on_a).len();
     let said = spawn(&c, &targets);
     assert!(said.contains("restored checkpoint"), "{said}");
@@ -3476,75 +3363,4 @@ fn a_moved_orb_keeps_its_restricted_egress() {
     let t = table(None);
     assert_eq!(t.matches(": goto egress").count(), 1, "{t}");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
-}
-
-/// An archived disk needs the room of what it unpacks to, not only its own.
-#[test]
-#[ignore = "needs KVM; see the module docs"]
-#[cfg(target_os = "linux")]
-fn an_archive_moves_only_where_it_fits_unpacked() {
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only Firecracker orbs move; skipped");
-        return;
-    }
-    let mut c = cluster(2);
-    set_agent_env(&mut c, "ORBD_CHECKPOINT_MAX_AGE_HOURS", "1");
-    let second = SecondHost::new(&c);
-    let _vms = Vms(c.root().to_owned());
-    c.start_all();
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    let on_a = orb_dir(&c);
-    wait_marker(&on_a);
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-    c.kill_agent("agent-a");
-    age_checkpoints(&on_a);
-    wait_until(Duration::from_secs(20), "session ended", || {
-        c.connected_agents() == Some(0)
-    });
-    c.start_agent(
-        "agent-a",
-        "agent::checkpoint_age::first_check_secs=return(1);\
-        agent::archive::first_check_secs=return(8);agent::archive::after_secs=return(0)",
-    );
-    c.wait_connected(1);
-    wait_until(Duration::from_secs(120), "the disk archived", || {
-        !on_a.join("disk.raw").exists() && on_a.join("disk.raw.zst").is_file()
-    });
-    wait_until(Duration::from_secs(20), "the archive reported", || {
-        c.admin(&["orb", "list"]).stdout.contains("disk archived")
-    });
-    let info: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(on_a.join("archive.json")).unwrap()).unwrap();
-    let packed = info["compressed_bytes"].as_u64().unwrap();
-    let unpacked = info["allocated_bytes"].as_u64().unwrap();
-    // 1 GiB reserve, 2 GiB to run an orb, the archive, half of what it unpacks to.
-    let own = c.root().join("agents/agent-b/state");
-    std::fs::create_dir_all(&own).unwrap();
-    let size = (3u64 << 30) + packed + (unpacked - packed) / 2;
-    assert!(
-        std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "-o", &format!("size={size}"), "tmpfs"])
-            .arg(&own)
-            .status()
-            .unwrap()
-            .success()
-    );
-    second.start(&mut c, "agent-b", "");
-    c.wait_connected(2);
-    let moved = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
-    let other = c.dispatch("spawn", "amp-2", &[]);
-    c.kill_agent("agent-b");
-    let _ = std::process::Command::new("umount")
-        .arg("-l")
-        .arg(&own)
-        .status();
-    assert_eq!(moved.code, 4, "{}{}", moved.stdout, moved.stderr);
-    assert!(moved.stderr.contains("room"), "{}", moved.stderr);
-    assert!(on_a.join("disk.raw.zst").is_file(), "it stays");
-    assert_eq!(
-        other.code,
-        0,
-        "another orb still starts: {}",
-        output(&other)
-    );
 }

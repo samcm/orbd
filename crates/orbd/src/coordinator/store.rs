@@ -191,7 +191,7 @@ pub fn insert_found_orb(c: &Connection, orb: &OrbRecord, now: u64) -> Result<()>
 
 /// The place of an orb at rest, which holds nothing.
 pub fn reserve_stopped(c: &Connection, orb: &OrbRecord) -> Result<()> {
-    let pool = super::moves::name(&orb.location);
+    let pool = super::hosts::name(&orb.location);
     c.execute(
         "INSERT OR REPLACE INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind)
          VALUES (?1, ?2, ?3, 0, 0, 0, 'stopped')",
@@ -200,7 +200,93 @@ pub fn reserve_stopped(c: &Connection, orb: &OrbRecord) -> Result<()> {
     Ok(())
 }
 
-/// Records what an orb is as its move, or an agent that is ahead of this database, says.
+/// Makes `orb`, as it is, what this database says of it, whatever it said before. Err: why not.
+pub fn adopt(c: &Connection, orb: &OrbRecord, now: u64) -> Result<std::result::Result<(), String>> {
+    let i = &orb.identity;
+    let other = get_orb_by_identity(c, i.amp_endpoint.as_str(), i.amp_orb_id.as_str())?;
+    if let Some(o) = other.filter(|o| o.id != orb.id) {
+        if has_disk(&o) || open_command(c, o.id)?.is_some() {
+            return Ok(Err(format!(
+                "the thread has another orb by now, {} on {}. If that one is not needed, `orbd \
+                 orb delete --force {}` it first",
+                o.id,
+                super::hosts::name(&o.location),
+                i.amp_orb_id
+            )));
+        }
+        retire_orb(c, o.id)?;
+    }
+    if open_command(c, orb.id)?.is_some() {
+        return Ok(Err("a job for the orb is not finished".into()));
+    }
+    if get_orb(c, orb.id)?.is_none() {
+        insert_found_orb(c, orb, now)?;
+    }
+    let id = orb.id.to_string();
+    c.execute(
+        "UPDATE orbs SET last_issued_generation = ?2, retired_ms = NULL WHERE id = ?1",
+        params![id, orb.last_issued_generation as i64],
+    )?;
+    c.execute("DELETE FROM delete_tombstones WHERE orb_id = ?1", [&id])?;
+    reserve_stopped(c, orb)?;
+    relocate(c, orb.id, &orb.location)?;
+    let (state, generation) = (&orb.observation.state, orb.observation.generation);
+    observe(c, orb.id, state, generation, now)?;
+    Ok(Ok(()))
+}
+
+/// A database put back from a backup is behind by less than this many commands for one orb.
+const MAX_BEHIND: u64 = 1 << 20;
+
+/// The last command an agent says it took for an orb, unless that is absurd: one near the
+/// largest number would leave none for the commands to come.
+pub(super) fn sane_generation(issued: u64, said: u64) -> Option<u64> {
+    (said <= issued.saturating_add(MAX_BEHIND)).then_some(said)
+}
+
+/// The agent that `orb` is on took commands up to `generation` for it, which this database does
+/// not know, and has it in `state`. Commands sent from now on are newer. The state is left to an
+/// open command's outcome; that nothing of the orb ever ran is not taken over, as the agent may
+/// be starting it just now.
+pub(super) fn catch_up(
+    c: &mut Connection,
+    orb: OrbId,
+    generation: u64,
+    state: Option<&OrbState>,
+    now: u64,
+) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = get_orb(&tx, orb)? else {
+        bail!("orb {orb} is gone");
+    };
+    crate::backend::fleet::backup::used_elsewhere(&tx, orb, generation, now)?;
+    tx.execute(
+        "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
+        params![orb.to_string(), generation as i64],
+    )?;
+    let open = open_command(&tx, orb)?.is_some();
+    if let Some(state) = state.filter(|s| !open && !s.never_ran()) {
+        observe(
+            &tx,
+            orb,
+            state,
+            generation.max(rec.observation.generation),
+            now,
+        )?;
+        if *state == OrbState::known(StableOrbState::Running) {
+            let size = rec.spec.template.resources;
+            tx.execute(
+                "UPDATE reservations SET vcpus = ?2, memory_bytes = ?3, kind = 'running'
+                 WHERE orb_id = ?1",
+                params![orb.to_string(), size.vcpus, size.memory_bytes as i64],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Records what an orb is as its host says, or the store.
 pub fn observe(
     c: &Connection,
     orb: OrbId,
@@ -275,7 +361,7 @@ pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
     let Some(rec) = get_orb(&tx, orb)? else {
         bail!("orb {orb} is gone");
     };
-    if open_command(&tx, orb)?.is_some() || super::moves::holding_move(&tx, orb)?.is_some() {
+    if open_command(&tx, orb)?.is_some() {
         bail!("orb {orb} was used meanwhile");
     }
     bury(&tx, &rec, now)?;
@@ -357,8 +443,7 @@ pub fn observe_stopped(
 /// orb's own host, for the same `generation`, asked for (`asked_ms`) after the sleep was
 /// recorded, so not from before a pause that has ended since. The same for one recorded as
 /// stopped on Boat, which may say so in passing. Never an orb that is
-/// retired, deleted or being moved, or has a command open: those say what it is. Returns
-/// whether it did.
+/// retired or deleted, or has a command open: those say what it is. Returns whether it did.
 ///
 /// The host runs the orb already, so it is booked even beyond the host's capacity: until
 /// enough others sleep there, nothing more starts or wakes on that host.
@@ -393,7 +478,6 @@ pub fn observe_running(
         || rec.observation.observed_at_unix_ms >= asked_ms
         || is_tombstoned(&tx, orb)?
         || open_command(&tx, orb)?.is_some()
-        || super::moves::holding_move(&tx, orb)?.is_some()
     {
         return Ok(false);
     }
@@ -436,7 +520,7 @@ pub fn wake_saved(
         return stays("it is on another host now");
     }
     // Its outcome tells what the orb is, wherever it got to.
-    if open_command(&tx, orb)?.is_some() || super::moves::holding_move(&tx, orb)?.is_some() {
+    if open_command(&tx, orb)?.is_some() {
         return Ok(SavedOrb::Undecided);
     }
     let taken: Option<i64> = tx.query_row(
@@ -554,8 +638,7 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
            AND NOT EXISTS (SELECT 1 FROM commands m
                            WHERE m.orb_id = o.id AND m.status <> 'terminal')
            AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
-           AND NOT EXISTS (SELECT 1 FROM moves v
-                           WHERE v.orb_id = o.id AND v.phase <> 'releasing')
+           AND NOT EXISTS (SELECT 1 FROM errands e WHERE e.orb_id = o.id)
            AND NOT EXISTS (SELECT 1 FROM requests r
                            WHERE r.amp_endpoint = o.amp_endpoint
                              AND r.amp_orb_id = o.amp_orb_id
@@ -759,7 +842,6 @@ pub fn prune_retired_unstarted(
             "SELECT o.id FROM orbs o
              WHERE o.retired_ms IS NOT NULL AND o.retired_ms < ?1
                AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
-               AND NOT EXISTS (SELECT 1 FROM moves v WHERE v.orb_id = o.id)
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                                  AND m.status <> 'terminal')
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
@@ -918,7 +1000,6 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
 pub const BY_AMP: &str = "amp";
 const BY_SPAWN: &str = "spawn:";
 const BY_OPERATOR: &str = "operator:";
-const GIVING_UP: &str = ":give-up";
 
 /// [`BY_AMP`] for a delete a spawn starts itself, to finish one of Amp's that failed.
 pub fn by_spawn(spawn: InvocationId) -> String {
@@ -930,15 +1011,10 @@ pub fn by_operator(orb: OrbId) -> String {
     format!("{BY_OPERATOR}{orb}")
 }
 
-/// The same for a delete that also gives up an orb which may be on agents that cannot be asked.
-pub fn by_operator_giving_up(orb: OrbId) -> String {
-    format!("{BY_OPERATOR}{orb}{GIVING_UP}")
-}
-
 /// Whether the job `by` was meant for another orb than `orb`.
 pub fn meant_for_another(by: Option<&str>, orb: OrbId) -> bool {
     by.and_then(|b| b.strip_prefix(BY_OPERATOR))
-        .is_some_and(|id| id.strip_suffix(GIVING_UP).unwrap_or(id) != orb.to_string())
+        .is_some_and(|id| id != orb.to_string())
 }
 
 /// How many jobs `by` are not over.
@@ -1024,19 +1100,6 @@ pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
         DeleteLeft::NotAmps
     };
     Ok(FailedDelete { left, why })
-}
-
-/// Forgets a failed delete of `orb` that an operator or the idle TTL asked for: an operator
-/// has said since that the orb is on another agent than the one that was to delete it. One
-/// that Amp asked for stays, for the next spawn to finish where the orb is.
-pub fn forget_operators_delete(c: &Connection, orb: OrbId) -> Result<()> {
-    if is_tombstoned(c, orb)? && failed_delete(c, orb)?.left == DeleteLeft::NotAmps {
-        c.execute(
-            "DELETE FROM delete_tombstones WHERE orb_id = ?1",
-            params![orb.to_string()],
-        )?;
-    }
-    Ok(())
 }
 
 /// Nothing is left of an orb that was given up, an operator says.
@@ -1366,9 +1429,6 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
             ],
         )?;
     } else {
-        if super::moves::holding_move(&tx, p.orb_id)?.is_some() {
-            bail!("orb {} is being moved", p.orb_id);
-        }
         let n = tx.execute(
             "UPDATE orbs SET last_issued_generation = ?2 WHERE id = ?1 AND last_issued_generation = ?3",
             params![p.orb_id.to_string(), p.generation as i64, p.prev_generation as i64],
@@ -1488,7 +1548,8 @@ pub fn mark_cancel_requested(c: &Connection, op: OperationId, now: u64) -> Resul
     Ok(())
 }
 
-/// Sets where the orb is, and its reservation's pool, which is named after its host.
+/// Sets where the orb is, and its reservation's pool, which is named after its host. From one
+/// host to another only by way of the store, unless this database was wrong ([`adopt`]).
 pub(crate) fn relocate(c: &Connection, orb: OrbId, to: &Location) -> Result<()> {
     c.execute(
         "UPDATE orbs SET location_json = ?2 WHERE id = ?1",
@@ -1499,7 +1560,7 @@ pub(crate) fn relocate(c: &Connection, orb: OrbId, to: &Location) -> Result<()> 
         params![
             orb.to_string(),
             to.backend_id().as_str(),
-            super::moves::name(to)
+            super::hosts::name(to)
         ],
     )?;
     Ok(())
@@ -2148,17 +2209,6 @@ pub(crate) mod tests {
                 "UPDATE commands SET status = 'terminal'",
             ),
             (
-                "on its way elsewhere",
-                format!(
-                    "INSERT INTO moves(id, orb_id, source_json, target_json, phase,
-                        observation_json, created_ms)
-                     SELECT '{op}', id, location_json, '{}', 'copying', observation_json, 1
-                     FROM orbs WHERE id = '{id}'",
-                    js(&fleet("agent-b"))
-                ),
-                "DELETE FROM moves",
-            ),
-            (
                 "deleted",
                 format!(
                     "INSERT INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
@@ -2190,22 +2240,59 @@ pub(crate) mod tests {
         assert!(!said(&mut c, a, &here, 5), "no news");
     }
 
-    /// A delete of `orb` that `by` asked for, and that its agent refused.
-    pub(crate) fn failed_delete_of(c: &Connection, orb: OrbId, generation: u64, by: &str) {
-        let refused = CommandFailure {
-            code: FailureCode::BackendUnavailable,
-            message: "the orb was moved".into(),
-        };
-        let state = get_orb(c, orb).unwrap().unwrap().observation.state;
-        command(c, orb, generation, &Action::Delete, Err(refused), &state);
-        c.execute("UPDATE commands SET fingerprint = ?1", [by])
-            .unwrap();
-        c.execute(
-            "INSERT INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
-             VALUES ('amp', 'amp-1', ?1, 0)",
-            [orb.to_string()],
-        )
-        .unwrap();
+    /// A database older than the orb's agent: its next command is newer than the agent's last.
+    #[test]
+    fn a_database_catches_up_with_the_orbs_agent() {
+        let mut c = crate::coordinator::db::test_connection();
+        let id = orb(&c, &OrbState::known(StableOrbState::Uncreated), 1);
+        reserve_stopped(&c, &get_orb(&c, id).unwrap().unwrap()).unwrap();
+        let uncreated = OrbState::known(StableOrbState::Uncreated);
+        // It may be starting there just now.
+        catch_up(&mut c, id, 9, Some(&uncreated), 100).unwrap();
+        let now = get_orb(&c, id).unwrap().unwrap();
+        assert_eq!(now.last_issued_generation, 9);
+        assert!(!never_started(&now));
+        let running = OrbState::known(StableOrbState::Running);
+        catch_up(&mut c, id, 11, Some(&running), 100).unwrap();
+        let now = get_orb(&c, id).unwrap().unwrap();
+        let seen = (now.observation.state.clone(), now.observation.generation);
+        assert_eq!(seen, (running, 11));
+        catch_up(&mut c, id, 3, None, 100).unwrap();
+        let now = get_orb(&c, id).unwrap().unwrap();
+        assert_eq!(now.last_issued_generation, 11, "never back");
+        assert_eq!(sane_generation(5, 5 + MAX_BEHIND), Some(5 + MAX_BEHIND));
+        assert_eq!(sane_generation(5, u64::MAX), None);
+    }
+
+    /// What is taken over replaces what was said of the orb, but not another one in use.
+    #[test]
+    fn an_orb_is_adopted_unless_its_thread_uses_another() {
+        let c = crate::coordinator::db::test_connection();
+        let asleep = OrbState::known(StableOrbState::Sleeping {
+            checkpoint: SleepCheckpointRef { generation: 3 },
+        });
+        let id = orb(&c, &asleep, 1);
+        reserve_stopped(&c, &get_orb(&c, id).unwrap().unwrap()).unwrap();
+        let mut there = get_orb(&c, id).unwrap().unwrap();
+        there.location = fleet("agent-b");
+        there.last_issued_generation = 9;
+        assert_eq!(adopt(&c, &there, 100).unwrap(), Ok(()));
+        let now = get_orb(&c, id).unwrap().unwrap();
+        assert_eq!(now.location, fleet("agent-b"));
+        assert_eq!(now.last_issued_generation, 9);
+        // One that was deleted here comes back, too.
+        observe(&c, id, &OrbState::known(StableOrbState::Deleted), 9, 100).unwrap();
+        retire_orb(&c, id).unwrap();
+        assert_eq!(adopt(&c, &there, 100).unwrap(), Ok(()));
+        assert!(get_orb_by_id_live(&c, id).unwrap().is_some());
+
+        let mut other = there.clone();
+        other.id = OrbId::generate();
+        let e = adopt(&c, &other, 100).unwrap().unwrap_err();
+        assert!(
+            e.contains("another orb by now") && e.contains("agent-b"),
+            "{e}"
+        );
     }
 
     /// A command of `orb` at `generation`, terminal with `result` and `observed`.
@@ -2642,7 +2729,7 @@ pub(crate) mod tests {
     #[test]
     fn refused_hosts_are_where_incarnations_that_never_started_were() {
         let c = crate::coordinator::db::test_connection();
-        c.execute_batch("DROP TRIGGER orbs_identity_immutable; DROP TRIGGER orbs_location_moves")
+        c.execute_batch("DROP TRIGGER orbs_identity_immutable")
             .unwrap();
         let uncreated = OrbState::known(StableOrbState::Uncreated);
         let retire_at = |id: OrbId, at: u64, agent: &str| {

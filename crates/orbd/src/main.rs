@@ -225,15 +225,12 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Move an orb that is asleep or stopped to another agent, disk and all, and wait
-    /// until it is there. Its memory checkpoint moves too if the other agent can restore
-    /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
-    /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
-    /// agents of one architecture. The move goes on if this command is interrupted.
-    ///
-    /// With a store configured (`backup:`), the orb goes through that, also one that runs: it
-    /// is put to sleep, stored, fetched, and woken on the other agent. Without one, pause a
-    /// running orb first; a job from Amp cancels a move that is still copying.
+    /// Move an orb to another agent, and wait until it is there. It goes through the store
+    /// (`backup:` in the coordinator's configuration), without which orbs do not move: one that
+    /// runs is put to sleep, stored, fetched, and woken there; one that sleeps stays asleep. Its
+    /// processes come along if the other agent can restore them (same Firecracker, CPU and
+    /// directories); else the move is refused without `--lose-processes`. The move goes on if
+    /// this command is interrupted.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Move {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
@@ -248,16 +245,9 @@ enum OrbCommand {
         /// Also move it to an agent of another pool, which the orb then belongs to.
         #[arg(long)]
         change_pool: bool,
-        /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
-        /// where it is; after, it goes back once the new agent has confirmed that it threw
-        /// its copy away. Refused once the orb is there.
+        /// Give the orb's unfinished move up: it stays where it is, and is woken if it ran.
         #[arg(long, conflicts_with_all = ["to", "lose_processes", "change_pool"])]
         cancel: bool,
-        /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
-        /// removed: go back to the old agent's copy without asking it. What the orb did there,
-        /// if it ran, is lost.
-        #[arg(long, requires = "cancel")]
-        old_copy: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -328,27 +318,9 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Delete a copy of an orb on another agent than the orb's (`orbd status` names them:
-    /// an agent whose state was restored from a backup can still have an orb that moved
-    /// away). Refused unless the orb's own agent confirms that it has the orb, and, without
-    /// `--force`, unless the moves of the orb show that it left the other agent.
-    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
-    DeleteCopy {
-        /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
-        orb: String,
-        /// The agent with the copy to delete.
-        #[arg(long, value_name = "AGENT")]
-        on: String,
-        /// Delete it though nothing shows that the orb left that agent. It may be the only
-        /// copy of the orb's data: first see that the orb is the one you want.
-        #[arg(long)]
-        force: bool,
-        #[command(flatten)]
-        op: OperatorArgs,
-    },
-    /// Say which agent has an orb, when that is not certain (`orbd status` says so), as after
-    /// a database was put back from a backup. Asks every agent, prints what each says, and
-    /// changes where the orb is; other copies are kept, not used.
+    /// Take over an orb that an agent has while the coordinator does not know it, or has it
+    /// elsewhere (`orbd status` lists them), as after the coordinator was lost, or its database put
+    /// back from a backup.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Locate {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
@@ -356,7 +328,7 @@ enum OrbCommand {
         /// The agent that has the orb.
         #[arg(long, value_name = "AGENT")]
         on: String,
-        /// Even if another agent has a newer copy or runs the orb, or cannot be asked.
+        /// Even if that may be an old copy: the answer without it says why.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -382,12 +354,9 @@ enum OrbCommand {
         /// is interrupted.
         #[arg(long, conflicts_with = "min_asleep_mins")]
         force: bool,
-        /// With --force, for an orb that its agent moved on to another, by its own
-        /// word: also while agents that may have it are away, or not known here. If one of
-        /// them has it, that copy is given up, and may still run. An orb on Boat leaves its
-        /// thread at once, whose next message starts an empty orb. Its sandbox may still run and
-        /// cost money: orbd goes on trying to delete it, and `orbd status` lists it until Boat
-        /// confirms that it is gone.
+        /// With --force, for an orb on Boat: it leaves its thread at once, whose next message
+        /// starts an empty orb. Its sandbox may still run and cost money: orbd goes on trying to
+        /// delete it, and `orbd status` lists it until Boat confirms that it is gone.
         #[arg(long, requires = "force")]
         give_up: bool,
         /// Delete nothing, but take an orb that was given up off that list, once you have deleted
@@ -780,7 +749,6 @@ fn main() -> anyhow::Result<()> {
             lose_processes,
             change_pool,
             cancel: _,
-            old_copy,
             op,
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
@@ -789,7 +757,7 @@ fn main() -> anyhow::Result<()> {
                     let (lose, pool) = (lose_processes, change_pool);
                     orbd::cli::orbs::move_to(&socket, &orb, &to, lose, pool, op.json).await
                 }
-                None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
+                None => orbd::cli::orbs::cancel_move(&socket, &orb, op.json).await,
             }
         }),
         Command::Orb(OrbCommand::Restore {
@@ -827,15 +795,9 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(out)
         }),
-        Command::Orb(OrbCommand::DeleteCopy { orb, on, force, op }) => {
-            run_cli(&rt, op.json, async {
-                let socket = socket(&op.coordinator)?;
-                orbd::cli::orbs::copy(&socket, &orb, &on, true, force, op.json).await
-            })
-        }
         Command::Orb(OrbCommand::Locate { orb, on, force, op }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            orbd::cli::orbs::copy(&socket, &orb, &on, false, force, op.json).await
+            orbd::cli::orbs::locate(&socket, &orb, &on, force, op.json).await
         }),
         Command::Orb(OrbCommand::Delete {
             orb,

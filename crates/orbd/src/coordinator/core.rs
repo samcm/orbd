@@ -82,41 +82,34 @@ pub enum Msg {
         Vec<super::restore::Said>,
         Option<crate::backend::fleet::backup::Said>,
     ),
-    /// `orbd orb move`: moves a stopped orb to another agent (see `super::moves`).
+    /// `orbd orb move` (see `super::errand`).
     MoveOrb {
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
         change_pool: bool,
-        reply: super::moves::MoveReply,
+        reply: super::hosts::OrbReply,
     },
     /// `orbd orb move --cancel`.
     CancelMove {
         amp_orb_id: AmpOrbId,
-        old_copy: bool,
-        reply: super::moves::MoveReply,
+        reply: super::hosts::OrbReply,
     },
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
         found: Box<crate::backend::fleet::backup::Found>,
         to: Option<AgentId>,
         though: super::restore::Though,
-        reply: super::moves::MoveReply,
+        reply: super::hosts::OrbReply,
     },
-    /// `orbd orb locate`, or `delete-copy`.
-    Copy {
+    /// `orbd orb locate` (see `super::found`).
+    Locate {
         amp_orb_id: AmpOrbId,
         agent: AgentId,
-        delete: bool,
         force: bool,
-        /// Once the backup store was told that the unknown orb is there: what came of that.
+        /// Once the backup store was told that the orb is there: what came of that.
         said: Option<crate::backend::fleet::backup::Said>,
-        reply: super::moves::MoveReply,
-    },
-    /// The backup store was told where an operator says that the orb is, or not.
-    PlaceSaid {
-        orb: OrbId,
-        said: crate::backend::fleet::backup::Said,
+        reply: super::hosts::OrbReply,
     },
     HookFinished {
         hook: Hook,
@@ -131,8 +124,7 @@ pub enum OperatorJob {
     /// it whatever it is doing.
     Delete {
         min_asleep: Option<Duration>,
-        /// Also an orb that agents which cannot be asked may have; and one off the agents
-        /// leaves its thread before it is deleted.
+        /// One off the agents leaves its thread before it is deleted.
         give_up: bool,
     },
     /// An operator says that nothing is left of the given-up orb.
@@ -157,16 +149,11 @@ pub struct Core {
     ticks: u64,
     started_ms: u64,
     waker: Option<Waker>,
-    pub(super) moves: HashMap<MoveId, super::moves::Live>,
-    pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     pub(super) copy_orders: super::stored::CopyOrders,
     pub(super) pulls: super::pull::Pulls,
     pub(super) errands: HashMap<OrbId, super::errand::Errand>,
-    /// Orbs that agents list and this database does not know, as after a backup was put back.
+    /// Orbs that agents list and this database does not know, or has elsewhere.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
-    /// Of orbs that were not known here: the peer of the move that an agent has them in. It says
-    /// so before it lists its orbs.
-    pub(super) aside: HashMap<(Location, OrbId), String>,
     /// The hosts that have listed all their orbs since this process started.
     listed: HashSet<Location>,
     /// The hosts that are being asked for that list, now or again after a failure.
@@ -176,7 +163,7 @@ pub struct Core {
     /// the database may be an old one, and the store say that the orb is elsewhere by now.
     pub(super) hold_jobs: Option<Instant>,
     /// How the moves are, for operators; renewed every second.
-    pub move_views: super::moves::Views,
+    pub move_views: super::hosts::Views,
     /// The unknown orbs, likewise.
     pub unknown_views: super::found::Views,
 }
@@ -279,13 +266,10 @@ impl Core {
     ) -> Self {
         Self {
             waker: None,
-            moves: HashMap::new(),
-            strays: HashMap::new(),
             copy_orders: HashMap::new(),
             pulls: Default::default(),
             errands: HashMap::new(),
             unknown_orbs: HashMap::new(),
-            aside: HashMap::new(),
             listed: HashSet::new(),
             listing: HashMap::new(),
             backups: None,
@@ -326,7 +310,6 @@ impl Core {
                 self.start_reconcile(cmd.operation_id);
             }
         }
-        self.recover_moves().await?;
         self.recover_trips().await?;
         self.recover_errands().await?;
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
@@ -406,6 +389,8 @@ impl Core {
                 asked_ms,
             } => {
                 let at = location.clone();
+                // These are all.
+                self.unknown_orbs.retain(|(l, _), _| *l != location);
                 let done = self.orbs_reported(location.clone(), orbs, asked_ms);
                 match done.await {
                     Ok(()) => {
@@ -441,13 +426,7 @@ impl Core {
                 change_pool,
                 reply,
             } => {
-                let stores = self.backups.as_ref().is_some_and(|b| b.is_configured());
                 let start = async {
-                    if !stores {
-                        let start =
-                            self.start_move(amp_orb_id, to, lose_processes, change_pool, reply);
-                        return start.await;
-                    }
                     match self.orb_named(&amp_orb_id).await? {
                         Ok(orb) => {
                             let start =
@@ -481,11 +460,7 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
             }
-            Msg::CancelMove {
-                amp_orb_id,
-                old_copy,
-                reply,
-            } => {
+            Msg::CancelMove { amp_orb_id, reply } => {
                 let r = match self.orb_named(&amp_orb_id).await {
                     Ok(Ok(orb)) if self.errands.contains_key(&orb.id) => {
                         let end = self.end_errand(orb.id, Err("it was cancelled".into()));
@@ -494,7 +469,11 @@ impl Core {
                         let _ = reply.send(Ok(m));
                         r
                     }
-                    Ok(Ok(orb)) => self.cancel_move(orb, old_copy, reply).await,
+                    Ok(Ok(_)) => {
+                        let m = format!("{amp_orb_id} is not being moved");
+                        let _ = reply.send(Err(GrpcStatus::failed_precondition(m)));
+                        Ok(())
+                    }
                     Ok(Err(status)) => {
                         let _ = reply.send(Err(status));
                         Ok(())
@@ -505,40 +484,16 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "cancelling a move failed");
                 }
             }
-            Msg::Copy {
+            Msg::Locate {
                 amp_orb_id,
                 agent,
-                delete,
                 force,
                 said,
                 reply,
             } => {
-                // Its thread may have another orb by now, which is known.
-                let unknown = match delete {
-                    true => Ok(false),
-                    false => self.has_unknown(&amp_orb_id, &agent).await,
-                };
-                let r = match self.orb_named(&amp_orb_id).await {
-                    Ok(Ok(orb)) if matches!(unknown, Ok(false)) => {
-                        self.order_copy(orb, agent, delete, force, reply).await
-                    }
-                    Ok(Err(status)) if delete || status.code() != tonic::Code::NotFound => {
-                        let _ = reply.send(Err(status));
-                        Ok(())
-                    }
-                    Ok(_) => {
-                        self.locate_found(&amp_orb_id, &agent, force, said, reply)
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                if let Err(err) = r {
-                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
-                }
-            }
-            Msg::PlaceSaid { orb, said } => {
-                if let Err(err) = self.place_said(orb, said).await {
-                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
+                let r = self.locate(&amp_orb_id, &agent, force, said, reply);
+                if let Err(err) = r.await {
+                    tracing::error!(error = %format!("{err:#}"), "taking over an orb failed");
                 }
             }
             Msg::HookFinished { hook, result } => {
@@ -803,11 +758,7 @@ impl Core {
         if self.hold_jobs.is_some() {
             return Ok(false);
         }
-        let step = match self.job_while_moving(&head).await? {
-            Some(step) => step,
-            None => self.start(&head).await?,
-        };
-        match step {
+        match self.start(&head).await? {
             Step::Finished => Ok(true),
             Step::Started | Step::Waiting => Ok(false),
         }
@@ -995,10 +946,11 @@ impl Core {
 
         if head.action.starts()
             && let Some(o) = &orb
-            && let Some(v) = o.location.stored()
         {
-            match self.latest(o, v).await? {
+            match self.latest(o).await? {
                 Latest::Yes => {}
+                // One that is on a host does not wait for the store.
+                Latest::Asked if o.location.stored().is_none() => {}
                 Latest::Asked => return Ok(Step::Waiting),
                 Latest::No(r) => return self.finish_refused(head, Some(o), r).await,
             }
@@ -1970,7 +1922,7 @@ impl Core {
         let able = |c: &PlacementCandidate| c.capabilities.check(&offering.spec).is_empty();
         let is_closed = |at: &Location| {
             let closed = self.closed(at)?;
-            Some(closed.refusal(&super::moves::name(at)))
+            Some(closed.refusal(&super::hosts::name(at)))
         };
         let mut closed = Vec::new();
         let cands: Vec<_> = cands
@@ -2010,7 +1962,7 @@ impl Core {
                 .into_iter()
                 .filter(|(_, h)| !h.removed && h.pool.is_none())
             {
-                let name = super::moves::name(&at);
+                let name = super::hosts::name(&at);
                 let so = if pool.is_some() {
                     ", pool not known: it"
                 } else {
@@ -2308,7 +2260,7 @@ impl Core {
     /// its compute, until its next command. Or it runs orbs recorded asleep
     /// ([`store::observe_running`]). Until it has said all, it is not called empty
     /// (`BackendEvent::Removing`), so it is asked again until it has or is gone.
-    fn reconcile_location(&mut self, location: Location, after: Duration) {
+    pub(super) fn reconcile_location(&mut self, location: Location, after: Duration) {
         let Some(backend) = self.backends.get(location.backend_id()).cloned() else {
             return;
         };
@@ -2344,7 +2296,7 @@ impl Core {
         asked_ms: Option<u64>,
     ) -> Result<()> {
         for o in orbs {
-            self.copy_reported(&location, &o).await?;
+            self.heard_of(&location, &o).await?;
             let (orb, generation, state, saved) = (o.id, o.generation, o.state, o.saved);
             let (loc, st, now) = (location.clone(), state.clone(), unix_ms_now());
             match (state.last_known(), asked_ms) {
@@ -2389,14 +2341,13 @@ impl Core {
         // A database put back from a backup learns the orb's number first.
         let known = self.db.call(move |c| store::get_orb(c, orb)).await?;
         if let Some(rec) = known.filter(|r| r.location == *at) {
-            let number = Held {
-                generation,
-                ..Held::new(Holding::Orb)
-            };
-            self.catch_up(&rec, &number).await?;
-        }
-        if self.in_doubt(orb) {
-            return Ok(());
+            self.catch_up(&rec, generation, None).await?;
+            let rec = self.db.call(move |c| store::get_orb(c, orb)).await?;
+            if let Some(rec) = rec
+                && !matches!(self.latest(&rec).await?, Latest::Yes)
+            {
+                return Ok(());
+            }
         }
         let (loc, policy, now) = (at.clone(), self.policy, unix_ms_now());
         let decided = self.db.call(move |c| {
@@ -2473,13 +2424,12 @@ impl Core {
             }
             BackendEvent::ReconcileNeeded { key } => self.start_reconcile(key.operation_id),
             BackendEvent::Removing { location, reply } => {
-                let orbs = self.said_to_be_on(&location).await?;
+                let orbs = self.unexplained(&location);
                 let listed = self.listed.contains(&location);
                 let _ = reply.send(crate::backend::OrbsSaid { orbs, listed });
             }
             BackendEvent::Removed { location } => {
                 self.unknown_orbs.retain(|(l, _), _| *l != location);
-                self.aside.retain(|(l, _), _| *l != location);
                 // Its host will never run, or answer for, what it was sent: those commands
                 // end failed, the orbs as last recorded, so a spawn of one that never
                 // started is placed anew on its next try.
@@ -2503,7 +2453,6 @@ impl Core {
                     );
                     self.complete(key, outcome, End::Unanswered).await?;
                 }
-                self.moves_host_changed(&location).await?;
             }
             BackendEvent::AvailabilityChanged {
                 location,
@@ -2530,11 +2479,9 @@ impl Core {
                 {
                     asking.abort();
                 }
-                self.moves_host_changed(&location).await?;
             }
-            BackendEvent::Move { location, report } => {
-                self.move_reported(location, report).await?;
-            }
+            // Agents have no part in moves any more: the next commit takes theirs away.
+            BackendEvent::Move { .. } => {}
             BackendEvent::Saved { location, orbs } => {
                 for (orb, generation) in orbs {
                     self.saved_orb(&location, orb, generation).await?;
@@ -2825,8 +2772,7 @@ impl Core {
             self.finish_req(&req, result).await?;
         }
 
-        // 4. Moves: repeat unanswered orders, give up what stalls.
-        self.tick_moves().await;
+        // 4. Orbs on their way: repeat unanswered orders, give up what stalls.
         self.tick_copies().await?;
         self.tick_trips().await?;
         self.tick_errands().await?;
@@ -2901,7 +2847,7 @@ impl Core {
             .retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let idle = self.db.call(move |c| store::idle_orbs(c, cutoff)).await?;
         for orb in idle {
-            let unclear = self.in_doubt(orb.id);
+            let unclear = self.unknown_orbs.keys().any(|(_, id)| *id == orb.id);
             if unclear || self.last_reclaim.contains_key(&orb.id) {
                 continue;
             }
@@ -3042,10 +2988,7 @@ impl Core {
                 _ => "pausing",
             }
         );
-        let by = match job {
-            OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
-            _ => store::by_operator(orb.id),
-        };
+        let by = store::by_operator(orb.id);
         self.queue_job(&orb, action, by, now, Some(tx)).await
     }
 

@@ -1135,19 +1135,16 @@ service Orbs {
   // FAILED_PRECONDITION; a command that ran and failed is ABORTED; a result that is
   // not known (it may have happened) is UNKNOWN; an unreachable host is UNAVAILABLE.
   rpc PauseOrb(PauseOrbRequest) returns (PauseOrbResponse);
-  // Moves one stopped or sleeping orb to another agent, with its disk and, where the
-  // target can restore it, its memory checkpoint, and returns once it is there. A
-  // refusal, a failed move, or one a job from Amp cut short (all FAILED_PRECONDITION,
-  // ABORTED or UNAVAILABLE) leaves the orb on its agent as it was. The move goes on if
-  // the caller goes away. Takes the orb's id as PauseOrb does.
+  // Sends an orb to an agent by way of the store, with its processes where that agent can
+  // restore them, and returns once it is there. A refusal or a failure (FAILED_PRECONDITION,
+  // ABORTED or UNAVAILABLE) leaves it where it is, and says where. The move goes on if the
+  // caller goes away. Takes the orb's id as PauseOrb does.
   rpc MoveOrb(MoveOrbRequest) returns (MoveOrbResponse);
-  // Gives an unfinished move up. Fails if the orb is on its new agent already.
+  // Gives an unfinished move up: the orb stays where it is.
   rpc CancelMove(CancelMoveRequest) returns (MoveOrbResponse);
-  // Deletes a copy of an orb on an agent other than the orb's, once the orb's agent has
-  // confirmed that it has the orb.
-  rpc DeleteCopy(CopyRequest) returns (MoveOrbResponse);
-  // Says that the orb is on that agent, as after a database was put back from a backup.
-  rpc Locate(CopyRequest) returns (MoveOrbResponse);
+  // Says that the orb is on that agent, which has it while the coordinator does not know it, or
+  // has it elsewhere.
+  rpc Locate(LocateRequest) returns (MoveOrbResponse);
   // Brings an orb back from its last backup, on an agent that does not have it, and
   // returns once it is there. Refused while its own agent may still have the orb.
   rpc RestoreOrb(RestoreOrbRequest) returns (MoveOrbResponse);
@@ -1222,8 +1219,6 @@ message OrbInfo {
   // spawn) finishes it, files and all, and starts a new orb. Otherwise that spawn is
   // refused and the orb kept, until it is deleted by force.
   optional bool next_spawn_deletes = 22;
-  // The agent the orb is being moved to.
-  string moving_to = 23;
   // A move of the orb that is not finished, or what one left behind. Unset: neither.
   optional OrbMove move = 24;
   // Set if the orb never started and does not start on its agent, but is placed like a new
@@ -1332,31 +1327,12 @@ message BackupStatus {
   uint64 waiting_since_unix_ms = 9;
 }
 
+// An orb on its way to an agent, by way of the store.
 message OrbMove {
-  // fencing, copying, committed (the orb is the target's, which has not
-  // confirmed it), releasing (the target has it, the source still a copy), aborting (the
-  // source keeps it and has not confirmed it); empty when no move is under way.
   string phase = 1;
   string from = 2;
   string to = 3;
-  uint64 bytes = 4;
-  // About how many there are in all.
-  uint64 total_bytes = 5;
-  uint64 began_unix_ms = 6;
-  string last_error = 7;
-  // When the step that is due is sent again.
-  uint64 next_try_unix_ms = 8;
-  // Why it does not go on by itself.
-  string problem = 9;
-  // What other agents than the orb's have of it.
-  repeated OrbCopy copies = 10;
-}
-
-message OrbCopy {
-  string agent_id = 1;
-  string what = 2;
-  // Only an operator can say that it may go (DeleteCopy).
-  bool stray = 3;
+  uint64 began_unix_ms = 4;
 }
 
 message DiskUse {
@@ -1437,6 +1413,8 @@ message UnknownOrb {
   string orb_id = 2;
   // Empty if not known.
   string amp_orb_id = 3;
+  // Where the coordinator has it, if it knows it: "on <agent>", "in the store" or "as deleted".
+  string recorded = 4;
 }
 message ProviderDown {
   string provider_id = 1;
@@ -1504,9 +1482,8 @@ message DeleteOrbRequest {
   uint64 min_asleep_secs = 2;
   // Delete whatever the orb's state; min_asleep_secs is ignored.
   bool force = 3;
-  // With force, for an orb that its agent moved on to another: also while agents
-  // that may have it cannot be asked. Of an orb off the agents: its thread is freed at once,
-  // and orbd goes on trying to delete it.
+  // With force, for an orb off the agents: its thread is freed at once, and orbd goes on trying
+  // to delete it.
   bool give_up = 4;
   // Deletes nothing: the operator says that nothing is left of the given-up orb of this name,
   // and orbd stops trying to delete it. The other fields are ignored.
@@ -1537,16 +1514,12 @@ message MoveOrbRequest {
 
 message CancelMoveRequest {
   string amp_orb_id = 1;
-  // Go back to the copy a removed agent's orb was moved from, though the orb ran there
-  // since: what it did there is lost.
-  bool old_copy = 2;
 }
 
-message CopyRequest {
+message LocateRequest {
   string amp_orb_id = 1;
   string agent_id = 2;
-  // DeleteCopy: though nothing shows that the orb left that agent.
-  // Locate: though another agent has a newer copy, or cannot be asked.
+  // Though the agent may have an old copy.
   bool force = 3;
 }
 
@@ -1560,7 +1533,7 @@ message CloseAgentRequest {
 
 message CloseAgentResponse {
   uint64 since_unix_ms = 1;
-  // What RemoveAgent would find now: the orbs that would be lost, and moves.
+  // What RemoveAgent would find now: the orbs that would be lost, and those on their way there.
   repeated string held = 2;
   repeated string moves = 3;
   // Why there may be more on it than that; empty if there is not.
@@ -1584,6 +1557,6 @@ message RemoveAgentRequest {
 message RemoveAgentResponse {
   // One line for each orb that was on it, or that only it had.
   repeated string lost = 1;
-  // One line for each move it was part of whose orb is elsewhere.
+  // One line for each orb that was on its way there.
   repeated string moves = 2;
 }

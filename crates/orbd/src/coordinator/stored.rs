@@ -25,7 +25,7 @@ const RESEND: Duration = Duration::from_secs(60);
 pub(crate) fn add_copy(c: &Connection, orb: OrbId, at: &Location, v: &OrbVersion) -> Result<()> {
     c.execute(
         "INSERT OR REPLACE INTO copies(orb_id, agent, version) VALUES (?1, ?2, ?3)",
-        params![orb.to_string(), super::moves::name(at), v.0],
+        params![orb.to_string(), super::hosts::name(at), v.0],
     )?;
     Ok(())
 }
@@ -33,7 +33,7 @@ pub(crate) fn add_copy(c: &Connection, orb: OrbId, at: &Location, v: &OrbVersion
 pub(super) fn has_copy(c: &Connection, orb: OrbId, at: &Location) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS (SELECT 1 FROM copies WHERE orb_id = ?1 AND agent = ?2)",
-        params![orb.to_string(), super::moves::name(at)],
+        params![orb.to_string(), super::hosts::name(at)],
         |r| r.get(0),
     )?)
 }
@@ -47,13 +47,13 @@ pub(super) fn taken(c: &Connection, cmd: &CmdRow) -> Result<()> {
             params![
                 cmd.orb_id.to_string(),
                 v.0,
-                super::moves::name(&cmd.location)
+                super::hosts::name(&cmd.location)
             ],
         )?;
     }
     c.execute(
         "DELETE FROM copies WHERE orb_id = ?1 AND agent = ?2",
-        params![cmd.orb_id.to_string(), super::moves::name(&cmd.location)],
+        params![cmd.orb_id.to_string(), super::hosts::name(&cmd.location)],
     )?;
     Ok(())
 }
@@ -68,7 +68,7 @@ fn replace(
     let tx = c.transaction()?;
     tx.execute(
         "DELETE FROM copies WHERE agent = ?1 AND (?2 IS NULL OR orb_id = ?2)",
-        params![super::moves::name(at), only.map(|o| o.to_string())],
+        params![super::hosts::name(at), only.map(|o| o.to_string())],
     )?;
     for (orb, v) in copies {
         add_copy(&tx, *orb, at, v)?;
@@ -179,7 +179,7 @@ impl Core {
         let (l, v) = (at.clone(), copies.clone());
         self.db.call(move |c| replace(c, &l, only, &v)).await?;
         // Answered: the next one need not wait.
-        let agent = super::moves::name(&at);
+        let agent = super::hosts::name(&at);
         self.copy_orders
             .retain(|(o, a), _| *a != agent || only.is_some_and(|only| only != *o));
         self.trips_reported(&at, only, &copies, failure).await
@@ -225,7 +225,7 @@ impl Core {
             if starts && errand.is_some_and(|to| *to != at) {
                 continue;
             }
-            let (host, its) = (self.move_host(&at, orb), super::moves::name(&at));
+            let (host, its) = (self.move_host(&at, orb), super::hosts::name(&at));
             let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
             if let (Some(p), Some(pool)) = (&host.pool, &pool)
                 && p != pool

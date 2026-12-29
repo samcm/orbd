@@ -34,8 +34,6 @@ pub struct OrbJson {
     pub stored: bool,
     /// Then: the agents with a copy of it, any of which can start it.
     pub copies_on: Vec<String>,
-    /// Agent it is being moved to.
-    pub moving_to: Option<String>,
     /// When it went to rest in the state its last backup has; null if there is none.
     pub backup_unix_ms: Option<u64>,
     /// Whether it has not been used since then.
@@ -194,7 +192,6 @@ impl OrbJson {
             agent_id: some(&o.agent_id),
             stored: o.stored,
             copies_on: o.copies_on.clone(),
-            moving_to: some(&o.moving_to),
             backup_unix_ms: o.backup.as_ref().map(|b| b.unix_ms),
             backup_current: o.backup.as_ref().map(|b| b.current),
             no_backup: some(&o.no_backup),
@@ -228,14 +225,6 @@ impl OrbJson {
             next_spawn_deletes: o.next_spawn_deletes,
             placed_anew: some(&o.placed_anew),
         }
-    }
-
-    /// Copies of it that only an operator can say may go, by agent.
-    pub fn stray_copies(&self) -> impl Iterator<Item = &str> {
-        let copies = self.r#move.iter().flat_map(|m| &m.copies);
-        copies
-            .filter(|c| c.stray && c.agent_id != self.host())
-            .map(|c| c.agent_id.as_str())
     }
 
     /// Its agent, or its backend outside the agent fleet.
@@ -638,15 +627,7 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         ),
     );
     if let Some(m) = &o.r#move {
-        if m.phase.is_some() {
-            kv("move", m.line(now));
-        }
-        if let Some(p) = &m.problem {
-            kv("move problem", p.clone());
-        }
-        for c in &m.copies {
-            kv("copy", format!("{}: {}", c.agent_id, c.what));
-        }
+        kv("move", m.line(now));
     }
     kv(
         "type",
@@ -697,8 +678,6 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
             "wake check",
             if starting {
                 "starting now".into()
-            } else if let Some((who, what)) = o.r#move.as_ref().and_then(MoveJson::holds_wake) {
-                format!("waits for {who} to {what}")
             } else if let Some(why) = o
                 .placed_anew
                 .as_ref()
@@ -973,56 +952,23 @@ pub async fn pause(socket: &Path, orb: &str, json: bool) -> Result<String, CliEr
     done(orb, "paused", r.into_inner().message, json)
 }
 
-/// An unfinished move of an orb (see `coordinator::moves`), or what one left behind.
+/// An orb on its way to an agent, by way of the store (see `coordinator::errand`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MoveJson {
-    /// fencing, copying, committed (the orb is the new agent's, which has not confirmed it),
-    /// releasing (the new agent has it, the old one still a copy) or aborting (the orb
-    /// stays, which its agent has not confirmed). Null when none is under way.
-    pub phase: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub bytes: u64,
-    pub total_bytes: u64,
+    /// What it waits for: "being stored", "being fetched", ...
+    pub phase: String,
+    pub from: String,
+    pub to: String,
     pub began_unix_ms: u64,
-    pub last_error: Option<String>,
-    pub next_try_unix_ms: Option<u64>,
-    /// Why it does not go on by itself.
-    pub problem: Option<String>,
-    /// What other agents than the orb's have of it. The orb is where `agent_id` says.
-    pub copies: Vec<CopyJson>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CopyJson {
-    pub agent_id: String,
-    pub what: String,
-    /// orbd does not delete it by itself (`orbd orb delete-copy`).
-    pub stray: bool,
 }
 
 impl MoveJson {
     fn from_pb(m: &pb::OrbMove) -> Self {
-        let some = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         Self {
-            phase: some(&m.phase),
-            from: some(&m.from),
-            to: some(&m.to),
-            bytes: m.bytes,
-            total_bytes: m.total_bytes,
+            phase: m.phase.clone(),
+            from: m.from.clone(),
+            to: m.to.clone(),
             began_unix_ms: m.began_unix_ms,
-            last_error: some(&m.last_error),
-            next_try_unix_ms: (m.next_try_unix_ms > 0).then_some(m.next_try_unix_ms),
-            problem: some(&m.problem),
-            copies: m
-                .copies
-                .iter()
-                .map(|c| CopyJson {
-                    agent_id: c.agent_id.clone(),
-                    what: c.what.clone(),
-                    stray: c.stray,
-                })
-                .collect(),
         }
     }
 
@@ -1030,40 +976,10 @@ impl MoveJson {
         Duration::from_millis(now.saturating_sub(self.began_unix_ms))
     }
 
-    /// The agent a wake waits for, and what it is to do first.
-    fn holds_wake(&self) -> Option<(&str, &'static str)> {
-        Some(match self.phase.as_deref()? {
-            "committed" => (self.to.as_deref()?, "take the orb over"),
-            "aborting" => (self.from.as_deref()?, "take the orb back"),
-            _ => return None,
-        })
-    }
-
     /// How far it is, in one line.
     pub fn line(&self, now: u64) -> String {
-        let or = |s: &Option<String>| s.clone().unwrap_or_default();
-        let (from, to) = (or(&self.from), or(&self.to));
-        let mut l = match self.phase.as_deref() {
-            Some("fencing") => format!("to {to}: {from} sets the orb aside"),
-            // Compressed: usually well below what the target writes.
-            Some("copying") => format!(
-                "to {to}: copying, {} sent of at most {}",
-                gib(self.bytes),
-                gib(self.total_bytes)
-            ),
-            Some("committed") => format!("to {to}: copied; waiting for {to} to take it over"),
-            Some("releasing") => format!("done: it is on {to}; {from} deletes its copy"),
-            Some("aborting") => format!("given up: it stays on {from}, which takes it back"),
-            p => p.unwrap_or("none").to_owned(),
-        };
-        l += &format!(", for {}", age(self.age(now).as_millis() as u64));
-        if let Some(e) = &self.last_error {
-            l += &format!("; last error: {e}");
-        }
-        if let Some(at) = self.next_try_unix_ms {
-            l += &format!("; next try in {}", age(at.saturating_sub(now)));
-        }
-        l
+        let since = age(self.age(now).as_millis() as u64);
+        format!("to {}: {}, for {since}", self.to, self.phase)
     }
 }
 
@@ -1095,44 +1011,35 @@ async fn progress(socket: &Path, orb: &str) {
     }
 }
 
-pub async fn cancel_move(
-    socket: &Path,
-    orb: &str,
-    old_copy: bool,
-    json: bool,
-) -> Result<String, CliError> {
+pub async fn cancel_move(socket: &Path, orb: &str, json: bool) -> Result<String, CliError> {
     let r = orbs_client(socket)
         .await?
         .cancel_move(pb::CancelMoveRequest {
             amp_orb_id: orb.to_owned(),
-            old_copy,
         })
         .await
         .map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: move not cancelled"))))?;
     done(orb, "move", r.into_inner().message, json)
 }
 
-/// Says that `orb` is on the agent `on`, or (`delete`) deletes the copy there.
-pub async fn copy(
+/// Says that `orb` is on the agent `on`.
+pub async fn locate(
     socket: &Path,
     orb: &str,
     on: &str,
-    delete: bool,
     force: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let mut c = orbs_client(socket).await?;
-    let request = pb::CopyRequest {
-        amp_orb_id: orb.to_owned(),
-        agent_id: on.to_owned(),
-        force,
-    };
-    let (r, not) = match delete {
-        true => (c.delete_copy(request).await, "copy not deleted"),
-        false => (c.locate(request).await, "not changed"),
-    };
-    let r = r.map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: {not}"))))?;
-    done(orb, "copy", r.into_inner().message, json)
+    let r = orbs_client(socket)
+        .await?
+        .locate(pb::LocateRequest {
+            amp_orb_id: orb.to_owned(),
+            agent_id: on.to_owned(),
+            force,
+        })
+        .await
+        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb}: not changed"))))?;
+    done(orb, "located", r.into_inner().message, json)
 }
 
 pub async fn move_to(

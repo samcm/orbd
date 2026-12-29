@@ -46,19 +46,6 @@ ON orbs
 BEGIN
     SELECT RAISE(ABORT, 'orb offering and spec are immutable');
 END;
--- From one host to another an orb goes only through the store, or by a move.
-CREATE TRIGGER orbs_location_moves
-BEFORE UPDATE OF location_json ON orbs
-WHEN 'stored' NOT IN (json_extract(OLD.location_json, '$.kind'),
-                      json_extract(NEW.location_json, '$.kind'))
-AND NOT EXISTS (SELECT 1 FROM moves m WHERE m.orb_id = OLD.id AND (
-    m.phase = 'committed' AND m.source_json = OLD.location_json
-        AND m.target_json = NEW.location_json
-    OR m.phase = 'aborting' AND m.target_json = OLD.location_json
-        AND m.source_json = NEW.location_json))
-BEGIN
-    SELECT RAISE(ABORT, 'orb location changes only by way of the store or by a move');
-END;
 
 CREATE TABLE commands (
     operation_id TEXT PRIMARY KEY,
@@ -158,19 +145,6 @@ CREATE TABLE join_tokens (
 CREATE INDEX join_tokens_agent ON join_tokens (agent_id);
 
 CREATE TABLE epochs (epoch INTEGER PRIMARY KEY);
-CREATE TABLE moves (
-    id TEXT PRIMARY KEY,
-    orb_id TEXT NOT NULL REFERENCES orbs(id),
-    source_json TEXT NOT NULL,
-    target_json TEXT NOT NULL,
-    phase TEXT NOT NULL CHECK (phase IN
-        ('fencing', 'copying', 'committed', 'releasing', 'aborting')),
-    -- The orb's observation before the move, for the way back.
-    observation_json TEXT NOT NULL,
-    created_ms INTEGER NOT NULL,
-    -- The orb's last command at the commit: more since, and it was used at the target.
-    generation INTEGER
-);
 -- Agents that take no new orbs (`orbd agent close`).
 CREATE TABLE closed_agents (
     agent_id TEXT PRIMARY KEY,
@@ -265,7 +239,6 @@ CREATE TABLE memories (
     backup TEXT,
     sealed BLOB NOT NULL
 );
-CREATE UNIQUE INDEX one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 "#;
 
 impl Db {

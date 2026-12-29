@@ -26,13 +26,13 @@
 //! any other, the orb boots from its disk.
 
 use super::core::{Core, Msg};
-use super::moves::{MoveReply, name};
+use super::hosts::{OrbReply, name};
 use super::store;
 use crate::backend::fleet::backup::{self, At, Found};
 use crate::backend::{ObservedOrb, ReconcileQuery};
 use crate::model::*;
 use anyhow::{Result, bail};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 use std::time::Duration;
 use tonic::Status as GrpcStatus;
 
@@ -57,7 +57,7 @@ pub struct Restore {
     /// The agent that is to fetch it at once.
     to: Option<AgentId>,
     though: Though,
-    reply: MoveReply,
+    reply: OrbReply,
 }
 
 /// What an agent that was asked has of the orb, or why it did not say.
@@ -67,7 +67,6 @@ pub type Said = (Location, std::result::Result<Vec<ObservedOrb>, String>);
 struct Vetted {
     orb: OrbRecord,
     /// There is no row of it.
-    new: bool,
     lost: Option<String>,
 }
 
@@ -88,7 +87,7 @@ impl Core {
         found: Found,
         to: Option<AgentId>,
         though: Though,
-        reply: MoveReply,
+        reply: OrbReply,
     ) -> Result<()> {
         let r = Restore {
             found,
@@ -185,11 +184,12 @@ impl Core {
             observed_at_unix_ms: unix_ms_now(),
         };
         let o = orb.clone();
-        self.db
-            .call(move |c| record(c, &o, v.new, &version, memory))
-            .await?;
+        let recorded = self.db.call(move |c| record(c, &o, &version, memory));
+        if let Err(why) = recorded.await? {
+            let _ = r.reply.send(Err(GrpcStatus::failed_precondition(why)));
+            return Ok(());
+        }
         crate::crash_point!("coordinator::restore::recorded");
-        self.strays.remove(&orb.id);
         self.unknown_orbs.retain(|(_, id), _| *id != orb.id);
         tracing::warn!(orb = %orb.id, amp_orb_id = %orb.identity.amp_orb_id, stored_ms = rec.rest_ms, lost = v.lost.as_deref().unwrap_or("nothing that is recorded"), "restored an orb from the store");
         let lost = match &v.lost {
@@ -264,8 +264,7 @@ impl Core {
         let new = row.is_none();
         let recorded = was.location.clone();
         let mut orb = row.unwrap_or(was);
-        if let Some(why) = super::moves::not_ours(&orb).filter(|_| orb.location.stored().is_none())
-        {
+        if let Some(why) = super::hosts::not_ours(&orb) {
             return no(why);
         }
         let f = &r.found;
@@ -337,7 +336,7 @@ impl Core {
                 return no(format!("{} does not run such orbs", name(&to)));
             }
         }
-        Ok(Ok(Vetted { orb, new, lost }))
+        Ok(Ok(Vetted { orb, lost }))
     }
 
     /// Why an agent may still have the orb. `had`: those that did. `elsewhere`: so may any other.
@@ -437,43 +436,17 @@ impl Core {
 fn record(
     c: &mut Connection,
     orb: &OrbRecord,
-    new: bool,
     v: &OrbVersion,
     memory: bool,
-) -> Result<()> {
-    let (tx, now) = (
-        c.transaction_with_behavior(TransactionBehavior::Immediate)?,
-        orb.observation.observed_at_unix_ms,
-    );
-    // One that the thread had since then and that is deleted, as when a new one replaces it.
-    let i = &orb.identity;
-    let other = store::get_orb_by_identity(&tx, i.amp_endpoint.as_str(), i.amp_orb_id.as_str())?;
-    if let Some(o) = other.filter(|o| o.id != orb.id) {
-        if store::has_disk(&o) || store::open_command(&tx, o.id)?.is_some() {
-            bail!("the thread has another orb, {}", o.id);
-        }
-        store::retire_orb(&tx, o.id)?;
+) -> Result<std::result::Result<(), String>> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Err(why) = store::adopt(&tx, orb, orb.observation.observed_at_unix_ms)? {
+        return Ok(Err(why));
     }
-    if store::open_command(&tx, orb.id)?.is_some() {
-        bail!("orb {} has an open command", orb.id);
-    }
-    if new {
-        store::insert_found_orb(&tx, orb, now)?;
-    }
-    let id = orb.id.to_string();
-    tx.execute(
-        "UPDATE orbs SET last_issued_generation = ?2, retired_ms = NULL WHERE id = ?1",
-        params![id, orb.last_issued_generation as i64],
-    )?;
-    tx.execute("DELETE FROM delete_tombstones WHERE orb_id = ?1", [&id])?;
-    store::reserve_stopped(&tx, orb)?;
-    store::relocate(&tx, orb.id, &orb.location)?;
-    let (state, generation) = (&orb.observation.state, orb.observation.generation);
-    store::observe(&tx, orb.id, state, generation, now)?;
     backup::not_used(&tx, orb.id, v)?;
     if !memory {
         backup::forget_memory(&tx, orb.id, v)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(Ok(()))
 }

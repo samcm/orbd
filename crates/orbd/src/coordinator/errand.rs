@@ -11,7 +11,7 @@
 //! orb on the agent it goes to.
 
 use super::core::{Core, Refusal, gib, state_label};
-use super::moves::{MoveReply, name, not_ours, other_pool};
+use super::hosts::{OrbReply, name, not_ours, other_pool};
 use super::store;
 use super::types::*;
 use crate::backend::MoveHost;
@@ -44,7 +44,7 @@ pub(super) struct Errand {
     told: Option<Instant>,
     /// What goes before the answer.
     prefix: String,
-    reply: Option<MoveReply>,
+    reply: Option<OrbReply>,
 }
 
 type Row = (OrbId, String, bool, bool, bool, bool, bool, u64);
@@ -148,7 +148,7 @@ impl Core {
         to: AgentId,
         lose_processes: bool,
         change_pool: bool,
-        reply: MoveReply,
+        reply: OrbReply,
     ) -> Result<()> {
         let to = Location::Fleet {
             backend_id: orb.location.backend_id().clone(),
@@ -177,7 +177,7 @@ impl Core {
         to: AgentId,
         change_pool: bool,
         done: String,
-        reply: MoveReply,
+        reply: OrbReply,
     ) -> Result<()> {
         let to = Location::Fleet {
             backend_id: orb.location.backend_id().clone(),
@@ -199,7 +199,7 @@ impl Core {
         to: Location,
         [ran, lose_processes, change_pool]: [bool; 3],
         prefix: String,
-        reply: MoveReply,
+        reply: OrbReply,
     ) -> Result<()> {
         let e = Errand {
             from: name(&orb.location),
@@ -278,12 +278,15 @@ impl Core {
         if let Some(e) = self.errands.get(&orb.id) {
             return no(format!("{amp} is already on its way to {}", name(&e.to)));
         }
-        if let Some(why) = self.strays.get(&orb.id).and_then(|s| s.problem.as_ref()) {
-            return no(format!("it is not certain where {amp} is: {why}"));
-        }
         let stored = orb.location.stored();
-        if let Some(why) = not_ours(orb).filter(|_| stored.is_none()) {
+        if let Some(why) = not_ours(orb) {
             return no(why);
+        }
+        if !self.backups.as_ref().is_some_and(|b| b.is_configured()) {
+            return no(format!(
+                "{amp} stays where it is: orbs move only through the store, and this coordinator \
+                 has none. `backup:` in its configuration sets one (README, \"Moving orbs\")"
+            ));
         }
         if !runs(orb) && !at_rest(orb) {
             let state = state_label(&orb.observation.state);
@@ -628,6 +631,16 @@ impl Core {
         for id in ids {
             self.go_on(id).await?;
         }
+        let views = self.errands.iter().map(|(id, e)| {
+            let v = pb::OrbMove {
+                phase: e.phase.into(),
+                from: e.from.clone(),
+                to: name(&e.to),
+                began_unix_ms: e.began_ms,
+            };
+            (*id, v)
+        });
+        *self.move_views.lock().unwrap_or_else(|e| e.into_inner()) = views.collect();
         Ok(())
     }
 
@@ -696,15 +709,5 @@ impl Core {
         let why = format!("{} does not wake it: {}", name(&e.to), r.message);
         self.end_errand(orb, Err(why)).await?;
         Ok(true)
-    }
-
-    /// The errands, as operators see moves.
-    pub(super) fn errand_views(&self, out: &mut HashMap<OrbId, pb::OrbMove>) {
-        for (id, e) in &self.errands {
-            let v = out.entry(*id).or_default();
-            v.phase = e.phase.into();
-            (v.from, v.to) = (e.from.clone(), name(&e.to));
-            v.began_unix_ms = e.began_ms;
-        }
     }
 }

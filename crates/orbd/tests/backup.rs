@@ -1135,12 +1135,12 @@ fn a_private_ca() {
     has_it(&c, B, &was);
 }
 
-/// The store has a limit of its own, whatever that of moves is.
+/// The limit of what is sent to the store holds.
 #[test]
 fn limits() {
     let store = Store::new("");
     let mut c = asleep_with(&store, &[A], 40, "  upload_mbit: 80\n");
-    c.start_agent_with(B, "", &[("ORBD_MOVE_MIB_S", "1")]);
+    c.start_agent(B, "");
     c.wait_connected(2);
     wait_backup(&c);
     let mut secs = None;
@@ -1259,7 +1259,12 @@ fn an_old_database_and_a_moved_orb() {
     let r = restore(&c, &["--lose-changes"]);
     c.signal_agent(C, "CONT");
     refused(&r, C);
-    assert!(!has_orb(&c, B, c.orb_id("amp-1")));
+    let id = c.orb_id("amp-1");
+    assert!(!has_orb(&c, B, id));
+    // Once that one is back, the store's word that it is there is enough.
+    wait_until(LONG, "the orb to be found", || info(&c)["agent_id"] == C);
+    use_it(&c, 2);
+    assert!(!has_orb(&c, B, id));
 }
 
 /// What rots in the store is found by reading it, and what is missing without; either is
@@ -2187,7 +2192,7 @@ fn a_move_goes_through_the_store() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    wait_until(LONG, "it to be on its way", || info(&c)["moving_to"] == A);
+    wait_until(LONG, "it to be on its way", || info(&c)["move"]["to"] == A);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn on the way");
     let out = mover.wait_with_output().unwrap();
