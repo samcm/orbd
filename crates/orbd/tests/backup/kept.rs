@@ -63,6 +63,47 @@ fn a_host_with_the_last_whole_copy() {
     assert_eq!(info(&c)["agent_id"], B);
 }
 
+/// A check reads the memory too, and says which of the two is damaged.
+#[test]
+fn damaged_memory_is_told_from_a_damaged_disk() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A, B], 6, "  keep_copy_secs: 0\n");
+    let id = c.orb_id("amp-1");
+    wait_until(LONG, "no copy to be left", || {
+        info(&c)["stored"] == true && !has_orb(&c, A, id)
+    });
+    restart(&mut c, "", 2);
+    let check = |json: &[&str]| c.admin(&[&["orb", "check-backup", "--all"], json].concat());
+    let whole = check(&[]);
+    assert_ok(&whole, "check");
+    let rot = |name: &str| {
+        store.fake.as_ref().unwrap().with(|s| {
+            let mut d = s.objects[name].to_vec();
+            let at = d.len() / 2;
+            d[at] ^= 1;
+            s.objects.insert(name.into(), d.into());
+        })
+    };
+    let (disk, memory) = (a_pack(&store, &c, "disk"), a_pack(&store, &c, "memory"));
+    rot(&memory);
+    for _ in 0..2 {
+        let j = check(&[]);
+        assert_eq!(j.code, 6, "{}", j.stdout);
+        assert!(
+            j.stdout.contains("its memory is damaged: 1 objects"),
+            "{}",
+            j.stdout
+        );
+    }
+    rot(&disk);
+    let j = check(&["--json"]);
+    assert_eq!(j.code, 6, "{}", j.stdout);
+    let r: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+    let r = &r["checked"][0];
+    assert_eq!(r["damaged"], serde_json::json!([disk]));
+    assert_eq!(r["damaged_memory"], serde_json::json!([memory]));
+}
+
 /// By force it goes, and what may be lost is said.
 #[test]
 fn a_host_with_the_last_whole_copy_by_force() {

@@ -1131,6 +1131,7 @@ message CheckBackupResponse {
   string amp_orb_id = 1;
   string agent_id = 2;
   // The names of objects that are missing or damaged; none: all of it is as it was stored.
+  // Those of the orb's memory have "memory: " before them.
   repeated string damaged = 3;
   uint64 bytes = 4;
 }

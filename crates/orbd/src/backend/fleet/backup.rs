@@ -1801,13 +1801,8 @@ impl Backups {
         });
         // Without all of it, the orb boots from its disk.
         let memory = if bad.await? { None } else { memory };
-        let key = match memory {
-            Some((task, sealed)) => {
-                let plain = crypto::open_record(self.master()?, &task, &sealed)?;
-                Some(serde_json::from_slice::<Memory>(&plain)?.key)
-            }
-            None => None,
-        };
+        let key = memory.map(|(task, sealed)| self.open_memory(&task, &sealed));
+        let key = key.transpose()?;
         Ok(Stored {
             memory: record.memory.clone().filter(|_| key.is_some()),
             key,
@@ -1817,6 +1812,25 @@ impl Backups {
     }
 
     /// Which of these objects are not in the store, or have another size.
+    fn open_memory(&self, task: &str, sealed: &[u8]) -> Result<crypto::Key> {
+        let plain = crypto::open_record(self.master()?, task, sealed)?;
+        Ok(serde_json::from_slice::<Memory>(&plain)?.key)
+    }
+
+    /// The key of the memory that belongs to the record `name`, while it is of use.
+    async fn memory_key(&self, db: &Db, name: &str) -> Result<Option<crypto::Key>> {
+        let name = name.to_owned();
+        let found: Option<(String, Vec<u8>)> = db
+            .call(move |c| {
+                let sql = "SELECT task, sealed FROM memories WHERE backup = ?1";
+                let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+                Ok(c.query_row(sql, [name], get).optional()?)
+            })
+            .await?;
+        let key = found.map(|(task, sealed)| self.open_memory(&task, &sealed));
+        key.transpose()
+    }
+
     async fn missing(&self, scope: &str, d: &StoredDisk) -> Result<Vec<String>> {
         self.absent(scope, &d.manifest, &d.packs).await
     }

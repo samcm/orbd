@@ -2,14 +2,15 @@
 //!
 //! An agent does it, as no content passes through the coordinator: it reads every object the
 //! backup needs and checks each chunk as a restore would. It gets the orb's key for that, so
-//! it is the orb's own agent if that is there, unless an operator names another.
+//! it is the orb's own agent if that is there, unless an operator names another. The memory is
+//! read like a disk, with its own key, as long as that is kept: without it, the orb boots.
 //!
 //! What a check, a restore or a new backup finds missing or damaged is remembered: the
 //! backups that need it are not current any more, so the orb is backed up again, and nothing
 //! is built on it.
 
 use super::super::Inner;
-use super::{Backups, object};
+use super::{Backups, object, objects};
 use crate::coordinator::db::Db;
 use crate::model::*;
 use anyhow::Result;
@@ -42,7 +43,9 @@ impl Check {
 pub struct Checked {
     pub amp_orb_id: String,
     pub agent: AgentId,
+    /// Of its disk, and of its memory.
     pub damaged: Vec<String>,
+    pub damaged_memory: Vec<String>,
     pub bytes: u64,
 }
 
@@ -186,12 +189,10 @@ impl Inner {
             return Err(Status::not_found("the orb has no backup"));
         };
         let r = b.open_record(&row.name, &sealed).map_err(failed)?;
-        let mut out = Checked {
-            amp_orb_id: row.amp_orb_id,
-            agent: own.clone(),
-            damaged: b.lacks(&self.db, &row.name, &r).await.map_err(failed)?,
-            bytes: 0,
-        };
+        let mut damaged = b.lacks(&self.db, &row.name, &r).await.map_err(failed)?;
+        let key = b.memory_key(&self.db, &row.name).await.map_err(failed)?;
+        let memory = r.memory.as_ref().zip(key);
+        let (mut agent, disk) = (own.clone(), &r.disk().manifest);
         let agents = match on {
             Some(on) => vec![on],
             None => self.readers(&own),
@@ -199,11 +200,25 @@ impl Inner {
         let mut report = Err(Status::unavailable(
             "no agent is connected that can use the store",
         ));
-        for agent in agents {
-            report = self
-                .read_back(b, &agent, &r.scope, &r.key, &r.disk().manifest)
-                .await;
-            out.agent = agent;
+        for a in agents {
+            report = self.read_back(b, &a, &r.scope, &r.key, disk).await;
+            if let (Ok(d), Some((m, key))) = (&mut report, &memory)
+                && d.error.is_empty()
+            {
+                // At once, for whoever is about to delete a copy.
+                b.mark_bad(&self.db, orb, d.damaged.clone())
+                    .await
+                    .map_err(failed)?;
+                match self.read_back(b, &a, &r.scope, key, &m.manifest).await {
+                    Ok(m) => {
+                        d.bytes += m.bytes;
+                        d.damaged.extend(m.damaged);
+                        d.error = m.error;
+                    }
+                    Err(e) => d.error = e.message().to_owned(),
+                }
+            }
+            agent = a;
             // What it found counts, also if it could not read the rest.
             if report
                 .as_ref()
@@ -213,20 +228,18 @@ impl Inner {
             }
         }
         let report = report?;
-        let agent = &out.agent;
-        out.bytes = report.bytes;
-        out.damaged.extend(report.damaged);
-        out.damaged.retain(|n| object(n, &r.scope).is_some());
-        out.damaged.sort();
-        out.damaged.dedup();
-        b.mark_bad(&self.db, orb, out.damaged.clone())
+        damaged.extend(report.damaged);
+        damaged.retain(|n| object(n, &r.scope).is_some());
+        damaged.sort();
+        damaged.dedup();
+        b.mark_bad(&self.db, orb, damaged.clone())
             .await
             .map_err(failed)?;
         // Damage that was found counts, also if the rest was not read.
-        if !report.error.is_empty() && out.damaged.is_empty() {
+        if !report.error.is_empty() && damaged.is_empty() {
             return Err(Status::unavailable(format!("{agent}: {}", report.error)));
         }
-        if out.damaged.is_empty() {
+        if damaged.is_empty() {
             let (name, now) = (row.name, unix_ms_now() as i64);
             self.db
                 .call(move |c| {
@@ -236,7 +249,20 @@ impl Inner {
                 .await
                 .map_err(failed)?;
         }
-        Ok(out)
+        let of_memory: HashSet<String> = match &r.memory {
+            Some(m) => objects(&r.scope, &m.manifest, &m.packs)
+                .map(|(n, _)| n)
+                .collect(),
+            None => HashSet::new(),
+        };
+        let (damaged_memory, damaged) = damaged.into_iter().partition(|n| of_memory.contains(n));
+        Ok(Checked {
+            amp_orb_id: row.amp_orb_id,
+            agent,
+            damaged,
+            damaged_memory,
+            bytes: report.bytes,
+        })
     }
 
     /// Has `agent` read all of `manifest`, and waits for what it says.

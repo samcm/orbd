@@ -122,10 +122,15 @@ fn damage_that_is_found_as_a_copy_goes() {
     keep_no_copies(&c);
     restart(&mut c, AGAIN, 1);
     std::thread::sleep(Duration::from_secs(4));
-    let j = c.admin(&["orb", "check-backup", "--all"]);
-    assert_eq!(j.code, 6, "{}", said(&j));
+    let check = c.admin_bg(&["orb", "check-backup", "--all"]);
+    wait_until(LONG, "the damage to its disk to be known", || {
+        let status = c.admin(&["status"]).stdout;
+        status.contains("missing something in the store")
+    });
     assert!(has_orb(&c, A, id), "not yet");
     s.with(|s| s.hold = None);
+    let j = check.join().unwrap();
+    assert_eq!(j.code, 6, "{}", said(&j));
     std::thread::sleep(NAP);
     assert!(has_orb(&c, A, id), "the whole copy");
     s.with(|s| s.fail_data = false);
