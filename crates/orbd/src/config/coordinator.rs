@@ -189,7 +189,8 @@ const NO_PREFER: &str = "prefer is gone: remove it. New orbs go to the agents of
     type's pool, then to Boat if `boat:` is in that pool, as with `[local, boat]`; both are in \
     the pool `default` unless they name one. For `[boat]`, give those orb types and `boat:` a \
     `pool` that no agent is in; for `[local]`, remove `boat:`, or give it a `pool` that no orb \
-    type has while orbs live there. `[boat, local]` has no equivalent";
+    type has while orbs live there. `[boat, local]` has no equivalent, nor has `[boat]` with \
+    `wake:`, which allows no orb type a pool";
 
 /// v2: one orb type: what an orb gets, not where it runs.
 #[derive(Debug, Deserialize)]
@@ -746,6 +747,16 @@ impl CoordinatorConfig {
         }
         if let Some(b) = &self.boat {
             check_pool(&b.pool, "boat")?;
+            let on_boat = |o: &&OfferingConfig| o.runtime == OfferingRuntime::Boat;
+            for o in self.offerings.iter().filter(on_boat) {
+                if let Some(p) = o.pool.as_ref().filter(|p| **p != b.pool) {
+                    return inv(format!(
+                        "offering {} runs on Boat but is in pool {p}, and Boat in pool {}: no \
+                         orb could start. Remove its `pool`, or write `pool: {p}` under `boat:`",
+                        o.id, b.pool
+                    ));
+                }
+            }
             if b.capacity.vcpus == 0 || b.capacity.memory_mib == 0 {
                 return inv("boat.capacity must be non-zero".into());
             }
@@ -1112,6 +1123,27 @@ mod tests {
             let e = load_str(&format!("{V2}prefer: {prefer}\n")).unwrap_err();
             assert!(e.contains("prefer is gone") && e.contains("`pool`"), "{e}");
         }
+    }
+
+    /// A v1 offering on Boat that names another pool than Boat's could start no orb.
+    #[test]
+    fn a_boat_offering_is_in_the_pool_of_boat() {
+        let load = |of_boat: &str, of_offering: &str| {
+            load_str(&format!(
+                "public_url: https://c.example:7443\nboat: {{ api_key_file: /t/boat, capacity: {{ vcpus: 8, memory_mib: 16384 }}{of_boat} }}\n\
+                 offerings:\n  - id: b\n    runtime: boat\n{of_offering}    \
+                 resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n"
+            ))
+        };
+        assert!(load("", "").is_ok());
+        assert!(load("", "    pool: default\n").is_ok());
+        assert!(load(", pool: spot", "    pool: spot\n").is_ok());
+        let e = load("", "    pool: spot\n").unwrap_err();
+        assert!(
+            e.contains("offering b runs on Boat but is in pool spot"),
+            "{e}"
+        );
+        assert!(e.contains("write `pool: spot` under `boat:`"), "{e}");
     }
 
     /// One wake command cannot tell which pool's hosts are needed.

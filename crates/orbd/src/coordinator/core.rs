@@ -921,8 +921,9 @@ impl Core {
         if let Some(o) = &orb
             && matches!(head.action, ReqAction::Delete)
             && head.fingerprint == Some(store::by_operator_giving_up(o.id))
-            && let Some(what) = self.give_up_off_agents(o, tomb).await?
+            && let Some(why) = self.unusable(&o.location)
         {
+            let what = self.forget(o, &why).await?;
             return self.finish_plain(head, Status::Succeeded, &what).await;
         }
 
@@ -1245,24 +1246,51 @@ impl Core {
         Ok(Ok((p, offering)))
     }
 
-    /// An operator gives up an orb off the agents that cannot be deleted there: its backend is
-    /// not configured any more, or did not do an earlier delete (`tried`). Says what became
-    /// of it.
-    async fn give_up_off_agents(&self, orb: &OrbRecord, tried: bool) -> Result<Option<String>> {
-        let Location::External { backend_id, .. } = &orb.location else {
-            return Ok(None);
+    /// Why nothing can be asked of the backend that `location` names, off the agents, until the
+    /// coordinator starts again: it is not configured, or could not be started.
+    fn unusable(&self, location: &Location) -> Option<String> {
+        let Location::External { backend_id, .. } = location else {
+            return None;
         };
-        if !tried && self.backends.contains_key(backend_id) {
-            return Ok(None);
+        match self.backends.get(backend_id) {
+            None => Some(super::not_configured(backend_id)),
+            Some(b) => (b.broken()).map(|why| format!("{backend_id} is not started: {why}")),
         }
-        let id = orb.id;
-        tracing::warn!(orb = %id, backend = %backend_id, "an operator gives up an orb that cannot be deleted where it is");
+    }
+
+    /// An operator gives up an orb off the agents, which could not be deleted there (`why`).
+    /// Says what became of it.
+    async fn forget(&self, orb: &OrbRecord, why: &str) -> Result<String> {
+        let (id, at) = (orb.id, orb.location.backend_id());
+        tracing::warn!(orb = %id, backend = %at, why, "an operator gives up an orb that cannot be deleted where it is");
         self.db
             .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
             .await?;
-        Ok(Some(format!(
-            "delete: forgotten here; what {backend_id} still has of the orb is yours to delete there"
-        )))
+        Ok(format!(
+            "delete: forgotten here, not deleted on {at} ({why}). The thread has lost the orb's \
+             files: its next message starts an empty orb. What {at} has of the orb may still run \
+             and cost money: delete it there, its name is {}",
+            orb.identity.amp_orb_id
+        ))
+    }
+
+    /// Ends the open command of an orb that is given up, if nothing can say what became of it.
+    async fn close_unusable(&mut self, orb: &OrbRecord) -> Result<()> {
+        let Some(why) = self.unusable(&orb.location) else {
+            return Ok(());
+        };
+        let id = orb.id;
+        let Some(cmd) = self.db.call(move |c| store::open_command(c, id)).await? else {
+            return Ok(());
+        };
+        let key = CommandKey {
+            operation_id: cmd.operation_id,
+            orb_id: id,
+            generation: cmd.generation,
+        };
+        let r = refuse(FailureCode::BackendUnavailable, why);
+        let outcome = synthetic_outcome(orb.observation.state.clone(), r);
+        self.complete(key, outcome, false).await
     }
 
     /// The type that `old`, which never started, gets if it is placed anew for `head`.
@@ -2404,8 +2432,19 @@ impl Core {
                     cmd,
                     orb,
                     finished,
-                    results,
+                    mut results,
                 } = *done;
+                // Tried once more, and it failed: now it is given up.
+                if let Err(f) = &outcome.result
+                    && cmd.action == Action::Delete
+                    && matches!(orb.location, Location::External { .. })
+                    && cmd.fingerprint == Some(store::by_operator_giving_up(orb.id))
+                {
+                    let what = self.forget(&orb, &f.message).await?;
+                    for r in &mut results {
+                        *r = StoredResult::plain(Status::Succeeded, &what);
+                    }
+                }
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
@@ -2820,6 +2859,9 @@ impl Core {
             OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
             _ => store::by_operator(orb.id),
         };
+        if matches!(job, OperatorJob::Delete { give_up: true, .. }) {
+            self.close_unusable(&orb).await?;
+        }
         self.queue_job(&orb, action, by, now, Some(tx)).await
     }
 

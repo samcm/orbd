@@ -1494,19 +1494,99 @@ fn an_orb_on_a_removed_boat_can_be_given_up() {
     let mut c = cloud(&url);
     c.start_coordinator("");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    let force = ["orb", "delete", "--force", "--give-up", "amp-1"];
-
     let path = c.root().join("coordinator.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap();
     let from = yaml.find("boat:\n").unwrap();
     let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
     change_config(&mut c, &boat, "");
     assert!(problem(&status_of(&c), "backend_not_configured").is_some());
-    let given_up = c.admin(&force);
+    let given_up = c.admin(&GIVE_UP);
     assert_ok(&given_up, "give up");
-    assert!(given_up.stdout.contains("yours to delete there"));
+    for part in [
+        "forgotten here",
+        "lost the orb's files",
+        "cost money",
+        "name is amp-1",
+    ] {
+        assert!(
+            given_up.stdout.contains(part),
+            "{part}: {}",
+            given_up.stdout
+        );
+    }
     assert!(problem(&status_of(&c), "backend_not_configured").is_none());
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+const GIVE_UP: [&str; 5] = ["orb", "delete", "--force", "--give-up", "amp-1"];
+
+/// Boat did not do a delete, but would now: it is asked again before the orb is forgotten.
+#[test]
+fn giving_up_deletes_what_boat_can_delete() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    fake.lock().unwrap().down = true;
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    assert_ne!(c.dispatch("delete", "amp-1", &short).code, 0);
+    fake.lock().unwrap().down = false;
+    let deleted = c.admin(&GIVE_UP);
+    assert_ok(&deleted, "give up");
+    assert!(
+        deleted.stdout.contains("amp-1 deleted"),
+        "{}",
+        deleted.stdout
+    );
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+
+    // It refuses the key, and so the delete.
+    fake.lock().unwrap().key_revoked = true;
+    let forgotten = c.admin(&["orb", "delete", "--force", "--give-up", "amp-2"]);
+    assert_ok(&forgotten, "give up");
+    let said = "amp-2 forgotten";
+    assert!(forgotten.stdout.contains(said), "{}", forgotten.stdout);
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+    assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-2"));
+}
+
+/// Boat is configured, but its key is gone.
+#[test]
+fn an_orb_on_a_boat_that_is_not_started_can_be_given_up() {
+    let (_fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_coordinator();
+    std::fs::remove_file(c.root().join("boat-key")).unwrap();
+    c.start_coordinator("");
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-1"));
+}
+
+/// `boat:` goes while a spawn is under way, whose end nobody can tell any more.
+#[test]
+fn an_orb_with_an_unfinished_spawn_can_be_given_up() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().slow_create = Duration::from_secs(8);
+    let spawn = c.dispatch_bg("spawn", "amp-1", &[]);
+    wait_until(Duration::from_secs(20), "the create", || {
+        fake.lock().unwrap().creates() == 1
+    });
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let from = yaml.find("boat:\n").unwrap();
+    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
+    change_config(&mut c, &boat, "");
+    let began = std::time::Instant::now();
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    assert!(began.elapsed() < Duration::from_secs(20), "it waited");
+    assert!(!c.admin(&["orb", "list"]).stdout.contains("amp-1"));
+    drop(spawn);
 }
 
 /// An orb that never started follows its type out of Boat's pool, and in again.

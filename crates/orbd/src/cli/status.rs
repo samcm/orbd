@@ -1159,7 +1159,8 @@ fn not_configured(backend: &str, orbs: &[OrbJson]) -> Problem {
     .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
     .hint(format!(
         "put `{backend}:` back and restart the coordinator, until they are deleted; `orbd orb \
-         delete --force --give-up <id>` forgets one, and leaves what is there to you"
+         delete --force --give-up <id>` forgets one: its thread loses its files, and what \
+         is there is yours to delete"
     ))
 }
 

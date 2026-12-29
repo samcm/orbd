@@ -921,7 +921,12 @@ pub async fn delete(
         })
         .await
         .map_err(|s| job_error(&s, &format!("{orb} not deleted")))?;
-    done(orb, "deleted", r.into_inner().message, json)
+    let message = r.into_inner().message;
+    let what = match message.contains("forgotten here") {
+        true => "forgotten",
+        false => "deleted",
+    };
+    done(orb, what, message, json)
 }
 
 pub async fn pause(socket: &Path, orb: &str, json: bool) -> Result<String, CliError> {
