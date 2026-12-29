@@ -140,12 +140,12 @@ async fn a_disk_comes_back_and_only_changes_are_sent() {
     assert!(first.complete && first.packs.len() == p.packs && p.packs > 1);
     assert_eq!(first.used, 51 * CHUNK as u64);
     e.comes_back(&first.manifest).await;
-    let m = std::fs::metadata(e.p("back")).unwrap();
-    // On macOS the file took more than the chunks written to it: probably APFS allocates one that
-    // is written out of order more coarsely. Orbs there are not backed up.
-    let most = if cfg!(target_os = "macos") { 200 } else { 60 };
-    let took = m.blocks() * 512;
-    assert!(took < most * CHUNK as u64, "zeros stay holes: {took}");
+    // On Linux only: on a macOS runner the file took 13,111,296 bytes, all 200 chunks and the odd
+    // end rounded up to 4 KiB, so nothing stayed a hole there. Orbs on a Mac are not backed up.
+    if cfg!(target_os = "linux") {
+        let took = std::fs::metadata(e.p("back")).unwrap().blocks() * 512;
+        assert!(took < 60 * CHUNK as u64, "zeros stay holes: {took}");
+    }
     // The store is given nothing readable.
     e.s3.with(|s| {
         for o in s.objects.values() {
