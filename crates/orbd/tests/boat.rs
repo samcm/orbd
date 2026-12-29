@@ -101,18 +101,31 @@ impl Machine {
         }
     }
 
-    fn run(&self, script: &str) -> std::process::Output {
+    /// Runs the bootstrap script: exit code and output. It is written for Boat's Linux machine,
+    /// so elsewhere only what comes of it is put in place.
+    fn run(&self, script: &str) -> (Option<i32>, String) {
+        if !cfg!(target_os = "linux") {
+            let booted = self.path("run/orbd-booted");
+            let boot = ["new boot\n", "same boot\n"][usize::from(booted.exists())];
+            std::fs::write(booted, "").unwrap();
+            for unit in ["orbd-amp-bootstrap.service", HEADLESS] {
+                std::fs::write(self.path("units").join(unit), "").unwrap();
+            }
+            std::fs::copy(self.path("env"), self.path("creds")).unwrap();
+            return (Some(0), boot.into());
+        }
         let dir = self.0.path().display();
         let script = script
             .replace("/run/", &format!("{dir}/run/"))
             .replace("/etc/", &format!("{dir}/etc/"));
         let path = std::env::var("PATH").unwrap();
-        std::process::Command::new("bash")
+        let out = std::process::Command::new("bash")
             .args(["-c", &script])
             .env("PATH", format!("{dir}/bin:{path}"))
             .env("M", self.0.path())
             .output()
-            .unwrap()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
     }
 
     fn bootstrapped(&self) -> bool {
@@ -445,10 +458,7 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
             let starts = cmd.contains("amp orb bootstrap");
             let (code, stdout) = match starts {
                 false => (Some(0), "0.0.1 (fake)\n".into()),
-                true => {
-                    let out = sb.machine.run(&cmd);
-                    (out.status.code(), String::from_utf8(out.stdout).unwrap())
-                }
+                true => sb.machine.run(&cmd),
             };
             f.commands.push((id.to_string(), cmd));
             if starts && std::mem::take(&mut f.lose_next_bootstrap_response) {
@@ -820,6 +830,7 @@ fn new_orbs_avoid_boat_while_its_api_is_down() {
 /// Within minutes of a stop Boat gives the same machine back, its programs running: the
 /// bootstrap there is replaced, not joined by a second one, also when Boat's answer to its
 /// start is lost. It gets the new credentials.
+#[cfg(target_os = "linux")] // about the script itself
 #[test]
 fn a_quick_resume_leaves_one_bootstrap() {
     let (fake, url) = FakeBoat::start();
@@ -919,6 +930,7 @@ fn a_sandbox_that_failed_to_start_is_replaced() {
 }
 
 /// A new machine starts amp-headless late, with the credentials from before the stop.
+#[cfg(target_os = "linux")] // about the script itself
 #[test]
 fn a_wake_does_not_leave_old_credentials_running() {
     let (fake, url) = FakeBoat::start();
