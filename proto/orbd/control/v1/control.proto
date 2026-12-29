@@ -1095,6 +1095,8 @@ message OrbInfo {
   repeated string copies_on = 29;
   // And the agent that an operator sent it to: it wakes there, if that can take it.
   string sent_to = 30;
+  // It cannot be moved now: its agent does without the store or is away, or there is none.
+  bool cannot_move = 31;
 }
 
 message OrbBackup {

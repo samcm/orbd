@@ -36,6 +36,8 @@ pub struct OrbJson {
     pub copies_on: Vec<String>,
     /// And the agent that an operator sent it to: it wakes there, if that can take it.
     pub sent_to: Option<String>,
+    /// It cannot be moved now: its agent does without the store or is away, or there is none.
+    pub cannot_move: bool,
     /// When it went to rest in the state its last backup has; null if there is none.
     pub backup_unix_ms: Option<u64>,
     /// Whether it has not been used since then.
@@ -193,6 +195,7 @@ impl OrbJson {
             stored: o.stored,
             copies_on: o.copies_on.clone(),
             sent_to: some(&o.sent_to),
+            cannot_move: o.cannot_move,
             backup_unix_ms: o.backup.as_ref().map(|b| b.unix_ms),
             backup_current: o.backup.as_ref().map(|b| b.current),
             no_backup: some(&o.no_backup),
@@ -807,14 +810,23 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));
     }
-    if o.blocked_by_room() && o.agent_id.is_none() {
+    if o.blocked_by_room() && o.stored {
+        h.push(format!(
+            "it needs {}, which no agent that can take it has free: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --state running`)",
+            gib(o.memory_bytes)
+        ));
+    } else if o.blocked_by_room() && o.agent_id.is_none() {
         h.push(format!(
             "the orbs that run on {host} hold its `capacity` in the coordinator's configuration: raise that, or pause or delete idle ones there"
         ));
     } else if o.blocked_by_room() {
         h.push(format!(
-            "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
-            gib(o.memory_bytes)
+            "it needs {} on {host}, which is full. {} there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
+            gib(o.memory_bytes),
+            match o.cannot_move {
+                true => "Make room".into(),
+                false => format!("Move it to an agent with room (`orbd orb move {id} --to <agent>`), or make room"),
+            }
         ));
     }
     if o.blocked_by("insufficient_disk") {

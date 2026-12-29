@@ -913,9 +913,14 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(id)
                 .orbs(room.iter().map(|o| o.amp_orb_id.as_str()))
-                .hint(format!(
-                    "delete orbs there whose threads are gone, pause idle ones (`orbd orb list --agent {id} --state running`), or move some that are asleep to another agent (`orbd orb move <id> --to <agent>`)"
-                )),
+                .hint(match room.iter().all(|o| o.cannot_move) {
+                    true => format!(
+                        "delete orbs there whose threads are gone, or pause idle ones (`orbd orb list --agent {id} --state running`)"
+                    ),
+                    false => format!(
+                        "delete orbs there whose threads are gone, pause idle ones (`orbd orb list --agent {id} --state running`), or move some that are asleep to another agent (`orbd orb move <id> --to <agent>`)"
+                    ),
+                }),
             );
         }
         let disk: Vec<&OrbJson> = on
@@ -1639,6 +1644,13 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         .filter(|w| !w.takes_no_new_orbs.is_empty())
     {
         let id = &w.agent_id;
+        let there = |o: &&OrbJson| o.agent_id.as_ref() == Some(id) && !o.cannot_move;
+        let or_move = match orbs.iter().any(|o| there(&o)) {
+            true => format!(
+                ", or move asleep ones to another agent (`orbd orb list --agent {id} --state asleep`, `orbd orb move <id> --to <agent>`)"
+            ),
+            false => String::new(),
+        };
         problems.push(
             Problem::new(
                 Severity::Info,
@@ -1650,7 +1662,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )
             .agent(id)
             .hint(format!(
-                "delete orbs there that are not needed, or move asleep ones to another agent (`orbd orb list --agent {id} --state asleep`, `orbd orb move <id> --to <agent>`), or lower `wake_room_orbs`; a running orb that is paused may have its room kept in turn"
+                "delete orbs there that are not needed{or_move}, or lower `wake_room_orbs`; a running orb that is paused may have its room kept in turn"
             )),
         );
     }
@@ -1841,6 +1853,7 @@ mod tests {
             stored: false,
             copies_on: Vec::new(),
             sent_to: None,
+            cannot_move: false,
             backup_unix_ms: None,
             backup_current: None,
             no_backup: None,

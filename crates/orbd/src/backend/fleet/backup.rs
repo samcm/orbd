@@ -2921,6 +2921,11 @@ impl Handle {
         n.damaged.sort();
         (why, Some(n))
     }
+    /// Whether `orb` can go to another host now, by way of the store.
+    pub fn can_move(&self, orb: &OrbRecord) -> bool {
+        self.open().is_ok()
+            && (orb.location.stored().is_some() || obstacle(&self.0.lock(), orb).is_none())
+    }
     fn open(&self) -> Result<&Backups, Status> {
         let b = self
             .get()

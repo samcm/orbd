@@ -892,6 +892,7 @@ impl OrbsService {
                     .get(&orb.id)
                     .cloned(),
                 placed_anew: placed_anew.unwrap_or_default(),
+                cannot_move: !self.backups.can_move(orb),
             });
         }
         out
