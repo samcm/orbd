@@ -798,6 +798,7 @@ impl OrbsService {
             let (agent_id, backend_id) = match &orb.location {
                 Location::Fleet { agent_id, .. } => (agent_id.to_string(), String::new()),
                 Location::External { backend_id, .. } => (String::new(), backend_id.to_string()),
+                Location::Stored { .. } => Default::default(),
             };
             out.push(pb::OrbInfo {
                 amp_orb_id: orb.identity.amp_orb_id.to_string(),
@@ -1047,10 +1048,7 @@ impl OrbsService {
                 ));
             }
         };
-        let host = match &orb.location {
-            Location::Fleet { agent_id, .. } => agent_id.to_string(),
-            Location::External { backend_id, .. } => backend_id.to_string(),
-        };
+        let host = super::moves::name(&orb.location);
         match cands.into_iter().find(|c| c.location == orb.location) {
             None => Err(unavailable(format!("{host} is not a known host"))),
             Some(c) => match &c.availability {

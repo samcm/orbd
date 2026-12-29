@@ -60,7 +60,7 @@ impl Db {
 }
 
 /// Bump on any schema change; there is no upgrade path (greenfield).
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "CREATE TABLE meta (
             key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -95,23 +95,20 @@ const SCHEMA: &str = "CREATE TABLE meta (
             restore_json TEXT);
          CREATE TABLE project_snapshots (
             key TEXT PRIMARY KEY,
-            published_at_unix_ms INTEGER NOT NULL);";
-
-/// Added after version 2 without a new version: an older agent opens the database and
-/// does not see them. `state` is a [`MoveState`].
-const ADDED: &str = "CREATE TABLE IF NOT EXISTS moves (
+            published_at_unix_ms INTEGER NOT NULL);
+         CREATE TABLE moves (
             move_id TEXT PRIMARY KEY,
             orb_id TEXT NOT NULL,
             state TEXT NOT NULL,
             orb_json TEXT NOT NULL,
             part_json TEXT NOT NULL,
             at_unix_ms INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS moves_orb ON moves(orb_id);
-         CREATE TABLE IF NOT EXISTS copies (
+         CREATE INDEX moves_orb ON moves(orb_id);
+         CREATE TABLE copies (
             orb_id TEXT PRIMARY KEY,
             version TEXT NOT NULL,
             stamp TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS imported_orbs (
+         CREATE TABLE imported_orbs (
             orb_id TEXT PRIMARY KEY,
             orb_json TEXT NOT NULL,
             at_unix_ms INTEGER NOT NULL);";
@@ -131,7 +128,6 @@ fn init(conn: &mut Connection) -> anyhow::Result<()> {
         }
         v => anyhow::bail!(crate::other_schema(v, SCHEMA_VERSION)),
     }
-    conn.execute_batch(ADDED)?;
     Ok(())
 }
 

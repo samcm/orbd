@@ -80,7 +80,7 @@ mod tests {
                 c.query_row(tables, [], |r| r.get(0)).unwrap(),
             )
         };
-        for found in [1, 99] {
+        for found in [1, 2, 99] {
             version(Some(found));
             for (who, err) in [
                 (
@@ -97,7 +97,7 @@ mod tests {
                 let text = format!("{err:#}");
                 for says in [
                     path.to_str().unwrap(),
-                    &format!("has schema version {found}, this orbd uses 2"),
+                    &format!("has schema version {found}, this orbd uses 3"),
                     "Nothing was changed",
                     "Start the orbd build that wrote it, or update this one",
                     "keep the state directory",

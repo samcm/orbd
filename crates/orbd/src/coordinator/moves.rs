@@ -258,6 +258,7 @@ pub(super) fn name(l: &Location) -> String {
     match l {
         Location::Fleet { agent_id, .. } => agent_id.to_string(),
         Location::External { backend_id, .. } => backend_id.to_string(),
+        Location::Stored { .. } => "the store".into(),
     }
 }
 

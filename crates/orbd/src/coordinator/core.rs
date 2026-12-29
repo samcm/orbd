@@ -5,7 +5,7 @@
 
 use super::db::Db;
 use super::logs::{self, LogStore};
-use super::store::{self, Applied, CreatePlan, DeleteLeft};
+use super::store::{self, Applied, CreatePlan, DeleteLeft, End};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
 use crate::backend::{
@@ -1289,7 +1289,7 @@ impl Core {
             let r = refuse(FailureCode::Cancelled, "an operator dropped the orb");
             let gone = OrbState::known(StableOrbState::Deleted);
             let outcome = synthetic_outcome(gone, r);
-            self.complete(key, outcome, false).await?;
+            self.complete(key, outcome, End::Unanswered).await?;
         }
         self.db
             .call(move |c| store::drop_given_up(c, id, unix_ms_now()))
@@ -1394,6 +1394,7 @@ impl Core {
                 prev_generation: orb.last_issued_generation,
                 generation: orb.last_issued_generation + 1,
                 operation_id: OperationId::generate(),
+                to: None,
                 action: Action::Delete,
                 command_digest: String::new(),
                 fingerprint: None,
@@ -1419,7 +1420,7 @@ impl Core {
     fn on_fleet(&self, orb: Option<&OrbRecord>, offering: Option<&Offering>, spill: bool) -> bool {
         let fleet = |o: &Offering| o.backend_id.as_str() == FLEET_BACKEND;
         match (orb, offering) {
-            (Some(o), _) => matches!(o.location, Location::Fleet { .. }),
+            (Some(o), _) => !matches!(o.location, Location::External { .. }),
             (None, Some(o)) => {
                 fleet(o)
                     || spill
@@ -1531,6 +1532,7 @@ impl Core {
             prev_generation: 0,
             generation: 1,
             operation_id: op,
+            to: None,
             action: Action::Spawn,
             command_digest: String::new(),
             fingerprint: digest_fp,
@@ -2072,8 +2074,8 @@ impl Core {
             },
             orb: self.definition(&orb),
             orb_exists: store::has_disk(&orb),
-            version: None,
-            location: orb.location.clone(),
+            version: cmd.version.as_ref().map(|v| v.0.clone()),
+            location: cmd.location.clone(),
             secrets,
         };
         Ok(Some((delivery, cmd)))
@@ -2138,29 +2140,21 @@ impl Core {
         let backends = self.backends.clone();
         let tx = self.self_tx.clone();
         tokio::spawn(async move {
-            let Ok(Some((cmd, orb))) = db
-                .call(move |c| {
-                    let Some(cmd) = store::get_command(c, op)? else {
-                        return Ok(None);
-                    };
-                    Ok(store::get_orb(c, cmd.orb_id)?.map(|o| (cmd, o)))
-                })
-                .await
-            else {
+            let Ok(Some(cmd)) = db.call(move |c| store::get_command(c, op)).await else {
                 return;
             };
-            let Some(backend) = backends.get(orb.location.backend_id()) else {
+            let Some(backend) = backends.get(cmd.location.backend_id()) else {
                 return;
             };
             let key = CommandKey {
                 operation_id: op,
-                orb_id: orb.id,
+                orb_id: cmd.orb_id,
                 generation: cmd.generation,
             };
             let query = ReconcileQuery {
-                location: orb.location.clone(),
+                location: cmd.location,
                 operations: vec![key],
-                orbs: vec![orb.id],
+                orbs: vec![cmd.orb_id],
                 page_token: None,
             };
             match tokio::time::timeout(Duration::from_secs(10), backend.reconcile(query)).await {
@@ -2318,7 +2312,7 @@ impl Core {
                     .map(|o| o.observation.state)
                     .unwrap_or(OrbState::known(StableOrbState::Uncreated));
                 let outcome = synthetic_outcome(observed, failure);
-                self.complete(key, outcome, true).await?;
+                self.complete(key, outcome, End::Refused).await?;
             }
             BackendEvent::Progress {
                 key,
@@ -2344,7 +2338,7 @@ impl Core {
                 }
             }
             BackendEvent::Completed { key, outcome } => {
-                self.complete(key, outcome, true).await?;
+                self.complete(key, outcome, End::Told).await?;
             }
             BackendEvent::ReconcileNeeded { key } => self.start_reconcile(key.operation_id),
             BackendEvent::Removing { location, reply } => {
@@ -2360,7 +2354,7 @@ impl Core {
                 // started is placed anew on its next try.
                 let open = self.db.call(|c| store::open_commands(c)).await?;
                 for (cmd, orb) in open {
-                    if orb.location != location {
+                    if cmd.location != location {
                         continue;
                     }
                     let key = CommandKey {
@@ -2376,7 +2370,7 @@ impl Core {
                             "its host was removed; it never answered",
                         ),
                     );
-                    self.complete(key, outcome, false).await?;
+                    self.complete(key, outcome, End::Unanswered).await?;
                 }
                 self.moves_host_changed(&location).await?;
             }
@@ -2394,8 +2388,8 @@ impl Core {
                 }
                 if availability == Availability::Available {
                     let open = self.db.call(|c| store::open_commands(c)).await?;
-                    for (cmd, orb) in open {
-                        if orb.location == location {
+                    for (cmd, _) in open {
+                        if cmd.location == location {
                             self.submit_command(cmd.operation_id).await;
                         }
                     }
@@ -2457,21 +2451,18 @@ impl Core {
         }
     }
 
-    /// Applies a terminal outcome durably, then acknowledges and wakes the queue.
-    async fn complete(
-        &mut self,
-        key: CommandKey,
-        outcome: CommandOutcome,
-        ack: bool,
-    ) -> Result<()> {
+    /// Applies a terminal outcome durably, then acknowledges it to a host that waits for
+    /// that, and wakes the queue.
+    async fn complete(&mut self, key: CommandKey, outcome: CommandOutcome, end: End) -> Result<()> {
         let applied = self
             .db
             .call({
                 let outcome = outcome.clone();
-                move |c| store::apply_completion(c, key, &outcome, unix_ms_now())
+                move |c| store::apply_completion(c, key, &outcome, end, unix_ms_now())
             })
             .await?;
         crate::crash_point!("coordinator::result_committed");
+        let ack = end != End::Unanswered;
         let location = match applied {
             Applied::Unknown => {
                 tracing::warn!(operation = %key.operation_id, "completion for unknown command ignored");
@@ -2479,9 +2470,9 @@ impl Core {
             }
             Applied::AlreadyTerminal => self
                 .db
-                .call(move |c| store::get_orb(c, key.orb_id))
+                .call(move |c| store::get_command(c, key.operation_id))
                 .await?
-                .map(|o| o.location),
+                .map(|cmd| cmd.location),
             Applied::Done(done) => {
                 let store::Done {
                     cmd,
@@ -2500,7 +2491,7 @@ impl Core {
                     orb.identity.amp_orb_id.to_string(),
                 );
                 if ack {
-                    self.ack(&orb.location, key);
+                    self.ack(&cmd.location, key);
                 }
                 self.evaluate(&ep, &aid).await;
                 return Ok(());
@@ -2533,7 +2524,7 @@ impl Core {
             return Ok(());
         }
         match status {
-            OperationStatus::Completed(outcome) => self.complete(key, outcome, true).await?,
+            OperationStatus::Completed(outcome) => self.complete(key, outcome, End::Told).await?,
             OperationStatus::Running => {
                 let now = unix_ms_now();
                 self.db
@@ -2552,16 +2543,14 @@ impl Core {
                         "cancelled before the executor accepted it",
                     ),
                 );
-                self.complete(key, outcome, false).await?;
+                self.complete(key, outcome, End::Unanswered).await?;
             }
             OperationStatus::NotAccepted => {
                 // A delivery may still be in flight, so this alone is not terminal.
                 // Past the work deadline, cancel (writes the executor-side tombstone);
                 // the next reconcile then reports CancelledBeforeAccept.
                 if cmd.cancel_requested_ms.is_some() || unix_ms_now() >= cmd.work_deadline_ms {
-                    if let Some(orb) = self.db.call(move |c| store::get_orb(c, key.orb_id)).await? {
-                        self.send_cancel(op, key, orb.location);
-                    }
+                    self.send_cancel(op, key, cmd.location);
                 } else {
                     self.submit_command(op).await;
                 }
@@ -2601,7 +2590,7 @@ impl Core {
             .await?;
         let fleet_jobs = open
             .iter()
-            .any(|(_, orb)| matches!(orb.location, Location::Fleet { .. }));
+            .any(|(cmd, _)| matches!(cmd.location, Location::Fleet { .. }));
         for (cmd, orb) in &open {
             let op = cmd.operation_id;
             let key = CommandKey {
@@ -2623,7 +2612,7 @@ impl Core {
                             "deadline exceeded before submission",
                         ),
                     );
-                    self.complete(key, outcome, false).await?;
+                    self.complete(key, outcome, End::Unanswered).await?;
                     continue;
                 }
                 if cmd.cancel_requested_ms.is_none() {
@@ -2636,7 +2625,7 @@ impl Core {
                     .get(&op)
                     .is_none_or(|t| t.elapsed() >= CANCEL_EVERY)
                 {
-                    self.send_cancel(op, key, orb.location.clone());
+                    self.send_cancel(op, key, cmd.location.clone());
                 }
             } else if cmd.status == CmdStatus::Pending
                 && self

@@ -1,8 +1,8 @@
 //! Coordinator-internal records: requests, stored results, command rows.
 
 use crate::model::{
-    Action, CommandOutcome, FailureCode, InvocationId, JobBudget, OperationId, OrbId, OrbState,
-    ProcessDisposition, SnapshotDisposition, StableOrbState,
+    Action, CommandOutcome, FailureCode, InvocationId, JobBudget, Location, OperationId, OrbId,
+    OrbState, OrbVersion, ProcessDisposition, SnapshotDisposition, StableOrbState,
 };
 use orbd_proto::control::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -259,6 +259,10 @@ pub struct CmdRow {
     pub operation_id: OperationId,
     pub orb_id: OrbId,
     pub generation: u64,
+    /// Where it was sent: the orb may be elsewhere by now.
+    pub location: Location,
+    /// The version of the orb it starts from, if that was in the store.
+    pub version: Option<OrbVersion>,
     pub action: Action,
     pub command_digest: String,
     pub fingerprint: Option<String>,
@@ -393,6 +397,11 @@ mod tests {
             operation_id: OperationId::generate(),
             orb_id: OrbId::generate(),
             generation: 1,
+            location: Location::Fleet {
+                backend_id: crate::model::BackendId("fleet".into()),
+                agent_id: crate::model::AgentId("agent-a".into()),
+            },
+            version: None,
             action: Action::Pause {
                 publish_snapshot: publish.then(|| crate::model::ProjectSnapshotKey("k".into())),
                 keep_running: false,

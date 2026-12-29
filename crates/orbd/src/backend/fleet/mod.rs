@@ -93,7 +93,7 @@ const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
     match at {
         Location::Fleet { agent_id, .. } => registry::is_removed(c, agent_id.as_str()),
-        Location::External { .. } => Ok(false),
+        Location::External { .. } | Location::Stored { .. } => Ok(false),
     }
 }
 
