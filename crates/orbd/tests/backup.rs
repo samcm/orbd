@@ -3374,3 +3374,8 @@ fn a_sleep_held_in_ram_is_stored_later() {
     wait_backup(&c);
     assert!(paused.elapsed() > Duration::from_secs(7));
 }
+
+#[path = "backup/kept.rs"]
+mod kept;
+#[path = "backup/mixed.rs"]
+mod mixed;

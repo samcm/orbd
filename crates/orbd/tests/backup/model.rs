@@ -3,7 +3,7 @@
 //! orb wakes with that, though agents hardly keep copies.
 //!
 //! `ORBD_STORE_MODEL_SEEDS=100..200` runs others than the usual ones; a failure names its seed.
-//! Timing is not fixed, so a seed may need a few runs to fail again.
+//! With an even seed agent-c does without the store. Timing is not fixed, so a seed may need a few runs to fail again.
 use super::*;
 
 struct Random(u64);
@@ -60,15 +60,26 @@ const COORDINATOR_CRASHES: [&str; 14] = [
 /// Clears the store all the time, and asks it soon again after it did not show an orb.
 const OFTEN: &str = "coordinator::clear::times=return(1/2);coordinator::freeing::again=return(1)";
 
+fn begin_agent(c: &mut Cluster, mixed: bool, a: &str, points: &str) {
+    match mixed && a == "agent-c" {
+        true => c.start_agent_with(a, points, &OFF),
+        false => c.start_agent(a, points),
+    }
+}
+
 struct Orb {
     amp: &'static str,
     id: OrbId,
     /// What may be in it. More than one value only if it was being put to sleep as it was
     /// written: then either is right.
     may: Vec<u64>,
+    /// Whether it began on agent-c, which it cannot leave or get to if that is without the store.
+    on_c: Option<bool>,
 }
 
 struct World<'a> {
+    /// agent-c does without the store: in every other seed.
+    mixed: bool,
     c: Cluster,
     store: &'a Store,
     r: Random,
@@ -86,18 +97,20 @@ impl World<'_> {
         for _ in 0..8 {
             r.below(2);
         }
+        let mixed = seed.is_multiple_of(2);
         let mut c = Cluster::new(&AGENTS, 4);
         c.patient();
         let keep = r.of(&[0, 0, 4, 3600]);
         store.configure(&c, &format!("  keep_copy_secs: {keep}\n"));
         c.start_coordinator(OFTEN);
         for a in AGENTS {
-            c.start_agent(a, "");
+            begin_agent(&mut c, mixed, a, "");
         }
         c.wait_connected(3);
         begin(&c);
         store_open(&c);
         let mut w = World {
+            mixed,
             c,
             store,
             r,
@@ -117,6 +130,7 @@ impl World<'_> {
                 amp,
                 id,
                 may: vec![0],
+                on_c: None,
             });
             let i = w.orbs.len() - 1;
             w.write(i);
@@ -156,6 +170,11 @@ impl World<'_> {
             let log = || self.log.join("\n");
             assert!(on.len() < 2, "{after}: {amp} runs on {on:?}\n{}", log());
             let [on] = on[..] else { continue };
+            if self.mixed {
+                let c = on == "agent-c";
+                let was = *self.orbs[i].on_c.get_or_insert(c);
+                assert!(was == c, "{after}: {amp} runs on {on} now\n{}", log());
+            }
             let has = self.value(on, id);
             // It may just have been put to sleep, and its files gone.
             if self.running(id) != [on] {
@@ -201,7 +220,7 @@ impl World<'_> {
         for (i, a) in AGENTS.iter().enumerate() {
             if self.up[i] && !self.c.agent_runs(a) {
                 self.note(format!("{a} crashed"));
-                self.c.start_agent(a, "");
+                begin_agent(&mut self.c, self.mixed, a, "");
             }
         }
     }
@@ -296,7 +315,7 @@ impl World<'_> {
                 self.up[agent] = !self.up[agent];
                 if self.up[agent] {
                     let points = self.r.of(&CRASHES);
-                    self.c.start_agent(name, points);
+                    begin_agent(&mut self.c, self.mixed, name, points);
                     format!("start {name} with {points}")
                 } else {
                     format!("stop {name}")
@@ -359,7 +378,7 @@ impl World<'_> {
         self.c.start_coordinator(OFTEN);
         for a in AGENTS {
             self.c.kill_agent(a);
-            self.c.start_agent(a, "");
+            begin_agent(&mut self.c, self.mixed, a, "");
         }
         self.c.wait_connected(3);
         store_open(&self.c);

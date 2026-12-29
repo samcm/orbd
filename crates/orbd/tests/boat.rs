@@ -789,8 +789,32 @@ fn a_store_changes_nothing_for_boat_orbs() {
     assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "wake on Boat");
     assert_eq!(calls("/resume"), 1);
     assert_eq!(c.fake_orbs("agent-a").len(), 1);
-    assert_ok(&c.dispatch("delete", "amp-boat-1", &[]), "delete on Boat");
-    assert!(fake.lock().unwrap().sandboxes.is_empty());
+
+    // Given up: the thread's next orb is one of the agent's, and is stored like any other. The
+    // store hears nothing of the old one, not even when it is dropped.
+    fake.lock().unwrap().refuse_deletes = true;
+    let give_up = ["orb", "delete", "--force", "--give-up", "amp-boat-1"];
+    assert_ok(&c.admin(&give_up), "give up");
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "a new orb");
+    let id = c.orb_id("amp-boat-1");
+    let disk = orbd::runtime::fake::payload_file(&c.root().join("agents/agent-a/state"), id);
+    std::fs::write(disk, vec![9; 1 << 20]).unwrap();
+    assert_ok(&c.dispatch("pause", "amp-boat-1", &[]), "pause");
+    wait_until(Duration::from_secs(60), "the new orb stored", || {
+        orb("amp-boat-1")["stored"] == true
+    });
+    let listed = |c: &Cluster| problem(&status_of(c), "orb_given_up").is_some();
+    assert!(listed(&c));
+    let drop = ["orb", "delete", "--drop-given-up", "amp-boat-1"];
+    assert_ok(&c.admin(&drop), "drop");
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert!(!listed(&c));
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "wake on the agent");
+    assert_eq!(c.orb_id("amp-boat-1"), id);
+    assert!(store.names(&scope).is_empty());
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
 /// Agent "agent-a" and Boat, whose sizes `small` and `default` new orbs prefer; they spill
