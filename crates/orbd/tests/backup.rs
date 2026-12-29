@@ -877,6 +877,7 @@ fn a_deleted_orb() {
     wait_until(LONG, "that it is deleted, in the store", || {
         store.deleted(&c)
     });
+    wait_until(LONG, "agent-a's copy to go", || !has_orb(&c, A, id));
     c.kill_coordinator();
     let n = new_coordinator(&store, &c, &[B]);
     wait_until(LONG, "the backup in the list", || {
@@ -2225,6 +2226,8 @@ fn a_deleted_orb_that_came_back() {
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
     let id = c.orb_id("amp-1");
+    // Away, so it keeps its copy.
+    c.kill_agent(A);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     wait_until(LONG, "that it is deleted, in the store", || {
         store.deleted(&c)
@@ -2232,6 +2235,8 @@ fn a_deleted_orb_that_came_back() {
     assert_ok(&restore(&c, &["--deleted"]), "restore");
     assert!(store.place(&c)["at"]["store"].is_string());
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    // Before that, a copy elsewhere may be as good as what agent-b has.
+    used_on(&c, &store, B);
     new_state(&mut c, true);
     store_open(&c);
     rejoin(&mut c, A);
@@ -2926,9 +2931,12 @@ fn a_copy_goes_after_a_while() {
     let id = c.orb_id("amp-1");
     let gone = |c: &Cluster| {
         wait_until(LONG, "no copy to be left", || {
-            info(c)["stored"] == true && !has_orb(c, A, id) && !has_orb(c, B, id)
+            let i = info(c);
+            i["stored"] == true
+                && i["copies_on"] == serde_json::json!([])
+                && !has_orb(c, A, id)
+                && !has_orb(c, B, id)
         });
-        assert_eq!(info(c)["copies_on"], serde_json::json!([]));
     };
     gone(&c);
     store.check(&c);
@@ -3085,8 +3093,9 @@ fn files_go_for_what_the_store_has() {
 }
 
 /// Copies count as free space: a new orb that needs it gets it, if the store shows that it has all
-/// of theirs; else the orb is refused, and no copy goes.
+/// of theirs; else the orb is refused, and no copy goes. Needs util-linux's `fallocate`.
 #[test]
+#[cfg(target_os = "linux")]
 fn copies_make_room() {
     let store = Store::new("");
     let mut c = Cluster::new(&[A], 4);

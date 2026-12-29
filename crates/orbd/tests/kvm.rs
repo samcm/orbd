@@ -710,6 +710,23 @@ fn wait_progress(orb: &Path, after: (usize, usize)) -> ((u32, u64), u64) {
     }
 }
 
+/// Waits until the orb's counter goes on at `orb`, where the console said `old` before: in the
+/// same process, and from beyond `last`, which it reached on another host. What the console has
+/// from an earlier stay there does not count.
+#[cfg(target_os = "linux")]
+fn wait_goes_on(orb: &Path, old: &[(u32, u64)], (pid, last): (u32, u64)) {
+    let mut new = Vec::new();
+    wait_until(Duration::from_secs(90), "the counter to go on", || {
+        let all = samples(&console(orb)).0;
+        new = all.strip_prefix(old).unwrap_or(&all).to_vec();
+        new.len() >= 2
+    });
+    assert!(
+        new.iter().all(|(p, n)| *p == pid && *n > last) && new.windows(2).all(|w| w[1].1 > w[0].1),
+        "it did not go on as {pid} after {last}: {new:?}"
+    );
+}
+
 /// Starts the (stopped) agent once the coordinator has seen its last session end, so no
 /// job is sent to a session that is already dead.
 fn start_again(c: &mut Cluster, failpoints: &str) {
@@ -2072,7 +2089,6 @@ fn an_orb_wakes_on_another_host_through_the_store() {
 
     // The host is gone.
     c.kill_agent("agent-a");
-    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
     second.start(&mut c, "agent-b", "");
     c.wait_connected(1);
     let t = Instant::now();
@@ -2092,27 +2108,31 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     assert!(first > last, "it went on: {first} after {last}");
     assert_continuous(&on_b);
 
-    // Back again, as it runs. Its sleep there is held in RAM: it is written for the move.
-    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
+    // Back again, as it runs.
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
     c.start_agent("agent-a", "");
     c.wait_connected(2);
-    let (_, last) = *samples(&console(&on_b)).0.last().unwrap();
+    let seen = |orb: &Path| samples(&console(orb)).0;
+    let (before, last) = (seen(&on_a), *seen(&on_b).last().unwrap());
     let t = Instant::now();
     let r = c.admin(&["orb", "move", "amp-1", "--to", "agent-a"]);
     assert_ok(&r, "move while it runs");
     eprintln!("moved running in {:?}: {}", t.elapsed(), r.stdout);
     assert!(r.stdout.contains("agent-a, and runs"), "{}", r.stdout);
-    let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
+    wait_goes_on(&on_a, &before, last);
+
+    // Its sleep there is held in RAM. For a move it is written, and not only after the hold.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause there");
+    let (before, last) = (seen(&on_b), *seen(&on_a).last().unwrap());
+    let t = Instant::now();
+    let r = c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+    assert_ok(&r, "move while it is held in RAM");
+    eprintln!("moved from RAM in {:?}: {}", t.elapsed(), r.stdout);
+    let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
     let for_it = |l: &str| l.contains("a sleep held in RAM") && l.contains("reason=\"store\"");
     assert!(log.lines().any(for_it), "{log}");
-    wait_progress(&on_a, (0, 0));
-    let (pid, first) = *samples(&console(&on_a)).0.last().unwrap();
-    assert_eq!(pid, last_pid, "the same process");
-    assert!(first > last, "it went on: {first} after {last}");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause there");
-    wait_until(Duration::from_secs(180), "stored from there", || {
-        stored_on(&c, "agent-a")
-    });
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn after that");
+    wait_goes_on(&on_b, &before, last);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 

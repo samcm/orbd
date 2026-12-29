@@ -139,13 +139,16 @@ fn damage_that_is_found_as_a_copy_goes() {
 #[test]
 fn memory_stays_while_a_wake_is_open() {
     let store = Store::new("");
-    let mut c = asleep(&store, &[A, B], 6);
+    let c = Cluster::new(&[A, B], 4);
+    c.patient(); // the wake is sent before A is found to be silent
+    let mut c = asleep_in(c, &store, &[A, B], 6, "");
     stored_on(&c, A);
     restart(&mut c, TIMES, 2);
     assert_eq!(tasks(&store).len(), 2);
     c.signal_agent(A, "STOP");
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
     wait_until(LONG, "the wake", || info(&c)["agent_id"] == A);
+    wait_until(LONG, "A found silent", || c.connected_agents() == Some(1));
     std::thread::sleep(NAP);
     assert_eq!(tasks(&store).len(), 2);
     c.signal_agent(A, "CONT");
