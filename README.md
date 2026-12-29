@@ -646,7 +646,8 @@ and before you remove an agent: each says what it has as it connects.
   agent and run `sqlite3 agent.sqlite "UPDATE meta SET value = '0' WHERE key =
   'controller_epoch'"` in its state directory.
 - An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
-  after a backup of the coordinator are not known to it, and stay on their agents.
+  after a backup of the coordinator are not known to it, and stay on their agents: a message to
+  their thread fails and names the agent, and `orbd orb locate <orb> --on <agent>` takes one over.
 - *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`
   and `orbd orb list` show none) and delete copies. An older agent does not know which copies
   it set aside.
@@ -897,16 +898,28 @@ certificate must be from a CA that every host trusts, or from the one in `ca_fil
 get from the coordinator.
 
 Agents need no settings and never get the store's credentials: the coordinator signs each of
-their requests, for one object. One coordinator per bucket. At the start it checks that the
+their requests, for one object. At the start it checks that the
 store refuses an upload that is not what was signed for; if not, or if the store cannot be
 used otherwise, there are no backups and `orbd status` says why.
 
-**Keep a copy of the key file somewhere else.** It is made at the first start. Everything in
-the bucket is encrypted with it, and without it nothing there can be read.
+**First use.** An empty bucket may be a mistyped name, so orbd begins with one only when told
+to: `orbd orb backups --use-bucket`. The same goes for a bucket that has none of the backups
+made so far. A new coordinator, which knows no orb yet, creates none before it has read the bucket.
+
+**Keep a copy of the key file somewhere else.** It is made at the first use, which prints where
+it is. Everything in the bucket is encrypted with it, and without it nothing there can be read.
+
+**One coordinator per bucket.** The one that opened it last has it, and leaves a mark there. An
+older one stops writing within half a minute, and says so in `orbd status`; `--use-bucket` gives
+the bucket back to it. What this cannot prevent: in the seconds until the older one looks, it may
+still write a record, which never counts as newer than the new one's; two coordinators running on
+copies of one database pass for the same one; and two coordinators can each run their own copy of
+an orb. So make sure that the old one is off.
 
 **What is covered.** The disk of an orb that is asleep or stopped, soon after it went to
-rest; after the first time only what changed is sent. An orb that is used meanwhile wakes at
-once. Not covered:
+rest. Each backup reads all of the disk that is in use, at idle priority. It sends all of it
+the first time and after the orb came to another agent, and else only what changed. An orb that is
+used meanwhile wakes at once. Not covered:
 
 - running orbs, until they rest: what one did since its last backup is only on its host;
 - memory: a restored orb boots from its disk, without its processes;
@@ -914,12 +927,22 @@ once. Not covered:
 - an archived disk, until the orb was used again;
 - project snapshots, and orbd's own databases.
 
-`orbd status` names the orbs without a backup and why, `orbd orb list --json` has it for each.
+`orbd status` says how many orbs are stored as they are, wait or fail, and why; with `--check` it
+exits 6 if backups fail or the store does not answer. `orbd orb list` shows each orb's backup. Metrics:
+`orbd_backup_orbs{state}`, `orbd_backup_oldest_wait_seconds`, `orbd_backup_store_up`. A failed
+backup is tried again after 5 minutes, then more rarely, up to every 30; at once when the store or
+the agent is back.
+
+**Checking.** At its start and once a day the coordinator compares what the store lists with what
+the backups need. `orbd orb check-backup <orb>`, or `--all`, also reads everything back and
+checks it, on the orb's agent, and exits 6 if something is damaged. What is missing or damaged is stored
+again by the orb's next backup, at once if the orb is at rest. If the newest record of an orb cannot
+be read, a restore uses the one before, and says so.
 
 **Size.** This version deletes nothing from the store: not what later backups replaced, not
 deleted orbs. Each backup adds what changed on the disk, compressed, so a busy fleet can add
-terabytes a month. Watch the bucket. To start over, point `backup:` at an empty bucket (with
-the same key or another), and delete the old one once the new one has every orb.
+terabytes a month. Watch the bucket. Do not delete it, or anything in it: it may have the only
+copy of an orb whose host is gone.
 
 **Restoring an orb** whose host is lost:
 
@@ -930,17 +953,31 @@ the same key or another), and delete the old one once the new one has every orb.
    refused and says from when both are; `--lose-changes` restores it all the same. `--deleted`
    brings back an orb that was deleted.
 
-A restore is refused while any agent still has the orb, and while the orb's own agent is only
-disconnected, not removed.
+A restore is refused while any agent still has the orb, while the orb's own agent is only
+disconnected, not removed, and while an agent to which it went has not answered. `orbd status`
+names the orbs that were on a removed agent.
 
-**A new coordinator**, when the old one's state is lost too: set it up with the same `backup:`,
-put the key file in place before its first start, and connect the agents that are left (hosts that
-ran the old one's agents join anew). Leave `providers:` out until you have restored what you
-want: Amp's next message to a thread whose orb is not known starts a new, empty one, which you would
-have to delete first. `orbd orb backups` lists what can be restored. It does not
-know the old hosts, so `restore` wants `--old-host-off`: every host that could have the orb and
-is not connected is off. It wants `--lose-changes` too. The store says when an orb was used
-after its backup, but if it says nothing, that may only not have got there.
+**A lost coordinator**, its state and all. The orbs on hosts that still run stay there.
+
+1. Make sure that the old one is off.
+2. Set up the new one with the same config, and put the key file in place before its first
+   start. In a v2 config you may leave `provider:` out (in v1 `providers:`) until all is
+   back: then it takes no jobs from Amp.
+3. `orbd status`, until it no longer says that orbs are not backed up. `orbd orb backups` lists
+   what the store has.
+4. For each host that is left, `orbd join-token <agent>` with the name it had, and restart its agent
+   with that as `ORBD_JOIN`. It enrolls with the new coordinator and keeps its orbs.
+   Connect all of them: an orb without a backup is not known until its host is there.
+5. An orb whose last backup was made on the host that has it is taken over by itself, within
+   seconds. For any other, a message to its thread fails and says which agent has the orb;
+   `orbd orb locate <orb> --on <agent>` takes it over.
+6. Restore the orbs of hosts that are gone: `orbd orb restore <orb> --to <agent>
+   --old-host-off --lose-changes`. The first flag says that every host which could have the
+   orb and is not connected is off. The second is always needed here: the store says when an
+   orb was used after its backup, but if it says nothing, that may only not have got there.
+
+A thread that has an orb on some agent or in the store never gets a new one by itself.
+`orbd orb delete --force <orb>` lets it start over.
 
 ### Swapping an orb
 
