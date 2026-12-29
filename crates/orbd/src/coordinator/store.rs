@@ -183,9 +183,14 @@ pub fn insert_found_orb(c: &Connection, orb: &OrbRecord, now: u64) -> Result<()>
             now as i64,
         ],
     )?;
+    reserve_stopped(c, orb)
+}
+
+/// The place of an orb at rest, which holds nothing.
+pub fn reserve_stopped(c: &Connection, orb: &OrbRecord) -> Result<()> {
     let pool = super::moves::name(&orb.location);
     c.execute(
-        "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind)
+        "INSERT OR REPLACE INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind)
          VALUES (?1, ?2, ?3, 0, 0, 0, 'stopped')",
         params![orb.id.to_string(), orb.location.backend_id().as_str(), pool],
     )?;
@@ -1450,6 +1455,16 @@ pub fn last_active(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
     )
     .optional()?
     .flatten())
+}
+
+/// When the orb was first started after its command `generation`, if it was.
+pub fn used_since(c: &Connection, orb: OrbId, generation: u64) -> Result<Option<u64>> {
+    Ok(c.query_row(
+        "SELECT MIN(created_ms) FROM commands
+         WHERE orb_id = ?1 AND generation > ?2 AND json_extract(action_json, '$.kind') = 'spawn'",
+        params![orb.to_string(), generation as i64],
+        |r| u_opt(r, 0),
+    )?)
 }
 
 /// What each orb's running reservation holds (an orb admitted to start, or running).

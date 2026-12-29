@@ -1103,6 +1103,8 @@ message RestoreOrbRequest {
   bool lose_changes = 3;
   // Though the coordinator does not know the agent that had it, which could still run it.
   bool old_host_off = 4;
+  // Though the orb was deleted.
+  bool deleted = 5;
 }
 
 message ListBackupsRequest {}
@@ -1119,6 +1121,10 @@ message StoredOrb {
   uint64 used_bytes = 5;
   // This coordinator has the orb.
   bool known = 6;
+  // Since when it has been used after the backup, and when it was deleted, as far as is
+  // recorded; 0 if not.
+  uint64 used_since_unix_ms = 7;
+  uint64 deleted_unix_ms = 8;
 }
 
 message BackupStatus {
@@ -1127,6 +1133,8 @@ message BackupStatus {
   // The orb being backed up, by its Amp id, and since when.
   string orb = 2;
   uint64 since_unix_ms = 3;
+  // Records in the store that cannot be read, by name.
+  repeated string unreadable = 4;
 }
 
 message OrbMove {

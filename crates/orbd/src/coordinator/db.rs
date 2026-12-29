@@ -64,7 +64,11 @@ CREATE TABLE IF NOT EXISTS backups (
     generation INTEGER NOT NULL,
     rest_ms INTEGER NOT NULL,
     used_bytes INTEGER NOT NULL,
-    sealed BLOB NOT NULL
+    sealed BLOB NOT NULL,
+    -- Of a whole one: that the store says since when the orb was used after it, and when
+    -- the orb was deleted.
+    used_ms INTEGER,
+    deleted_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
 -- The backup under way, if any.

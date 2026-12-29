@@ -13,8 +13,9 @@
 //! * no other connected agent says that it has the orb.
 //!
 //! What the orb did after the backup is lost, and only if an operator says so
-//! (`--lose-changes`); so it is with a new coordinator, which does not know if there was
-//! anything.
+//! (`--lose-changes`). A new coordinator asks for that always: the store says when an orb was
+//! used after its backup, but not that it was not. A deleted orb comes back only if asked for
+//! as one (`--deleted`).
 //!
 //! Until the commit a failure leaves everything as it was. The target goes on through a
 //! lost session; a restore that a restart of the coordinator interrupts is given up.
@@ -22,7 +23,7 @@
 use super::core::Core;
 use super::moves::{self, Live, MoveReply, MoveRow, Phase, name};
 use super::store;
-use crate::backend::fleet::backup::Record;
+use crate::backend::fleet::backup::{Found, Record};
 use crate::model::*;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -37,12 +38,23 @@ pub(super) const STALLED: Duration = Duration::from_secs(30 * 60);
 /// have sent since the backup.
 const AHEAD: u64 = 1000;
 
+/// What an operator restores an orb in spite of.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Though {
+    pub lose_changes: bool,
+    pub old_host_off: bool,
+    pub deleted: bool,
+}
+
 /// A restore, as an operator asked for it.
 pub(super) struct Restore {
     pub record: Record,
+    used_ms: Option<u64>,
+    deleted_ms: Option<u64>,
     to: AgentId,
-    lose_changes: bool,
-    old_host_off: bool,
+    though: Though,
+    /// What it did after the backup, which is lost.
+    lost: Option<String>,
     /// The agents that have yet to say what they have of the orb.
     waiting: HashSet<Location>,
     /// The target would take it.
@@ -59,9 +71,14 @@ impl Restore {
                  older"
             }
         };
+        let lost = match &self.lost {
+            Some(l) => format!(". What it did after that is lost: {l}"),
+            None => ". It was not used after that".into(),
+        };
         format!(
-            "restored on {to}, as it was {} ago; it boots from its disk on its next wake{how}",
-            crate::cli::age(unix_ms_now().saturating_sub(r.rest_ms))
+            "restored on {to} from its backup, as it was {}{lost}. Its processes are gone: it \
+             boots from its disk on its next wake{how}",
+            when(r.rest_ms)
         )
     }
 }
@@ -72,6 +89,7 @@ struct Vetted {
     target: Location,
     /// There is no row of it.
     new: bool,
+    lost: Option<String>,
 }
 
 type Checked<T> = std::result::Result<T, GrpcStatus>;
@@ -80,24 +98,26 @@ fn no<T>(m: String) -> Result<Checked<T>> {
     Ok(Err(GrpcStatus::failed_precondition(m)))
 }
 
-fn ago(ms: u64) -> String {
-    format!("{} ago", crate::cli::age(unix_ms_now().saturating_sub(ms)))
+fn when(ms: u64) -> String {
+    let ago = crate::cli::age(unix_ms_now().saturating_sub(ms));
+    format!("{} ago ({})", ago, crate::cli::utc(ms))
 }
 
 impl Core {
     pub(super) async fn start_restore(
         &mut self,
-        record: Record,
+        found: Found,
         to: AgentId,
-        lose_changes: bool,
-        old_host_off: bool,
+        though: Though,
         reply: MoveReply,
     ) -> Result<()> {
         let mut r = Restore {
-            record,
+            record: found.record,
+            used_ms: found.used_ms,
+            deleted_ms: found.deleted_ms,
             to,
-            lose_changes,
-            old_host_off,
+            though,
+            lost: None,
             waiting: HashSet::new(),
             fits: false,
         };
@@ -142,27 +162,33 @@ impl Core {
     async fn vet_restore(&self, r: &Restore) -> Result<Checked<Vetted>> {
         let was = r.record.orb.clone();
         let (id, i) = (was.id, was.identity.clone());
-        let (row, same_thread, busy, moving, last) = self
+        let generation = was.last_issued_generation;
+        let (row, same_thread, open, tombstoned, moving, used) = self
             .db
             .call(move |c| {
                 let (ep, amp) = (i.amp_endpoint.as_str(), i.amp_orb_id.as_str());
                 Ok((
                     store::get_orb(c, id)?,
                     store::get_orb_by_identity(c, ep, amp)?,
-                    store::open_command(c, id)?.is_some() || store::is_tombstoned(c, id)?,
+                    store::open_command(c, id)?.is_some(),
+                    store::is_tombstoned(c, id)?,
                     moves::holding_move(c, id)?,
-                    store::last_active(c, id)?,
+                    store::used_since(c, id, generation)?,
                 ))
             })
             .await?;
         let amp = was.identity.amp_orb_id.clone();
-        if let Some(o) = same_thread.filter(|o| o.id != id) {
+        let gone =
+            |o: &OrbRecord| matches!(o.observation.state.last_known(), StableOrbState::Deleted);
+        if let Some(o) = same_thread.filter(|o| o.id != id && !gone(o)) {
             return no(format!(
-                "{amp} has a newer orb on {}: the backup is of one before it",
+                "{amp} has another orb now, on {}: the backup is of the one before it. If the new \
+                 one is not needed, `orbd orb delete {amp} --force` it first",
                 name(&o.location)
             ));
         }
-        if busy {
+        let deleted = row.as_ref().is_some_and(gone);
+        if open || (tombstoned && !deleted) {
             return no(format!("{amp} has a job running, or is being deleted"));
         }
         if let Some(m) = moving {
@@ -171,10 +197,21 @@ impl Core {
                 name(&m.target)
             ));
         }
+        if (deleted || r.deleted_ms.is_some()) && !r.though.deleted {
+            let at = r
+                .deleted_ms
+                .map_or_else(String::new, |t| format!(" {}", when(t)));
+            return no(format!(
+                "{amp} was deleted{at}. --deleted restores it all the same"
+            ));
+        }
         let new = row.is_none();
-        let orb = row.unwrap_or(was);
-        if matches!(orb.observation.state.last_known(), StableOrbState::Deleted) {
-            return no(format!("{amp} was deleted"));
+        let recorded = was.location.clone();
+        let mut orb = row.unwrap_or(was);
+        // This database is itself from before the backup.
+        let behind = r.record.orb.last_issued_generation > orb.last_issued_generation;
+        if new || behind {
+            orb.last_issued_generation = r.record.orb.last_issued_generation + AHEAD;
         }
         let Location::Fleet { backend_id, .. } = &orb.location else {
             return no(format!("{amp} is not on an agent"));
@@ -183,64 +220,66 @@ impl Core {
             backend_id: backend_id.clone(),
             agent_id: r.to.clone(),
         };
-        let from = name(&orb.location);
         let Some(backend) = self.backend_of(&target) else {
             bail!("backend {backend_id} not configured");
         };
-        if target == orb.location {
-            return no(format!(
-                "{amp} was on {from}: restore it on another agent. If {from} lost its disk, set it \
-                 up again as a new one"
-            ));
-        }
         let runtime = &orb.spec.template.target;
-        // The agent that had it.
-        match backend.move_host(&orb.location, runtime) {
-            Some(h) if h.removed => {}
-            // It says itself what it has.
-            Some(h) if h.connected && h.support.is_some() => {}
-            Some(h) if h.connected => {
+        // Those that had it.
+        let mut had = vec![&orb.location];
+        if behind && recorded != orb.location {
+            had.push(&recorded);
+        }
+        for at in had {
+            let from = name(at);
+            if target == *at {
                 return no(format!(
-                    "{from}, which has the orb, does not run such orbs now and cannot say if it still does"
+                    "{amp} was on {from}: restore it on another agent. If {from} lost its disk, \
+                     set it up again as a new one"
                 ));
             }
-            Some(_) => {
-                return no(format!(
-                    "{from}, which has the orb, is not connected, and may still be running it. \
-                     Bring it back; or, if it is gone for good, make sure that it is off and run \
-                     `orbd agent remove {from} --force`"
-                ));
-            }
-            None if r.old_host_off => {}
-            None => {
-                return no(format!(
-                    "{amp} was on {from}, which this coordinator does not know: it may still be \
-                     running it. Make sure that it is off, then pass --old-host-off"
-                ));
+            match backend.move_host(at, runtime) {
+                Some(h) if h.removed => {}
+                // It says itself what it has.
+                Some(h) if h.connected && h.support.is_some() => {}
+                Some(h) if h.connected => {
+                    return no(format!(
+                        "{from}, which has the orb, does not run such orbs now and cannot say if \
+                         it still does"
+                    ));
+                }
+                Some(_) => {
+                    return no(format!(
+                        "{from}, which has the orb, is not connected, and may still be running \
+                         it. Bring it back; or, if it is gone for good, make sure that it is off \
+                         and run `orbd agent remove {from} --force`"
+                    ));
+                }
+                None if r.though.old_host_off => {}
+                None => {
+                    return no(format!(
+                        "{amp} was on {from}, which this coordinator does not know: that, or a \
+                         host it went to since, may still be running it. Make sure that every \
+                         host that is not connected here is off, then pass --old-host-off"
+                    ));
+                }
             }
         }
-        // What would be lost.
-        let backed_up = ago(r.record.rest_ms);
-        let used = match new {
-            true => Some("whether it was used after that is not known here".to_owned()),
-            false if orb.last_issued_generation > r.record.orb.last_issued_generation => {
-                let last = last.unwrap_or(orb.observation.observed_at_unix_ms);
-                Some(match orb.observation.state.last_known() {
-                    StableOrbState::Running => {
-                        format!(
-                            "it was used after that: started {}, and running since",
-                            ago(last)
-                        )
-                    }
-                    _ => format!("it was used after that, last {}", ago(last)),
-                })
-            }
-            false => None,
+        // What is lost.
+        let used = used.or(r.used_ms.filter(|_| new || behind || deleted));
+        let lost = match used {
+            Some(t) => Some(format!("it was used again {}", when(t))),
+            None if new || behind => Some(
+                "whether it was used again is not known (the store has no word of it, which may \
+                 only not have got there)"
+                    .to_owned(),
+            ),
+            None => None,
         };
-        if let Some(used) = used.filter(|_| !r.lose_changes) {
+        if let Some(lost) = lost.as_ref().filter(|_| !r.though.lose_changes) {
             return no(format!(
-                "the last backup of {amp} is as it was {backed_up}; {used}. --lose-changes \
-                 restores it without what it did since"
+                "the last backup of {amp} is as it was {}; after that, {lost}. --lose-changes \
+                 restores it without what it did since",
+                when(r.record.rest_ms)
             ));
         }
         // The one that is to have it.
@@ -264,7 +303,12 @@ impl Core {
         let room = self
             .target_has_room(&cand, &target, r.record.used_bytes, spare)
             .await?;
-        Ok(room.map(|()| Vetted { orb, target, new }))
+        Ok(room.map(|()| Vetted {
+            orb,
+            target,
+            new,
+            lost,
+        }))
     }
 
     /// An agent said what it has of the orb, or the target whether it takes it.
@@ -313,7 +357,7 @@ impl Core {
         let Some(mut l) = self.moves.remove(&id) else {
             return Ok(());
         };
-        let Some(r) = l.restore.take() else {
+        let Some(mut r) = l.restore.take() else {
             return Ok(());
         };
         let v = match self.vet_restore(&r).await? {
@@ -325,10 +369,8 @@ impl Core {
                 return Ok(());
             }
         };
-        let (mut orb, target, new) = (v.orb, v.target.clone(), v.new);
-        if new {
-            orb.last_issued_generation += AHEAD;
-        }
+        let (orb, target, new) = (v.orb, v.target.clone(), v.new);
+        r.lost = v.lost;
         let row = MoveRow {
             id,
             orb: orb.id,
@@ -340,10 +382,10 @@ impl Core {
             created_ms: unix_ms_now(),
         };
         let manifest = serde_json::to_string(&r.record.manifest)?;
-        let (m, o) = (row.clone(), new.then(|| orb.clone()));
+        let (m, o) = (row.clone(), orb.clone());
         // An error drops `l`, which its caller sees.
         self.db
-            .call(move |c| insert(c, &m, o.as_ref(), &manifest))
+            .call(move |c| insert(c, &m, &o, new, &manifest))
             .await?;
         crate::crash_point!("coordinator::restore::begun");
         tracing::info!(move_id = %id, orb = %orb.id, from = %name(&row.source), to = %name(&target), backup_ms = r.record.rest_ms, "restoring an orb from its backup");
@@ -404,12 +446,32 @@ impl Core {
     }
 }
 
-/// Records the move, and the orb itself if there is no row of it.
-fn insert(c: &mut Connection, m: &MoveRow, orb: Option<&OrbRecord>, manifest: &str) -> Result<()> {
+/// Records the move, and the orb itself if there is no row of it (`new`).
+fn insert(
+    c: &mut Connection,
+    m: &MoveRow,
+    orb: &OrbRecord,
+    new: bool,
+    manifest: &str,
+) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(orb) = orb {
+    // One that the thread had since then and that is deleted, as when a new one replaces it.
+    let i = &orb.identity;
+    let other = store::get_orb_by_identity(&tx, i.amp_endpoint.as_str(), i.amp_orb_id.as_str())?;
+    if let Some(o) = other.filter(|o| o.id != orb.id) {
+        if store::has_disk(&o) || store::open_command(&tx, o.id)?.is_some() {
+            bail!("the thread has another orb, {}", o.id);
+        }
+        store::retire_orb(&tx, o.id)?;
+    }
+    if new {
         store::insert_found_orb(&tx, orb, m.created_ms)?;
     }
+    // A deleted one stays deleted until the commit.
+    tx.execute(
+        "UPDATE orbs SET last_issued_generation = ?2, retired_ms = NULL WHERE id = ?1",
+        params![orb.id.to_string(), orb.last_issued_generation as i64],
+    )?;
     if store::open_command(&tx, m.orb)?.is_some() {
         bail!("orb {} has an open command", m.orb);
     }
@@ -457,10 +519,12 @@ pub(super) fn commit(c: &mut Connection, id: MoveId, generation: u64) -> Result<
     let Some(orb) = store::get_orb(&tx, m.orb)? else {
         bail!("orb {} is gone", m.orb);
     };
+    let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
     if orb.location != m.source
         || orb.last_issued_generation != generation
         || store::open_command(&tx, m.orb)?.is_some()
-        || store::is_tombstoned(&tx, m.orb)?
+        || (store::is_tombstoned(&tx, m.orb)? && !deleted)
+        || orb_retired(&tx, m.orb)?
         || crate::backend::fleet::is_removed(&tx, &m.target)?
     {
         return Ok(false);
@@ -470,6 +534,11 @@ pub(super) fn commit(c: &mut Connection, id: MoveId, generation: u64) -> Result<
         "UPDATE moves SET generation = ?2 WHERE id = ?1",
         params![id.to_string(), generation as i64],
     )?;
+    if deleted {
+        let sql = "DELETE FROM delete_tombstones WHERE orb_id = ?1";
+        tx.execute(sql, [m.orb.to_string()])?;
+        store::reserve_stopped(&tx, &orb)?;
+    }
     moves::relocate(&tx, id, "target_json", &m.target)?;
     let state = OrbState::known(StableOrbState::DiskOnlyStopped {
         reason: "restored from its backup".into(),
@@ -477,4 +546,10 @@ pub(super) fn commit(c: &mut Connection, id: MoveId, generation: u64) -> Result<
     store::observe(&tx, m.orb, &state, generation, unix_ms_now())?;
     tx.commit()?;
     Ok(true)
+}
+
+/// Whether its thread has another orb by now.
+fn orb_retired(c: &Connection, orb: OrbId) -> Result<bool> {
+    let sql = "SELECT 1 FROM orbs WHERE id = ?1 AND retired_ms IS NOT NULL";
+    Ok(c.prepare_cached(sql)?.exists([orb.to_string()])?)
 }

@@ -1134,8 +1134,7 @@ pub async fn restore(
     socket: &Path,
     orb: &str,
     to: &str,
-    lose_changes: bool,
-    old_host_off: bool,
+    [lose_changes, old_host_off, deleted]: [bool; 3],
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
@@ -1144,6 +1143,7 @@ pub async fn restore(
         to_agent: to.to_owned(),
         lose_changes,
         old_host_off,
+        deleted,
     });
     let r = tokio::select! {
         r = ask => r,
@@ -1162,6 +1162,7 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
         .await
         .map_err(|s| CliError::from_status(&s, None))?;
     let orbs = r.into_inner().orbs;
+    let time = |ms: u64| Some(ms).filter(|ms| *ms > 0);
     if json {
         let orbs: Vec<_> = orbs
             .iter()
@@ -1173,6 +1174,8 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
                     "backup_unix_ms": o.unix_ms,
                     "used_bytes": o.used_bytes,
                     "known": o.known,
+                    "used_since_unix_ms": time(o.used_since_unix_ms),
+                    "deleted_unix_ms": time(o.deleted_unix_ms),
                 })
             })
             .collect();
@@ -1186,13 +1189,19 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
     }
     let mut out = String::new();
     for o in orbs {
+        let ago = |ms: u64| super::age(now.saturating_sub(ms));
+        let since = match (time(o.deleted_unix_ms), time(o.used_since_unix_ms)) {
+            (Some(t), _) => format!(", deleted {} ago", ago(t)),
+            (None, Some(t)) => format!(", used since {} ago", ago(t)),
+            (None, None) if o.known => String::new(),
+            (None, None) => ", not an orb here now".into(),
+        };
         out += &format!(
-            "{}  as it was {} ago on {}, {:.1} GiB{}\n",
+            "{}  as it was {} ago on {}, {:.1} GiB{since}\n",
             o.amp_orb_id,
-            super::age(now.saturating_sub(o.unix_ms)),
+            ago(o.unix_ms),
             o.agent_id,
             o.used_bytes as f64 / (1u64 << 30) as f64,
-            if o.known { "" } else { ", not an orb here now" },
         );
     }
     Ok(out)

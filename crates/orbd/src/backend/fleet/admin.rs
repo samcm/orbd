@@ -231,7 +231,8 @@ impl Admin for AdminService {
                     "{id} was not removed: that is for good, it can never connect again, and what \
                      only it has would be lost:\n  {}\n{first}. If the agent is dead for good, \
                      `orbd agent remove {id} --force` removes it all the same: orbs recorded on \
-                     it stay so, and no job for them works any more",
+                     it stay so, and no job for them works any more; those with a backup can then be \
+                     restored on another agent (`orbd orb restore`)",
                     lines(&t).join("\n  ")
                 )))
             }

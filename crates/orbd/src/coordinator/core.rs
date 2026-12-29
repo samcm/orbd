@@ -91,10 +91,9 @@ pub enum Msg {
     },
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
-        record: Box<crate::backend::fleet::backup::Record>,
+        found: Box<crate::backend::fleet::backup::Found>,
         to: AgentId,
-        lose_changes: bool,
-        old_host_off: bool,
+        though: super::restore::Though,
         reply: super::moves::MoveReply,
     },
     /// `orbd orb locate`, or `delete-copy`.
@@ -371,13 +370,12 @@ impl Core {
                 }
             }
             Msg::RestoreOrb {
-                record,
+                found,
                 to,
-                lose_changes,
-                old_host_off,
+                though,
                 reply,
             } => {
-                let r = self.start_restore(*record, to, lose_changes, old_host_off, reply);
+                let r = self.start_restore(*found, to, though, reply);
                 if let Err(err) = r.await {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }

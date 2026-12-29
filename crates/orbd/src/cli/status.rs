@@ -1191,6 +1191,36 @@ struct KeptJson {
     disk_bytes: u64,
 }
 
+/// The orbs that have no backup of their last state, by reason. Running ones that have one
+/// from before are as they should be.
+fn without_backup(orbs: &[OrbJson]) -> Vec<Problem> {
+    let mut by: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for o in orbs {
+        let Some(why) = &o.no_backup else { continue };
+        if o.state != "running" || o.backup_unix_ms.is_none() {
+            by.entry(why).or_default().push(&o.amp_orb_id);
+        }
+    }
+    by.into_iter()
+        .map(|(why, ids)| {
+            let severity = match why.starts_with("the last try failed") {
+                true => Severity::Warning,
+                false => Severity::Info,
+            };
+            let n = match ids.len() {
+                1 => "1 orb is".into(),
+                n => format!("{n} orbs are"),
+            };
+            Problem::new(
+                severity,
+                "not_backed_up",
+                format!("{n} not backed up: {why}"),
+            )
+            .orbs(ids)
+        })
+        .collect()
+}
+
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
@@ -1248,6 +1278,18 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             format!("orbs are not backed up: {}", b.problem),
         ));
     }
+    let unreadable = listed.backups.iter().flat_map(|b| &b.unreadable).count();
+    if unreadable > 0 {
+        problems.push(
+            Problem::new(
+                Severity::Warning,
+                "backup_records_unreadable",
+                format!("{unreadable} records in the backup store cannot be read"),
+            )
+            .hint("the coordinator's log names them; the orbs are backed up anew".into()),
+        );
+    }
+    problems.extend(without_backup(&orbs));
     for w in listed
         .wake_rooms
         .iter()

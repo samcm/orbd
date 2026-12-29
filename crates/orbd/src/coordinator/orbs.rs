@@ -245,26 +245,34 @@ impl Orbs for OrbsService {
         let live = self.live().await?;
         let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
         let amp = amp_id(&r.orb);
-        // The orb it is now, else the last one its thread had.
-        let orb = resolve_exact(&live, &r.orb).map(|l| l.0.id).or_else(|| {
-            stored
-                .values()
-                .filter(|b| b.orb.to_string() == r.orb || Some(&b.amp_orb_id) == amp.as_ref())
-                .max_by_key(|b| b.rest_ms)
-                .map(|b| b.orb)
-        });
+        // The orb it is now, else the last one its thread had: also if there is no backup of
+        // the one it is now, so that what is in the way is said.
+        let now = resolve_exact(&live, &r.orb).map(|l| l.0.id);
+        let orb = now
+            .filter(|id| stored.contains_key(id))
+            .or_else(|| {
+                stored
+                    .values()
+                    .filter(|b| b.orb.to_string() == r.orb || Some(&b.amp_orb_id) == amp.as_ref())
+                    .max_by_key(|b| b.rest_ms)
+                    .map(|b| b.orb)
+            })
+            .or(now);
         let Some(orb) = orb else {
             return Err(Status::not_found(format!(
                 "no orb and no backup is named {:?} (`orbd orb backups` lists them)",
                 r.orb
             )));
         };
-        let record = Box::new(self.backups.find(orb).await?);
+        let found = Box::new(self.backups.find(orb).await?);
         self.ask(|reply| Msg::RestoreOrb {
-            record,
+            found,
             to: crate::model::AgentId::new(r.to_agent),
-            lose_changes: r.lose_changes,
-            old_host_off: r.old_host_off,
+            though: super::restore::Though {
+                lose_changes: r.lose_changes,
+                old_host_off: r.old_host_off,
+                deleted: r.deleted,
+            },
             reply,
         })
         .await
@@ -288,6 +296,8 @@ impl Orbs for OrbsService {
                 agent_id: b.agent,
                 unix_ms: b.rest_ms,
                 used_bytes: b.used_bytes,
+                used_since_unix_ms: b.used_ms.unwrap_or(0),
+                deleted_unix_ms: b.deleted_ms.unwrap_or(0),
             })
             .collect();
         orbs.sort_by_key(|o| std::cmp::Reverse(o.unix_ms));
@@ -563,7 +573,7 @@ impl OrbsService {
         for (orb, created, tombstoned) in orbs {
             let backup = snap.backups.get(&orb.id).map(|b| pb::OrbBackup {
                 unix_ms: b.rest_ms,
-                current: b.generation == orb.last_issued_generation,
+                current: b.is_current(orb),
             });
             let backend = self.backends.get(orb.location.backend_id());
             if !disk.contains_key(&orb.location) {

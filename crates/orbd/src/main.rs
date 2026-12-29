@@ -157,7 +157,8 @@ enum AgentCommand {
     Remove {
         agent_id: String,
         /// Though orbs are on it, e.g. because the agent is dead for good. They stay
-        /// recorded on it, and no job for them works any more.
+        /// recorded on it, and no job for them works any more, until one that has a backup is
+        /// restored on another agent (`orbd orb restore`).
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -263,13 +264,16 @@ enum OrbCommand {
         #[arg(long, value_name = "AGENT")]
         to: String,
         /// Though the orb was used after its last backup, or that is not known: what it did
-        /// since is lost.
+        /// since is lost. The refusal without it says from when both are.
         #[arg(long)]
         lose_changes: bool,
-        /// Though the coordinator does not know the agent that had the orb: it is off, and
-        /// will not run the orb again.
+        /// Though the coordinator does not know the agent that had the orb: that, and every
+        /// other host that could have it and is not connected, is off for good.
         #[arg(long)]
         old_host_off: bool,
+        /// Though the orb was deleted.
+        #[arg(long)]
+        deleted: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -727,10 +731,12 @@ fn main() -> anyhow::Result<()> {
             to,
             lose_changes,
             old_host_off,
+            deleted,
             op,
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            orbd::cli::orbs::restore(&socket, &orb, &to, lose_changes, old_host_off, op.json).await
+            let though = [lose_changes, old_host_off, deleted];
+            orbd::cli::orbs::restore(&socket, &orb, &to, though, op.json).await
         }),
         Command::Orb(OrbCommand::Backups { op }) => run_cli(&rt, op.json, async {
             orbd::cli::orbs::backups(&socket(&op.coordinator)?, op.json).await
