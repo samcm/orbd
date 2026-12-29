@@ -44,6 +44,8 @@ pub enum ReqAction {
         image_ref: String,
         snapshot_id: Option<String>,
     },
+    /// Never Amp's: the orb was put to sleep only to go on, e.g. on another host.
+    Resume,
     Pause {
         snapshot_id: Option<String>,
     },
@@ -51,20 +53,27 @@ pub enum ReqAction {
 }
 
 impl ReqAction {
+    /// Whether the orb runs once it is done.
+    pub fn starts(&self) -> bool {
+        matches!(self, Self::Spawn { .. } | Self::Resume)
+    }
+
     pub fn budget(&self) -> JobBudget {
         match self {
             Self::Pause {
                 snapshot_id: Some(_),
             } => JobBudget::SNAPSHOT_PAUSE,
-            Self::Pause { snapshot_id: None } | Self::Spawn { .. } | Self::Delete => {
-                JobBudget::STANDARD
-            }
+            Self::Pause { snapshot_id: None }
+            | Self::Spawn { .. }
+            | Self::Resume
+            | Self::Delete => JobBudget::STANDARD,
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn { .. } => "spawn",
+            Self::Resume => "resume",
             Self::Pause { .. } => "pause",
             Self::Delete => "delete",
         }
@@ -305,6 +314,18 @@ mod tests {
         ReqAction::Pause {
             snapshot_id: snapshot_id.map(str::to_owned),
         }
+    }
+
+    /// The queries of `store` look for these names.
+    #[test]
+    fn actions_are_stored_by_name() {
+        for a in [ReqAction::Resume, pause(None), ReqAction::Delete] {
+            let json = serde_json::to_value(&a).unwrap();
+            assert_eq!(json["kind"], a.name());
+            assert_eq!(serde_json::from_value::<ReqAction>(json).unwrap(), a);
+        }
+        let json = serde_json::to_string(&Action::Resume).unwrap();
+        assert_eq!(json, r#"{"kind":"resume"}"#);
     }
 
     /// Only a pause that saves a project snapshot gets Amp's ten minutes. Every budget

@@ -422,7 +422,8 @@ pub(super) fn refused_by_policy(
     action: &crate::model::Action,
     orb: &OrbDefinition,
 ) -> Option<&'static str> {
-    let spawn = matches!(action, crate::model::Action::Spawn);
+    use crate::model::Action;
+    let spawn = matches!(action, Action::Spawn | Action::Resume);
     if spawn && agent.refuse_nested_kvm && crate::runtime::needs_nested_kvm(orb) {
         return Some(crate::runtime::NESTED_KVM_REFUSED);
     }
@@ -494,9 +495,13 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let now = unix_ms_now();
     let work = now.saturating_add(d.work_remaining_ms);
     let cleanup = now.saturating_add(d.cleanup_remaining_ms).max(work);
-    let sealed_env = sh
-        .key
-        .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes());
+    // A resume brings no environment.
+    let sealed_env = match p.command.action {
+        crate::model::Action::Resume => Vec::new(),
+        _ => sh
+            .key
+            .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes()),
+    };
     let copy = match d.version.is_empty() {
         true => None,
         false => Some(super::copies::named(sh, &p.orb, d.version).await),
@@ -811,6 +816,11 @@ mod tests {
             refused_by_policy(&off, &caps(true), &spawn(&kvm).action, &kvm),
             Some(crate::runtime::NESTED_KVM_REFUSED)
         );
+        // Nor woken without a spawn.
+        assert_eq!(
+            refused_by_policy(&off, &caps(true), &Action::Resume, &kvm),
+            Some(crate::runtime::NESTED_KVM_REFUSED)
+        );
         assert!(
             refused_by_policy(&off, &caps(true), &spawn(&preserved).action, &preserved).is_some()
         );
@@ -856,6 +866,10 @@ mod tests {
         let spawn = command(&restricted, Action::Spawn);
         assert_eq!(
             refused_by_policy(&agent, &caps(false), &spawn.action, &restricted),
+            Some(crate::runtime::EGRESS_REFUSED)
+        );
+        assert_eq!(
+            refused_by_policy(&agent, &caps(false), &Action::Resume, &restricted),
             Some(crate::runtime::EGRESS_REFUSED)
         );
         assert_eq!(

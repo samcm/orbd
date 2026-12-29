@@ -963,3 +963,97 @@ fn an_orb_recorded_asleep_that_runs_is_corrected() {
     assert_eq!(booked(&c), 0);
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "there is room again");
 }
+
+/// Queues a wake of `orb` that is not Amp's, as the coordinator itself does, which finds it at
+/// its next tick.
+fn resume(c: &Cluster, orb: &str) {
+    c.wait_connected(1);
+    let now = orbd::model::unix_ms_now() as i64;
+    let n = db(c)
+        .execute(
+            "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id,
+                action_json, status, start_ms, work_deadline_ms, cleanup_deadline_ms,
+                dispatch_deadline_ms)
+             SELECT ?1, offering_id, amp_endpoint, amp_orb_id, '{\"kind\":\"resume\"}', 'queued',
+                ?2, ?2 + 20000, ?2 + 25000, ?2 + 28000
+             FROM orbs WHERE amp_orb_id = ?3",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), now, orb],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// The outcome of the `n`th resume, once it has one.
+fn resumed(c: &Cluster, n: usize) -> String {
+    let mut outcome = None;
+    wait_until(Duration::from_secs(20), "the resume to end", || {
+        outcome = db(c)
+            .query_row(
+                "SELECT outcome_json FROM commands WHERE action_json = '{\"kind\":\"resume\"}'
+                 ORDER BY generation LIMIT 1 OFFSET ?1",
+                [n as i64 - 1],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        outcome.is_some()
+    });
+    outcome.unwrap()
+}
+
+/// An orb can wake without a spawn from Amp: it goes on as it slept, with its clock and network
+/// set and no bootstrap, also if its agent dies in the middle of it.
+#[test]
+fn an_orb_wakes_without_a_spawn() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    for (n, points, crashes, warns) in [
+        (1, "", false, false),
+        (2, "agent::spawn::after_start=return", true, false),
+        (3, "fake::resync=return", false, true),
+    ] {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        c.kill_agent("agent-a");
+        c.start_agent("agent-a", points);
+        let before = c.only_orb("agent-a");
+        resume(&c, "amp-1");
+        if crashes {
+            c.wait_agent_crash("agent-a", Duration::from_secs(10));
+            c.start_agent("agent-a", "");
+        }
+        let outcome = resumed(&c, n);
+        assert!(outcome.contains(r#""Ok""#), "{points}: {outcome}");
+        assert_eq!(outcome.contains("could not be set"), warns, "{outcome}");
+        let now = c.only_orb("agent-a");
+        assert!(now.running, "{points}");
+        assert_eq!(now.counters.restores, before.counters.restores + 1);
+        let resyncs = before.counters.resyncs + if warns { 0 } else { 1 };
+        assert_eq!(now.counters.resyncs, resyncs, "{points}");
+        assert_eq!(
+            now.bootstraps, before.bootstraps,
+            "{points}: Amp did nothing"
+        );
+        assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    }
+    // Amp finds it running.
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(c.only_orb("agent-a").bootstraps.len(), 2);
+}
+
+/// Without its memory only a spawn can start it, as a booted guest needs what that brings.
+#[test]
+fn an_orb_without_memory_waits_for_its_spawn() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.lose_checkpoints("agent-a", "amp-1");
+    resume(&c, "amp-1");
+    let outcome = resumed(&c, 1);
+    assert!(outcome.contains("boots on its next spawn"), "{outcome}");
+    assert!(!c.only_orb("agent-a").running);
+    assert_eq!(booked(&c), 0);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert!(c.only_orb("agent-a").running);
+}

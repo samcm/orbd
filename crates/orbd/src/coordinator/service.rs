@@ -148,7 +148,7 @@ impl DispatchService {
                 Some(self.key.fingerprint(&parts))
             }
             ReqAction::Delete => Some(store::BY_AMP.into()),
-            ReqAction::Pause { .. } => None,
+            ReqAction::Resume | ReqAction::Pause { .. } => None,
         };
         Ok((
             ValidatedRequest {

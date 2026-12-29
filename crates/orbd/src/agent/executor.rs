@@ -24,8 +24,8 @@ use super::{Shared, session};
 use crate::model::{
     Action, ActionResult, CheckpointFailurePolicy, CommandFailure, CommandOutcome, ExecutionTarget,
     FailureCode, InitialDiskSource, OperationId, OrbDefinition, OrbId, OrbState, PausePolicy,
-    ProcessDisposition, ProjectSnapshotKey, SnapshotDisposition, StableOrbState, StartKind,
-    unix_ms_now,
+    ProcessDisposition, ProjectSnapshotKey, SleepCheckpointRef, SnapshotDisposition,
+    StableOrbState, StartKind, unix_ms_now,
 };
 use crate::runtime::{
     BootstrapRequest, GuestError, LogStream, OpContext, Runtime, RuntimeError, RuntimeObservation,
@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 const RECENT_ADMIT: Duration = Duration::from_secs(120);
 /// How often orbs holding a reservation are checked for a VMM that ended on its own.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a wake that came too late still tries to set the guest's clock.
+const LATE_RESYNC: Duration = Duration::from_secs(10);
 
 pub(crate) fn runtime_for(sh: &Shared, orb: &OrbDefinition) -> Option<Arc<dyn Runtime>> {
     match &orb.spec.template.target {
@@ -417,6 +419,17 @@ async fn actor(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Work>) {
     }
 }
 
+/// `orbd_agent_wakes_total`, by where the orb woke from.
+fn count_wake(kind: StartKind, in_place: bool) {
+    let from = match kind {
+        StartKind::MemoryRestore if in_place => "ram",
+        StartKind::MemoryRestore => "checkpoint",
+        StartKind::ExistingDiskColdBoot => "disk",
+        StartKind::NewDisk | StartKind::AlreadyRunning => return,
+    };
+    metrics::counter!("orbd_agent_wakes_total", "from" => from).increment(1);
+}
+
 // --- results ----------------------------------------------------------------
 
 struct Finished {
@@ -617,14 +630,13 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
             } else {
                 (FailureCode::DeadlineExceeded, "work deadline exceeded")
             };
-            let observed = if res.is_none() {
-                run.faulted("runtime call did not return by the cleanup deadline")
-                    .await
+            let (woken, observed) = if res.is_none() {
+                let why = "runtime call did not return by the cleanup deadline";
+                (None, run.faulted(why).await)
             } else {
-                run.cleanup().await;
-                run.observe().await
+                (run.cleanup().await, run.observe().await)
             };
-            let fin = Finished {
+            let fin = woken.unwrap_or_else(|| Finished {
                 result: Err(CommandFailure {
                     code,
                     message: why.into(),
@@ -632,7 +644,7 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
                 processes: ProcessDisposition::Unknown,
                 snapshot: run.unpublished(why),
                 observed: None,
-            };
+            });
             (fin, observed)
         }
     };
@@ -777,15 +789,20 @@ impl Run {
     }
 
     /// Best-effort cleanup after cancellation/deadline, bounded by the cleanup deadline.
-    async fn cleanup(&self) {
+    /// What came of the command after all, if it did what it was to do: a wake may have come
+    /// that far.
+    async fn cleanup(&self) -> Option<Finished> {
+        if self.receipt.command.action == Action::Resume {
+            return self.woken_late().await;
+        }
         let Action::Pause { .. } = self.receipt.command.action else {
-            return;
+            return None;
         };
         let PausePolicy::MemoryPreserving {
             on_failure: CheckpointFailurePolicy::ColdStop,
         } = self.orb().spec.template.pause_policy
         else {
-            return;
+            return None;
         };
         let cctx = OpContext {
             cancel: CancellationToken::new(),
@@ -801,11 +818,50 @@ impl Run {
             }
         };
         let _ = tokio::time::timeout_at(self.ctx.cleanup_deadline.into(), fut).await;
+        None
+    }
+
+    /// The orb may run already, with the clock it went to sleep with.
+    async fn woken_late(&self) -> Option<Finished> {
+        let Ok(RuntimeObservation::Running) = self.rt.inspect(self.orb().id).await else {
+            return None;
+        };
+        let cctx = OpContext {
+            cancel: CancellationToken::new(),
+            work_deadline: Instant::now() + LATE_RESYNC,
+            ..self.ctx.clone()
+        };
+        let resync = self.rt.guest().resync(self.orb(), &cctx).await;
+        let start = self.progress.start.as_ref().map(|p| p.kind);
+        Some(self.woken(start.unwrap_or(StartKind::AlreadyRunning), resync))
+    }
+
+    /// The orb runs again, whether or not its guest could be told the time.
+    fn woken(&self, start: StartKind, resync: Result<(), GuestError>) -> Finished {
+        // A spawn sets both again.
+        let warning = resync.err().map(|e| {
+            tracing::warn!(orb = %self.orb().id, error = %e, "guest resync after a resume");
+            format!(
+                "its clock and network could not be set ({e}): its clock may be behind until its \
+                 next message"
+            )
+        });
+        let mut f = Finished::ok(
+            ActionResult::Spawned {
+                start,
+                bootstrap_generation: 0,
+                warning,
+            },
+            ProcessDisposition::Preserved,
+        );
+        f.observed = Some(OrbState::known(StableOrbState::Running));
+        f
     }
 
     async fn action(&mut self) -> Result<Finished, Flow> {
         match self.receipt.command.action.clone() {
             Action::Spawn => self.spawn().await,
+            Action::Resume => self.resume().await,
             Action::Pause { publish_snapshot } => self.pause(publish_snapshot).await,
             Action::Delete => self.delete().await,
         }
@@ -1163,29 +1219,7 @@ impl Run {
             RuntimeObservation::Stopped {
                 checkpoint: Some(cp),
             } => {
-                // Held in RAM: its memory is there already, and it resumes in place.
-                let held = super::hold::is_held(&*self.rt, orb_id);
-                resumed_in_place = held;
-                if !held {
-                    self.make_room(None).await?;
-                }
-                self.admit_as(held)?;
-                self.progress.start = Some(StartPlan {
-                    kind: StartKind::MemoryRestore,
-                    checkpoint: Some(cp.clone()),
-                });
-                self.save().await?;
-                self.check()?;
-                self.log("restoring from memory checkpoint");
-                self.rt
-                    .start(
-                        self.orb(),
-                        StartSource::MemoryCheckpoint(cp.clone()),
-                        &self.ctx,
-                    )
-                    .await?;
-                crate::crash_point!("agent::spawn::after_start");
-                self.rt.discard_checkpoint(orb_id, &cp).await?;
+                resumed_in_place = self.restore(cp).await?;
                 StartKind::MemoryRestore
             }
             RuntimeObservation::Stopped { checkpoint: None } => {
@@ -1229,15 +1263,7 @@ impl Run {
                 return Ok(self.fault_result(&reason).await);
             }
         };
-        let from = match kind {
-            StartKind::MemoryRestore if resumed_in_place => Some("ram"),
-            StartKind::MemoryRestore => Some("checkpoint"),
-            StartKind::ExistingDiskColdBoot => Some("disk"),
-            _ => None,
-        };
-        if let Some(from) = from {
-            metrics::counter!("orbd_agent_wakes_total", "from" => from).increment(1);
-        }
+        count_wake(kind, resumed_in_place);
         let (cold_boot, processes) = match kind {
             StartKind::NewDisk => (true, ProcessDisposition::NotApplicable),
             StartKind::ExistingDiskColdBoot => (true, ProcessDisposition::Lost),
@@ -1285,11 +1311,102 @@ impl Run {
             ActionResult::Spawned {
                 start: kind,
                 bootstrap_generation: self.receipt.command.generation,
+                warning: None,
             },
             processes,
         );
         f.observed = Some(OrbState::known(StableOrbState::Running));
         Ok(f)
+    }
+
+    /// Wakes the orb from its memory checkpoint; true if that was still in RAM.
+    async fn restore(&mut self, cp: SleepCheckpointRef) -> Result<bool, Flow> {
+        let orb_id = self.orb().id;
+        // Held in RAM: its memory is there already, and it resumes in place.
+        let held = super::hold::is_held(&*self.rt, orb_id);
+        if !held {
+            self.make_room(None).await?;
+        }
+        self.admit_as(held)?;
+        self.progress.start = Some(StartPlan {
+            kind: StartKind::MemoryRestore,
+            checkpoint: Some(cp.clone()),
+        });
+        self.save().await?;
+        self.check()?;
+        self.log("restoring from memory checkpoint");
+        self.rt
+            .start(
+                self.orb(),
+                StartSource::MemoryCheckpoint(cp.clone()),
+                &self.ctx,
+            )
+            .await?;
+        crate::crash_point!("agent::spawn::after_start");
+        self.rt.discard_checkpoint(orb_id, &cp).await?;
+        Ok(held)
+    }
+
+    /// Lets an orb go on where it was as it was put to sleep. It never boots one:
+    /// only a spawn brings what a booted guest needs to work for Amp. As after a restart of
+    /// the agent (`maintenance`), the guest gets its clock and network set, nothing else.
+    async fn resume(&mut self) -> Result<Finished, Flow> {
+        let orb_id = self.orb().id;
+        let row = self.row().await?;
+        if row.is_deleted() {
+            let mut f = Finished::fail(
+                FailureCode::OrbDeleted,
+                "orb was deleted",
+                ProcessDisposition::NotApplicable,
+            );
+            f.observed = Some(OrbState::known(StableOrbState::Deleted));
+            return Ok(f);
+        }
+        let last_known = row
+            .last_state
+            .as_ref()
+            .map(|s| s.last_known().clone())
+            .unwrap_or(StableOrbState::Uncreated);
+        let kind = match self.rt.inspect(orb_id).await? {
+            // This operation started the orb before a restart, or it ran already.
+            RuntimeObservation::Running => match self.progress.start.clone() {
+                Some(plan) => {
+                    if let Some(cp) = &plan.checkpoint {
+                        self.rt.discard_checkpoint(orb_id, cp).await?;
+                    }
+                    plan.kind
+                }
+                None => StartKind::AlreadyRunning,
+            },
+            RuntimeObservation::Stopped {
+                checkpoint: Some(cp),
+            } => {
+                let in_place = self.restore(cp).await?;
+                count_wake(StartKind::MemoryRestore, in_place);
+                StartKind::MemoryRestore
+            }
+            RuntimeObservation::Stopped { checkpoint: None } => {
+                return Ok(Finished::fail(
+                    FailureCode::CheckpointIncompatible,
+                    "the orb has no memory checkpoint to go on from: it boots on its next spawn",
+                    ProcessDisposition::Lost,
+                ));
+            }
+            RuntimeObservation::Absent => {
+                let reason = "disk is missing";
+                self.mark_fault(&last_known, reason);
+                return Ok(self.fault_result(reason).await);
+            }
+            RuntimeObservation::Inconsistent { reason } => {
+                self.mark_fault(&last_known, &reason);
+                return Ok(self.fault_result(&reason).await);
+            }
+        };
+        // Also if it ran already: whoever woke it may not have come this far.
+        match self.rt.guest().resync(self.orb(), &self.ctx).await {
+            Err(GuestError::Cancelled | GuestError::DeadlineExceeded) => Err(Flow::Interrupted),
+            done => Ok(self.woken(kind, done)),
+        }
     }
 
     fn mark_fault(&self, last_known: &StableOrbState, reason: &str) {

@@ -376,7 +376,10 @@ pub fn decide_delivery(
     }
     // A new disk in place of one that is elsewhere, or lost, would pass for the orb.
     if new.orb_exists
-        && matches!(new.command.action, crate::model::Action::Spawn)
+        && matches!(
+            new.command.action,
+            crate::model::Action::Spawn | crate::model::Action::Resume
+        )
         && !get_orb(&tx, new.command.orb_id)?.is_some_and(|r| r.created && !r.is_deleted())
     {
         tx.commit()?;
@@ -1449,6 +1452,27 @@ mod tests {
             assert_eq!(get_copy(&c, orb.id).unwrap(), None);
             asleep(&mut c, op);
         }
+    }
+
+    /// Nothing starts an orb that exists where this agent has no disk of it.
+    #[test]
+    fn an_orb_without_its_disk_is_not_started() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        let mut decide = |action, orb_exists| {
+            let mut new = delivery(&def(OrbId::generate(), "o"), 5);
+            (new.command.action, new.orb_exists) = (action, orb_exists);
+            decide_delivery(&mut c, 1, new).unwrap()
+        };
+        for action in [Action::Spawn, Action::Resume] {
+            let Decision::Rejected(f) = decide(action.clone(), true) else {
+                panic!("{action:?} was accepted");
+            };
+            assert_eq!(f.code, FailureCode::BackendUnavailable);
+            assert!(f.message.contains("no disk of it"), "{}", f.message);
+        }
+        assert!(matches!(decide(Action::Spawn, false), Decision::Accepted));
+        assert!(matches!(decide(Action::Delete, true), Decision::Accepted));
     }
 
     /// An orb that moved here is known by what the last command for it said, whatever the

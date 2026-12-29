@@ -1253,6 +1253,11 @@ impl Executor {
         };
         let result = match &r.command.action {
             Action::Spawn => self.spawn(&r, &ctx).await,
+            // For orbs that move between agents: never sent here.
+            Action::Resume => Err(Stop::Failed(CommandFailure {
+                code: FailureCode::UnsupportedCapability,
+                message: "Boat orbs are woken by a spawn only".into(),
+            })),
             Action::Pause { .. } => self.pause(&r, &ctx).await,
             Action::Delete => self.delete(&r, &ctx).await,
         };
@@ -1582,6 +1587,7 @@ impl Executor {
             Ok(_) => Ok(ActionResult::Spawned {
                 start,
                 bootstrap_generation: r.command.generation,
+                warning: None,
             }),
             Err(message) => {
                 ctx.log(&message);

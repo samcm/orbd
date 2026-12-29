@@ -716,7 +716,7 @@ pub fn refused_hosts(
            AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
            AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                              AND m.status = 'terminal'
-                             AND json_extract(m.action_json, '$.kind') IN ('spawn', 'pause')
+                             AND json_extract(m.action_json, '$.kind') IN ('spawn', 'resume', 'pause')
                              AND json_type(m.outcome_json, '$.result.Ok') IS NOT NULL)
          ORDER BY o.retired_ms DESC",
     )?;
@@ -762,7 +762,7 @@ pub fn prune_retired_unstarted(
                                  AND m.status <> 'terminal')
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                                  AND m.status = 'terminal'
-                                 AND json_extract(m.action_json, '$.kind') IN ('spawn', 'pause')
+                                 AND json_extract(m.action_json, '$.kind') IN ('spawn', 'resume', 'pause')
                                  AND json_type(m.outcome_json, '$.result.Ok') IS NOT NULL)
                AND ({GONE}
                     OR EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
@@ -1643,7 +1643,7 @@ pub fn last_active(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
     Ok(c.query_row(
         "SELECT terminal_ms FROM commands
          WHERE orb_id = ?1 AND status = 'terminal'
-           AND json_extract(action_json, '$.kind') IN ('spawn', 'pause')
+           AND json_extract(action_json, '$.kind') IN ('spawn', 'resume', 'pause')
            AND json_type(outcome_json, '$.result.Ok') IS NOT NULL
            AND ifnull(json_extract(outcome_json, '$.observed.state.kind'), '') <> 'uncreated'
          ORDER BY generation DESC LIMIT 1",
@@ -2136,6 +2136,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 4,
+            warning: None,
         });
         command(
             &c,
@@ -2504,6 +2505,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 1,
+            warning: None,
         });
         command(
             &c,
@@ -2576,6 +2578,7 @@ pub(crate) mod tests {
         let spawned = Ok(ActionResult::Spawned {
             start: StartKind::NewDisk,
             bootstrap_generation: 1,
+            warning: None,
         });
         command(
             &c,

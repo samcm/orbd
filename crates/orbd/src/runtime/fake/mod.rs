@@ -16,7 +16,7 @@
 //! orb to another agent, as a VM's disk does.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
-//! `clone_disk`, `delete`, `bootstrap`.
+//! `clone_disk`, `delete`, `bootstrap`, `resync`.
 
 use super::{
     BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, OpContext, Runtime,
@@ -43,6 +43,9 @@ pub struct FakeCounters {
     pub cold_stops: u64,
     pub deletes: u64,
     pub clones: u64,
+    /// Woken without a bootstrap.
+    #[serde(default)]
+    pub resyncs: u64,
 }
 
 /// One recorded guest bootstrap. Env *names* only, never values.
@@ -595,8 +598,15 @@ impl Runtime for FakeRuntime {
 
 #[async_trait]
 impl GuestControl for FakeRuntime {
-    async fn resync(&self, _orb: &OrbDefinition, _ctx: &OpContext) -> Result<(), GuestError> {
-        Ok(())
+    async fn resync(&self, orb: &OrbDefinition, _ctx: &OpContext) -> Result<(), GuestError> {
+        fail::fail_point!("fake::resync", |a| Err(GuestError::BootstrapFailed(
+            injected(a)
+        )));
+        self.update(orb.id, |st| {
+            st.counters.resyncs += 1;
+            Ok(())
+        })
+        .map_err(|e| GuestError::Unreachable(e.to_string()))
     }
 
     async fn bootstrap(

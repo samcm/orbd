@@ -895,6 +895,19 @@ impl Core {
                         .await;
                 }
             }
+            ReqAction::Resume => {
+                let asleep = matches!(
+                    state,
+                    Some(OrbState::Known {
+                        state: StableOrbState::Sleeping { .. }
+                    })
+                );
+                if !asleep || tomb {
+                    return self
+                        .finish_plain(head, Status::Succeeded, "resume: orb is not asleep")
+                        .await;
+                }
+            }
             ReqAction::Spawn { .. } => {
                 let deleted = state.is_some_and(|s| is_known(s, &StableOrbState::Deleted));
                 if deleted {
@@ -1530,6 +1543,7 @@ impl Core {
         };
         plan.action = match &head.action {
             ReqAction::Spawn { .. } => Action::Spawn,
+            ReqAction::Resume => Action::Resume,
             ReqAction::Pause { snapshot_id } => Action::Pause {
                 publish_snapshot: snapshot_id
                     .as_deref()
@@ -1578,7 +1592,7 @@ impl Core {
                 };
                 // An orb with restricted egress never starts where it would run open
                 // (e.g. its agent was downgraded); its agent refuses it as well.
-                if matches!(head.action, ReqAction::Spawn { .. })
+                if head.action.starts()
                     && template.requirements.egress.is_some()
                     && cand.capabilities.egress_policy != crate::model::Support::Supported
                 {
@@ -1588,7 +1602,7 @@ impl Core {
                          has (egress)",
                     )));
                 }
-                if matches!(head.action, ReqAction::Spawn { .. }) {
+                if head.action.starts() {
                     let demand = self.demand(template);
                     // A running orb already holds its reservation; re-spawning it (a
                     // bootstrap retry) needs nothing new.
