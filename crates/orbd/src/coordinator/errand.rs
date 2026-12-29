@@ -285,7 +285,7 @@ impl Core {
         if !self.backups.as_ref().is_some_and(|b| b.is_configured()) {
             return no(format!(
                 "{amp} stays where it is: orbs move only through the store, and this coordinator \
-                 has none. `backup:` in its configuration sets one (README, \"Moving orbs\")"
+                 has none. `backup:` in its configuration sets one (docs/store.md)"
             ));
         }
         if !runs(orb) && !at_rest(orb) {
