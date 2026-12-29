@@ -1328,6 +1328,26 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
     assert_eq!(renew("agent-a", &key), Err(PermissionDenied), "removed");
 }
 
+/// `orbd join-token` waits for a coordinator that is just starting.
+#[test]
+fn a_join_token_can_be_had_while_the_coordinator_starts() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    let config = c.coordinator_config();
+    let asked = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["join-token", "agent-b", "--config", &config])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    c.start_coordinator("");
+    let out = asked.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("does not answer yet"), "{said}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+}
+
 /// `orbd status` names a provider whose token Amp rejects, until it takes one.
 #[test]
 fn status_names_a_provider_whose_token_amp_rejects() {
