@@ -585,8 +585,8 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         ),
     );
     if let Some(m) = &o.r#move {
-        if m.phase.is_some() {
-            kv("move", m.line(now));
+        if let Some(l) = m.line(now) {
+            kv("move", l);
         }
         if let Some(p) = &m.problem {
             kv("move problem", p.clone());
@@ -945,24 +945,25 @@ impl MoveJson {
         n
     }
 
-    /// How far it is, in one line.
-    pub fn line(&self, now: u64) -> String {
+    /// How far it is, in one line. None if no move is under way: only copies are left then, or
+    /// a problem, and nothing has an age.
+    pub fn line(&self, now: u64) -> Option<String> {
         let or = |s: &Option<String>| s.clone().unwrap_or_default();
         let (from, to) = (or(&self.from), or(&self.to));
-        let mut l = match self.phase.as_deref() {
-            Some("pausing") => format!("to {to}: it is put to sleep on {from}"),
-            Some("waking") => format!("it ran before the move and is woken on {to}"),
-            Some("fencing") => format!("to {to}: {from} sets the orb aside"),
+        let mut l = match self.phase.as_deref()? {
+            "pausing" => format!("to {to}: it is put to sleep on {from}"),
+            "waking" => format!("it ran before the move and is woken on {to}"),
+            "fencing" => format!("to {to}: {from} sets the orb aside"),
             // Compressed: usually well below what the target writes.
-            Some("copying") => format!(
+            "copying" => format!(
                 "to {to}: copying, {} sent of at most {}",
                 gib(self.bytes),
                 gib(self.total_bytes)
             ),
-            Some("committed") => format!("to {to}: copied; waiting for {to} to take it over"),
-            Some("releasing") => format!("done: it is on {to}; {from} deletes its copy"),
-            Some("aborting") => format!("given up: it stays on {from}, which takes it back"),
-            p => p.unwrap_or("none").to_owned(),
+            "committed" => format!("to {to}: copied; waiting for {to} to take it over"),
+            "releasing" => format!("done: it is on {to}; {from} deletes its copy"),
+            "aborting" => format!("given up: it stays on {from}, which takes it back"),
+            p => p.to_owned(),
         };
         l += &format!(", for {}", age(self.age(now).as_millis() as u64));
         if let Some(e) = &self.last_error {
@@ -971,7 +972,7 @@ impl MoveJson {
         if let Some(at) = self.next_try_unix_ms {
             l += &format!("; next try in {}", age(at.saturating_sub(now)));
         }
-        l
+        Some(l)
     }
 }
 
@@ -993,7 +994,9 @@ async fn progress(socket: &Path, orb: &str) {
         let Some(m) = r.into_inner().orb.and_then(|o| o.r#move) else {
             continue;
         };
-        let line = MoveJson::from_pb(&m).line(unix_ms_now());
+        let Some(line) = MoveJson::from_pb(&m).line(unix_ms_now()) else {
+            continue;
+        };
         // Not again for the time that passed only.
         let what = line.split(", for ").next().unwrap_or_default().to_owned();
         if what != last {
@@ -1162,4 +1165,29 @@ fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, Cl
         })));
     }
     Ok(format!("{orb} {what}: {message}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A move that Amp ended leaves the target's part of the orb for a moment, and no phase.
+    #[test]
+    fn a_move_that_is_over_has_no_line() {
+        let mut m = pb::OrbMove {
+            copies: vec![pb::OrbCopy {
+                agent_id: "b".into(),
+                what: "part of it".into(),
+                stray: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(MoveJson::from_pb(&m).line(1_798_517_015_000), None);
+        (m.phase, m.from, m.to) = ("releasing".into(), "a".into(), "b".into());
+        m.began_unix_ms = 1_798_517_010_000;
+        assert_eq!(
+            MoveJson::from_pb(&m).line(1_798_517_015_000).unwrap(),
+            "done: it is on b; a deletes its copy, for 5s"
+        );
+    }
 }

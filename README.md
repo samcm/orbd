@@ -564,7 +564,9 @@ says whether it `moved`, and `running` is `false`.
 - If the agent finds that it cannot restore the memory, the orb stays asleep there with it, and its
   messages fail too. Move it to an agent that can, such as the one it came from.
 - Amp is not told. If the orb is away for longer than about 90 seconds, Amp may take it for
-  paused until the orb's connection is back.
+  paused until the orb's connection is back. As Amp behaves today, a move that takes longer than
+  about a minute is ended by Amp when somebody writes to the thread: the orb then wakes where it
+  was. Try it again when the thread is quiet.
 
 The old agent deletes its copy once the new one has looked at its files and said that it has
 the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was

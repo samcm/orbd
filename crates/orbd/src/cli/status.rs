@@ -347,7 +347,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 Problem::new(
                     Severity::Warning,
                     "orb_move_slow",
-                    format!("{id}: moving {}", m.line(now)),
+                    format!("{id}: moving {}", m.line(now).unwrap_or_default()),
                 )
                 .agent(host)
                 .orbs([id])
