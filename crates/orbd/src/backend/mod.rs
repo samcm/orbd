@@ -143,15 +143,23 @@ pub enum OperationStatus {
     Unknown,
 }
 
+/// What a host says of one orb it has.
+#[derive(Clone, Debug)]
+pub struct ObservedOrb {
+    pub id: crate::model::OrbId,
+    /// Of the last command for it that the host took.
+    pub generation: u64,
+    pub state: crate::model::OrbState,
+    /// It ran when its host stopped, and sleeps only for the host's restart: not asleep.
+    pub saved: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ReconcilePage {
     pub operations: Vec<(CommandKey, OperationStatus)>,
-    pub orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+    pub orbs: Vec<ObservedOrb>,
     /// What these orbs are, if all were asked for.
     pub definitions: Vec<crate::model::OrbDefinition>,
-    /// The host was shutting down when it answered: an orb it says sleeps may only be
-    /// saved, to run again once the host is back.
-    pub draining: bool,
     pub next_page_token: Option<String>,
 }
 
@@ -225,7 +233,7 @@ pub enum BackendEvent {
     OrbsObserved {
         asked_ms: Option<u64>,
         location: Location,
-        orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+        orbs: Vec<ObservedOrb>,
     },
 }
 

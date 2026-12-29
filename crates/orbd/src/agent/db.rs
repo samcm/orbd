@@ -175,6 +175,8 @@ pub struct OrbRow {
     pub highest_generation: u64,
     pub created: bool,
     pub last_state: Option<OrbState>,
+    /// It has a [`RestoreIntent`].
+    pub to_restore: bool,
 }
 
 fn json<T: Serialize>(v: &T) -> String {
@@ -605,7 +607,7 @@ pub fn list_restore_intents(conn: &Connection) -> rusqlite::Result<Vec<(OrbRow, 
         "SELECT {ORB_COLS}, restore_json FROM orbs WHERE restore_json IS NOT NULL ORDER BY orb_id"
     ))?;
     st.query_map([], |r| {
-        Ok((orb_from_row(r)?, from_json(&r.get::<_, String>(4)?)?))
+        Ok((orb_from_row(r)?, from_json(&r.get::<_, String>(5)?)?))
     })?
     .collect()
 }
@@ -650,10 +652,12 @@ fn orb_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrbRow> {
         highest_generation: r.get::<_, i64>(1)? as u64,
         created: r.get::<_, i64>(2)? != 0,
         last_state: state.map(|s| from_json(&s)).transpose()?,
+        to_restore: r.get(4)?,
     })
 }
 
-const ORB_COLS: &str = "orb_id, highest_generation, created, last_state_json";
+const ORB_COLS: &str =
+    "orb_id, highest_generation, created, last_state_json, restore_json IS NOT NULL";
 
 pub fn get_orb(conn: &Connection, orb: OrbId) -> rusqlite::Result<Option<OrbRow>> {
     conn.query_row(
@@ -677,7 +681,7 @@ pub fn list_orbs(conn: &Connection, after: &str, limit: usize) -> rusqlite::Resu
 /// happens to it next: an accepted operation that is not terminal, a maintenance
 /// restore intent, or a move to another agent.
 const CLAIMED_ORBS: &str = "SELECT orb_id, highest_generation, created, last_state_json,
-        restore_json IS NOT NULL OR EXISTS (
+        restore_json IS NOT NULL, restore_json IS NOT NULL OR EXISTS (
             SELECT 1 FROM receipts r WHERE r.orb_id = o.orb_id AND r.status = 'accepted')
         OR EXISTS (
             SELECT 1 FROM moves m WHERE m.orb_id = o.orb_id
@@ -685,7 +689,7 @@ const CLAIMED_ORBS: &str = "SELECT orb_id, highest_generation, created, last_sta
      FROM orbs o";
 
 fn claimed_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(OrbRow, bool)> {
-    Ok((orb_from_row(r)?, r.get(4)?))
+    Ok((orb_from_row(r)?, r.get(5)?))
 }
 
 /// Every orb, with whether it is claimed (see [`CLAIMED_ORBS`]).
@@ -758,6 +762,12 @@ pub fn last_activity(conn: &Connection) -> rusqlite::Result<HashMap<OrbId, u64>>
 }
 
 impl OrbRow {
+    /// It ran when the agent stopped, and sleeps only for the agent's restart.
+    pub fn saved(&self) -> bool {
+        let asleep = |s: &OrbState| matches!(s.last_known(), StableOrbState::Sleeping { .. });
+        self.to_restore && self.last_state.as_ref().is_some_and(asleep)
+    }
+
     pub fn is_deleted(&self) -> bool {
         matches!(
             self.last_state.as_ref().map(OrbState::last_known),

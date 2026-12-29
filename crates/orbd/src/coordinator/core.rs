@@ -10,8 +10,8 @@ use super::types::*;
 use super::wake::{Hold, Hook, Waker};
 use crate::backend::{
     Availability, BackendError, BackendEvent, CancelRequest, Closed, CommandDelivery,
-    CommandSecrets, ComputeBackend, OperationStatus, PlacementCandidate, PlacementRequest,
-    ReconcileQuery,
+    CommandSecrets, ComputeBackend, ObservedOrb, OperationStatus, PlacementCandidate,
+    PlacementRequest, ReconcileQuery,
 };
 use crate::config::coordinator::FLEET_BACKEND;
 use crate::model::*;
@@ -62,13 +62,11 @@ pub enum Msg {
     /// Orb states a host reported when it became available (see `reconcile_location`).
     OrbsReported {
         location: Location,
-        orbs: Vec<(OrbId, u64, OrbState)>,
+        orbs: Vec<ObservedOrb>,
         /// What they are, if asked for all of them.
         definitions: Vec<OrbDefinition>,
         /// When it was asked for them; None: it said so unasked.
         asked_ms: Option<u64>,
-        /// It was shutting down when it answered.
-        draining: bool,
     },
     /// `orbd orb pause|delete`: a job for one orb, queued as if Amp had sent it.
     /// Refusals arrive on `tx` as an error, results as dispatch events.
@@ -218,7 +216,7 @@ async fn list_orbs(
     location: &Location,
 ) -> std::result::Result<Msg, BackendError> {
     let asked_ms = Some(unix_ms_now());
-    let (mut orbs, mut page_token, mut draining) = (Vec::new(), None, false);
+    let (mut orbs, mut page_token) = (Vec::new(), None);
     let mut definitions = Vec::new();
     loop {
         fail::fail_point!("coordinator::list_orbs", |_| Err(
@@ -234,7 +232,6 @@ async fn list_orbs(
         let page = page.map_err(|_| BackendError::Unavailable("no answer in time".into()))??;
         orbs.extend(page.orbs);
         definitions.extend(page.definitions);
-        draining |= page.draining;
         match page.next_page_token {
             Some(t) if !t.is_empty() => page_token = Some(t),
             _ => {
@@ -243,7 +240,6 @@ async fn list_orbs(
                     orbs,
                     definitions,
                     asked_ms,
-                    draining,
                 });
             }
         }
@@ -393,10 +389,9 @@ impl Core {
                 orbs,
                 definitions,
                 asked_ms,
-                draining,
             } => {
                 let at = location.clone();
-                let done = self.orbs_reported(location.clone(), orbs, asked_ms, draining);
+                let done = self.orbs_reported(location.clone(), orbs, asked_ms);
                 match done.await {
                     Ok(()) => {
                         self.listed.insert(location);
@@ -2200,14 +2195,11 @@ impl Core {
     async fn orbs_reported(
         &mut self,
         location: Location,
-        orbs: Vec<(OrbId, u64, OrbState)>,
+        orbs: Vec<ObservedOrb>,
         asked_ms: Option<u64>,
-        draining: bool,
     ) -> Result<()> {
-        for (orb, generation, state) in orbs {
-            // Saved for the agent's restart, which it runs again after. One it says is stopped
-            // without its memory stays so.
-            let saved = draining && matches!(state.last_known(), StableOrbState::Sleeping { .. });
+        for o in orbs {
+            let (orb, generation, state, saved) = (o.id, o.generation, o.state, o.saved);
             self.copy_reported(&location, orb, generation, &state, saved)
                 .await?;
             let (loc, st, now) = (location.clone(), state.clone(), unix_ms_now());
@@ -2367,7 +2359,7 @@ impl Core {
                 location,
                 orbs,
             } => {
-                self.orbs_reported(location, orbs, asked_ms, false).await?;
+                self.orbs_reported(location, orbs, asked_ms).await?;
             }
         }
         Ok(())

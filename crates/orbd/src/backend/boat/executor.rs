@@ -23,7 +23,8 @@
 
 use super::api::{ApiError, Client, CreateSandbox, Sandbox};
 use crate::backend::{
-    BackendEvent, CommandDelivery, CommandSecrets, LogChunk, LogStream, OperationStatus,
+    BackendEvent, CommandDelivery, CommandSecrets, LogChunk, LogStream, ObservedOrb,
+    OperationStatus,
 };
 use crate::coordinator::db::Db;
 use crate::model::{
@@ -804,7 +805,12 @@ impl Executor {
             self.emit(BackendEvent::OrbsObserved {
                 asked_ms: Some(asked_ms),
                 location: parse(&location)?,
-                orbs: vec![(orb, generation as u64, state)],
+                orbs: vec![ObservedOrb {
+                    id: orb,
+                    generation: generation as u64,
+                    state,
+                    saved: false,
+                }],
             });
         }
         Ok(())

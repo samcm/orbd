@@ -28,8 +28,8 @@ mod transfer;
 
 use super::{
     Availability, BackendError, BackendEvent, BackendHandle, CancelRequest, CapabilityError,
-    CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, OperationStatus, PlacementCandidate,
-    PlacementRequest, ReconcilePage, ReconcileQuery,
+    CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, ObservedOrb, OperationStatus,
+    PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
@@ -135,8 +135,7 @@ struct Session {
     draining: bool,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
     cancel: CancellationToken,
-    /// Answered with whether the agent was draining by then.
-    pending_reconcile: HashMap<String, oneshot::Sender<(pb::ReconcileResponse, bool)>>,
+    pending_reconcile: HashMap<String, oneshot::Sender<pb::ReconcileResponse>>,
 }
 
 impl AgentSlot {
@@ -795,13 +794,10 @@ impl Inner {
                     .agents
                     .get_mut(agent)
                     .and_then(|s| s.session.as_mut())
-                    .and_then(|s| {
-                        let w = s.pending_reconcile.remove(&r.correlation_id)?;
-                        Some((w, s.draining))
-                    });
+                    .and_then(|s| s.pending_reconcile.remove(&r.correlation_id));
                 match waiter {
-                    Some((w, draining)) => {
-                        let _ = w.send((r, draining));
+                    Some(w) => {
+                        let _ = w.send(r);
                     }
                     None => tracing::debug!(%agent, "reconcile response with no waiter"),
                 }
@@ -1015,7 +1011,7 @@ impl ComputeBackend for FleetBackend {
                 .map_err(|_| BackendError::Unavailable(format!("agent {agent} session closed")))?;
             session.pending_reconcile.insert(correlation_id.clone(), tx);
         }
-        let (resp, draining) = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
+        let resp = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 return Err(BackendError::Unavailable(format!(
@@ -1037,10 +1033,7 @@ impl ComputeBackend for FleetBackend {
                 )));
             }
         };
-        let mut page =
-            page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))?;
-        page.draining = draining;
-        Ok(page)
+        page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))
     }
 
     async fn acknowledge_completion(
@@ -1239,14 +1232,16 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
     }
     let mut orbs = Vec::with_capacity(resp.orbs.len());
     for o in &resp.orbs {
-        orbs.push((
-            wire::orb_id(&o.orb_id)?,
-            o.generation,
-            o.state
+        orbs.push(ObservedOrb {
+            id: wire::orb_id(&o.orb_id)?,
+            generation: o.generation,
+            state: o
+                .state
                 .as_ref()
                 .ok_or_else(|| bad("orb state"))?
                 .try_into()?,
-        ));
+            saved: o.saved,
+        });
     }
     // One that makes no sense only leaves its orb without.
     let definitions = resp.definitions.iter().filter_map(|d| d.try_into().ok());
@@ -1254,7 +1249,6 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         operations,
         orbs,
         definitions: definitions.collect(),
-        draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
 }

@@ -305,8 +305,6 @@ async fn session_loop(
             .await;
     }
     super::moves::reports(sh, None).await?;
-    // Before any question is answered: what this agent says of its orbs while it is
-    // draining is taken differently.
     sh.send_control(heartbeat(sh));
     let every = Duration::from_millis(heartbeat_ms.max(50));
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -576,6 +574,7 @@ fn orb_observation(row: &db::OrbRow) -> pb::OrbObservation {
         orb_id: row.orb_id.to_string(),
         generation: row.highest_generation,
         state: Some(orb_state_pb(row.last_state.as_ref())),
+        saved: row.saved(),
     }
 }
 
