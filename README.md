@@ -920,8 +920,9 @@ an orb. So make sure that the old one is off.
 
 **What is covered.** The disk of an orb that is asleep or stopped, soon after it went to
 rest. Each backup reads all of the disk that is in use, at idle priority. It sends all of it
-the first time and after the orb came to another agent, and else only what changed. An orb that is
-used meanwhile wakes at once. Not covered:
+the first time and after a move to another agent, which does not build on what another one stored;
+else, also after a restore, only what changed. An orb that is used meanwhile wakes at once. Not
+covered:
 
 - running orbs, until they rest: what one did since its last backup is only on its host;
 - memory: a restored orb boots from its disk, without its processes;
@@ -937,9 +938,10 @@ the agent is back.
 
 **Checking.** At its start and once a day the coordinator compares what the store lists with what
 the backups need. `orbd orb check-backup <orb>`, or `--all`, also reads everything back and
-checks it, on the orb's agent, and exits 6 if something is damaged. What is missing or damaged is stored
-again by the orb's next backup, at once if the orb is at rest. If the newest record of an orb cannot
-be read, a restore uses the one before, and says so.
+checks it, on the orb's agent. It exits 6 if something is damaged, and 5 if nothing is but a
+backup was not checked because the store or the agent cannot be reached. What is missing or
+damaged is stored again by the orb's next backup, at once if the orb is at rest. If the newest
+record of an orb cannot be read, a restore uses the one before, and says so.
 
 **Size.** This version deletes nothing from the store: not what later backups replaced, not
 deleted orbs. Each backup adds what changed on the disk, compressed, so a busy fleet can add

@@ -173,17 +173,17 @@ impl Inner {
             .map_err(|_| away())?;
         let report = loop {
             tokio::select! {
-                r = &mut rx => break r.map_err(|_| Status::aborted("the check was given up"))?,
+                r = &mut rx => break r.map_err(|_| Status::unavailable("the check was given up"))?,
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             if self.session_of(&agent) != Some(session) {
-                return Err(Status::aborted(format!(
+                return Err(Status::unavailable(format!(
                     "{agent} disconnected during the check"
                 )));
             }
             let heard = b.now().checks.get(&id).map(|c| c.heard);
             if heard.is_none_or(|h| h.elapsed() > super::SILENT) {
-                return Err(Status::aborted(format!("{agent} does not go on")));
+                return Err(Status::unavailable(format!("{agent} does not go on")));
             }
         };
         drop(under);
@@ -195,8 +195,9 @@ impl Inner {
         b.mark_bad(&self.db, orb, out.damaged.clone())
             .await
             .map_err(failed)?;
-        if !report.error.is_empty() {
-            return Err(Status::aborted(format!("{agent}: {}", report.error)));
+        // Damage that was found counts, also if the rest was not read.
+        if !report.error.is_empty() && out.damaged.is_empty() {
+            return Err(Status::unavailable(format!("{agent}: {}", report.error)));
         }
         if out.damaged.is_empty() {
             let (name, now) = (row.name, unix_ms_now() as i64);

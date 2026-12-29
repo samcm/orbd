@@ -1115,6 +1115,11 @@ fn damage_in_the_store() {
         "{}",
         r.stdout
     );
+    // Damage is one thing, a store that does not answer another.
+    s.with(|s| s.fail = Some(503));
+    let r = check();
+    s.with(|s| s.fail = None);
+    assert_eq!((r.code, r.stdout.contains("not checked")), (5, true));
     // It repairs itself, though the orb was not used.
     wait_backup(&c);
     assert_ok(&check(), "check of the next one");

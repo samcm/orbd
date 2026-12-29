@@ -1259,14 +1259,14 @@ pub async fn use_bucket(socket: &Path, json: bool) -> Result<String, CliError> {
     })
 }
 
-/// `orbd orb check-backup`: what is left to print, as the text comes line by line, and
-/// whether every backup is as it was stored. `orb`: None for all.
+/// `orbd orb check-backup`: what is left to print, as the text comes line by line, and what is
+/// wrong: damage, or else why a backup was not checked. `orb`: None for all.
 pub async fn check_backups(
     socket: &Path,
     orb: Option<&str>,
     on: &str,
     json: bool,
-) -> Result<(String, bool), CliError> {
+) -> Result<(String, Option<CliError>), CliError> {
     let mut client = orbs_client(socket).await?;
     let orbs = match orb {
         Some(o) => vec![o.to_owned()],
@@ -1276,7 +1276,7 @@ pub async fn check_backups(
             r.orbs.into_iter().map(|o| o.orb_id).collect()
         }
     };
-    let (mut all, mut good) = (Vec::new(), true);
+    let (mut all, mut damaged, mut unchecked) = (Vec::new(), false, None);
     // One after the other: each reads as fast as the network allows.
     for orb in orbs {
         let ask = pb::CheckBackupRequest {
@@ -1287,7 +1287,7 @@ pub async fn check_backups(
             Ok(r) => {
                 let r = r.into_inner();
                 let n = r.damaged.len();
-                good &= n == 0;
+                damaged |= n > 0;
                 let line = match n {
                     0 => format!(
                         "{}  as it was stored: {} read on {}",
@@ -1310,7 +1310,9 @@ pub async fn check_backups(
                 (line, value)
             }
             Err(s) => {
-                good = false;
+                unchecked.get_or_insert_with(|| {
+                    CliError::from_status(&s, Some(&format!("{orb} not checked")))
+                });
                 (
                     format!("{orb}  not checked: {}", s.message()),
                     serde_json::json!({ "orb": orb, "error": s.message() }),
@@ -1326,7 +1328,11 @@ pub async fn check_backups(
         true => to_json(&serde_json::json!({ "checked": all })),
         false => String::new(),
     };
-    Ok((out, good))
+    let wrong = match damaged {
+        true => Some(super::status::unhealthy()),
+        false => unchecked,
+    };
+    Ok((out, wrong))
 }
 
 fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, CliError> {

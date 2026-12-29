@@ -303,7 +303,8 @@ enum OrbCommand {
     /// Read an orb's last backup back from the store and check all of it, on the orb's own
     /// agent. Takes about as long as a restore, and changes nothing but what is known: if
     /// something is missing or damaged, the orb's next backup stores that again. Exit 6 if a
-    /// backup is damaged or could not be checked.
+    /// backup is damaged; if none is, but one could not be checked, the code says why (5: the
+    /// store or the agent cannot be reached).
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     CheckBackup {
         /// Amp orb id (`amp-<thread id>`), thread id (`T-<uuid>`) or internal id, exactly.
@@ -799,11 +800,11 @@ fn main() -> anyhow::Result<()> {
             op,
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            let (out, good) =
+            let (out, wrong) =
                 orbd::cli::orbs::check_backups(&socket, orb.as_deref(), &on, op.json).await?;
-            if !good {
+            if let Some(e) = wrong {
                 print!("{out}");
-                return Err(orbd::cli::status::unhealthy());
+                return Err(e);
             }
             Ok(out)
         }),
