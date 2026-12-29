@@ -147,16 +147,18 @@ fn an_orb_that_lacks_some_of_its_memory_is_not_given_up() {
     given_up("memory");
 }
 
-/// The orb went to sleep `days` ago, by the coordinator's database, which is as old.
-fn slept_ago(c: &Cluster, days: u64) {
+/// The orb went to sleep `days` ago, by the coordinator's database, which is `age` days old.
+fn slept_ago(c: &Cluster, days: u64, age: f64) {
     let db = rusqlite::Connection::open(&db_files(c)[0]).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let ms = now.unwrap().as_millis() as i64 - days as i64 * 86_400_000;
+    let now = now.unwrap().as_millis() as i64;
+    let ms = now - days as i64 * 86_400_000;
     let slept = "UPDATE orbs SET observation_json =
                  json_set(observation_json, '$.observed_at_unix_ms', ?1)";
     assert_eq!(db.execute(slept, [ms]).unwrap(), 1);
     let noted = "INSERT OR REPLACE INTO meta(key, value) VALUES ('clock_noted_ms', ?1)";
-    db.execute(noted, [ms]).unwrap();
+    db.execute(noted, [now - (age * 86_400_000.0) as i64])
+        .unwrap();
     db.execute("DELETE FROM requests", []).unwrap();
     let _ = db.pragma_update(None, "wal_checkpoint", "TRUNCATE");
 }
@@ -165,9 +167,9 @@ fn asks(c: &Cluster) -> bool {
     status.contains("no orb is deleted for sleeping long")
 }
 
-/// The coordinator's database is put back from a copy of a month ago, when the orb slept. It was
+/// The coordinator's database is put back from a copy of `age` days ago, when the orb slept. It was
 /// used since. `away`: its agent is back only later.
-fn an_old_database(with_store: bool, away: bool) {
+fn an_old_database(age: f64, with_store: bool, away: bool) {
     let store = Store::new("");
     let mut c = Cluster::new(&[A], 4);
     if with_store {
@@ -181,7 +183,7 @@ fn an_old_database(with_store: bool, away: bool) {
     }
     let id = c.orb_id("amp-1");
     c.kill_coordinator();
-    slept_ago(&c, 31);
+    slept_ago(&c, 31, age);
     let kept: Vec<_> = db_files(&c).iter().map(|f| std::fs::read(f).ok()).collect();
     c.start_coordinator("");
     c.wait_connected(1);
@@ -199,22 +201,38 @@ fn an_old_database(with_store: bool, away: bool) {
     put_db_back(&c, &kept);
     c.start_coordinator("");
     std::thread::sleep(A_LOOK);
-    assert!(asks(&c));
+    // One of less than a day shows by what others know: nobody is there yet.
+    assert_eq!(asks(&c), age > 1.0 || with_store || !away);
     if away {
         c.start_agent(A, "");
         c.wait_connected(1);
         std::thread::sleep(A_LOOK);
+        assert!(asks(&c));
     }
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    assert!(!log.contains("idle TTL"));
     let path = payload_file(&state_dir(&c, A), id);
     assert!(has_orb(&c, A, id) && std::fs::read(path).unwrap() == was);
 }
 #[test]
 fn an_old_database_deletes_no_orb_that_was_used() {
-    an_old_database(false, true);
+    an_old_database(31.0, false, true);
+}
+#[test]
+fn a_database_of_yesterday_deletes_no_orb_that_was_used() {
+    an_old_database(0.8, false, false);
+}
+#[test]
+fn a_database_of_yesterday_deletes_no_orb_of_an_agent_that_is_away() {
+    an_old_database(0.8, false, true);
+}
+#[test]
+fn a_database_of_yesterday_deletes_no_stored_orb_that_was_used() {
+    an_old_database(0.8, true, false);
 }
 #[test]
 fn an_old_database_deletes_no_stored_orb_that_was_used() {
-    an_old_database(true, false);
+    an_old_database(31.0, true, false);
 }
 
 /// The clock is far from what the database says: nothing goes until an operator has looked. Then
@@ -226,7 +244,7 @@ fn a_clock_that_jumped() {
     stored_on(&c, A);
     let id = c.orb_id("amp-1");
     c.kill_coordinator();
-    slept_ago(&c, 2000);
+    slept_ago(&c, 2000, 2000.0);
     c.start_coordinator("");
     c.wait_connected(1);
     store_open(&c);

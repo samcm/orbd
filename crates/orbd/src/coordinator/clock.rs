@@ -3,9 +3,10 @@
 //!
 //! The time is noted in the database every minute. Where the clock says something else than that
 //! note and the time that passed since, one of the two is wrong: the clock was set, the database is
-//! from an old copy, or the coordinator was off for long. By either, an orb that was used today can
-//! look as if it had slept for a month. So none is deleted for that until an operator has looked
-//! (`orbd agent confirm-hosts`).
+//! from an old copy, or the coordinator was off for long. A copy of less than a day shows as soon as
+//! an agent or the store knows of later commands than the database. By any of these, an orb that was
+//! used today can look as if it had slept for a month. So none is deleted for that until an operator
+//! has looked (`orbd agent confirm-hosts`).
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -70,6 +71,18 @@ pub(super) fn look(c: &mut Connection, expected: Option<u64>, now: u64) -> Resul
     let is = held(&tx)?.is_some();
     tx.commit()?;
     Ok(is)
+}
+
+/// An agent or the store knows of later commands than this database: it is an old copy.
+pub(crate) fn behind(c: &Connection, now: u64) -> Result<()> {
+    if held(c)?.is_none() {
+        tracing::warn!(
+            "this database is an old copy: no orb is deleted for sleeping long until `orbd agent \
+             confirm-hosts`"
+        );
+        set(c, HELD, now)?;
+    }
+    Ok(())
 }
 
 /// Since when nothing is deleted for sleeping long, if so.

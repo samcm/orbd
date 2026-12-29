@@ -2960,7 +2960,10 @@ impl Core {
     /// abandoned orbs keep their disks forever. A later spawn of the same orb creates a
     /// fresh one.
     async fn reclaim_idle(&mut self, now: u64) -> Result<()> {
-        let held = self.look_at_clock(now).await?;
+        // Until the store was read and an orb's agent has listed its orbs, this database may be an
+        // old copy of which nobody has said so yet.
+        let read = self.backups.as_ref().is_none_or(|b| b.is_ready());
+        let held = self.look_at_clock(now).await? || !read;
         let Some(ttl) = self.policy.idle_orb_ttl.filter(|_| !held) else {
             return Ok(());
         };
@@ -2969,7 +2972,9 @@ impl Core {
             .retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let idle = self.db.call(move |c| store::idle_orbs(c, cutoff)).await?;
         for orb in idle {
-            let unclear = self.unknown_orbs.keys().any(|(_, id)| *id == orb.id);
+            let away = matches!(orb.location, Location::Fleet { .. })
+                && !self.listed.contains(&orb.location);
+            let unclear = away || self.unknown_orbs.keys().any(|(_, id)| *id == orb.id);
             if unclear || self.last_reclaim.contains_key(&orb.id) {
                 continue;
             }

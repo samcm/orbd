@@ -261,6 +261,9 @@ pub(super) fn catch_up(
         bail!("orb {orb} is gone");
     };
     crate::backend::fleet::backup::used_elsewhere(&tx, orb, generation, now)?;
+    if generation > rec.last_issued_generation {
+        super::clock::behind(&tx, now)?;
+    }
     tx.execute(
         "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
         params![orb.to_string(), generation as i64],

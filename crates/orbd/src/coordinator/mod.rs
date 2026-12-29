@@ -13,7 +13,7 @@
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
-mod clock;
+pub(crate) mod clock;
 mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;

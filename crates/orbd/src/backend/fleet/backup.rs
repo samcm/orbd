@@ -882,6 +882,16 @@ fn used_after(c: &Connection, orb: OrbId, whole: Option<&Row>) -> Result<Option<
     }
 }
 
+/// The store was read: whether it knows of later commands than this database.
+fn compare(c: &Connection) -> Result<()> {
+    for (id, word) in words(c, None)? {
+        if store::get_orb(c, id)?.is_some_and(|o| o.last_issued_generation < word.generation) {
+            return crate::coordinator::clock::behind(c, unix_ms_now());
+        }
+    }
+    Ok(())
+}
+
 /// What the store does not say yet of an orb that it has records of.
 struct Unsaid {
     orb: OrbId,
@@ -1167,6 +1177,7 @@ impl Backups {
         let listed = self.remote.list("records/").await?;
         let first = !others && listed.is_empty();
         self.sync(db, listed, use_bucket).await?;
+        db.call(|c| compare(c)).await?;
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
         }
