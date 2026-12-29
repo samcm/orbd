@@ -648,16 +648,26 @@ pub(super) enum Latest {
 
 impl Core {
     /// Every start asks this first. This database may be an old one that was put back, or the orb
-    /// used by another coordinator; what the store has tells. While the store is away for longer
-    /// than a moment, nothing does, and the database is believed: else no orb could wake then.
+    /// used by another coordinator; what the store has tells. Until this process has read that,
+    /// or if the store is not this coordinator's any more, no orb that is in the store starts.
+    /// For one that is on a host, the database is believed after a moment.
     pub(super) async fn latest(&self, orb: &OrbRecord) -> Result<Latest> {
+        let stored = orb.location.stored().is_some();
+        let unread = |why: &str| {
+            let m = format!("the orb is in the store, which this coordinator has not read: {why}");
+            Latest::No(refuse(FailureCode::BackendUnavailable, m))
+        };
         let Some(store) = self.backups.as_ref().filter(|s| s.is_configured()) else {
-            return Ok(Latest::Yes);
+            return Ok(match stored {
+                true => unread("none is configured"),
+                false => Latest::Yes,
+            });
         };
         if !store.is_ready() {
-            return Ok(match self.pulls.started.elapsed() < SETTLE {
-                true => Latest::Asked,
-                false => Latest::Yes,
+            return Ok(match (self.settling(), stored) {
+                (true, _) => Latest::Asked,
+                (false, true) => unread(&store.problem().unwrap_or_else(|| "not yet".into())),
+                (false, false) => Latest::Yes,
             });
         }
         Ok(match store.later(orb).await? {

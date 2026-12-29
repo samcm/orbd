@@ -2248,6 +2248,32 @@ fn a_move_without_the_store() {
     assert!(runs(&c, B, id) && !runs(&c, A, id));
 }
 
+/// A coordinator that has not read the store since its start may have an old database: an orb in
+/// the store does not wake, although a host has a copy. One that has read it does not need it for
+/// that.
+#[test]
+fn a_store_that_was_not_read() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 2);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    restart(&mut c, "", 0);
+    c.wait_connected(1);
+    refused(
+        &c.dispatch("spawn", "amp-1", &[]),
+        "the orb is in the store, which this coordinator has not read",
+    );
+    s.with(|s| s.fail = None);
+    wait_until(LONG, "it to wake, once the store is back", || {
+        c.dispatch("spawn", "amp-1", &[]).code == 0
+    });
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+    s.with(|s| s.fail = Some(503));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "with the store away");
+}
+
 /// The key is not there yet and one orb is taken over: other threads still get no new orbs, nor
 /// before all hosts are back.
 #[test]
