@@ -549,9 +549,11 @@ offerings:
     fn opened(&self, agent: &str, id: &str) -> bool {
         let runs = self.agents.get(agent).is_some_and(|a| a.is_some());
         let from = self.agent_log_from.get(agent).copied().unwrap_or(0);
+        // Some tests have the agent log JSON.
         runs && self
             .log_since(&format!("agent-{agent}.log"), from)
-            .contains(&format!("control session established session_id={id}"))
+            .lines()
+            .any(|l| l.contains("control session established") && l.contains(id))
     }
 
     fn log_len(&self, file: &str) -> u64 {
