@@ -799,7 +799,7 @@ struct Unsaid {
 fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
     // Where these are is not decided.
     let mut busy = c.prepare_cached(
-        "SELECT 1 FROM commands WHERE orb_id = ?1 AND status IN ('pending', 'unknown')
+        "SELECT 1 FROM commands WHERE orb_id = ?1 AND status <> 'terminal' AND accepted_ms IS NULL
             AND json_extract(action_json, '$.kind') IN ('spawn', 'resume') AND created_ms > ?2",
     )?;
     let mut overruled = c.prepare_cached("SELECT 1 FROM overruled WHERE orb_id = ?1")?;

@@ -178,6 +178,8 @@ CREATE TABLE backups (
     pool TEXT,
     -- The agent that an operator sent it to: it wakes there, if that can take it.
     prefer TEXT,
+    -- And whether also if that loses its programs.
+    prefer_loses INTEGER NOT NULL DEFAULT 0,
     -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
     orb_json TEXT NOT NULL
 );

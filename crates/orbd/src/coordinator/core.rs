@@ -1104,6 +1104,15 @@ impl Core {
         if replaced.is_some() {
             orb = None;
         }
+        // Nobody asks for this one again, and its host may not have come back to this process yet.
+        if matches!(head.action, ReqAction::Resume)
+            && self.settling()
+            && planned
+                .as_ref()
+                .is_err_and(|r| r.code == FailureCode::BackendUnavailable)
+        {
+            return Ok(Step::Waiting);
+        }
         let wakes =
             spawn && self.waker.is_some() && self.on_fleet(orb.as_ref(), offering.as_ref(), true);
         let plan = match planned {
@@ -1133,6 +1142,9 @@ impl Core {
         self.db.call(move |c| store::create_command(c, &p)).await?;
         crate::crash_point!("coordinator::command_committed");
         report.report(&head.amp_orb_id, true);
+        if let Some(m) = report.loses {
+            self.send_progress(head.invocation_id, m.into());
+        }
         if let Some((old, why)) = replaced {
             tracing::info!(orb = %old.id, new_orb = %orb_id, amp_orb_id = %head.amp_orb_id, location = ?old.location, reason = %why, "spawn of an orb that never started: placing it anew");
             metrics::counter!("orbd_unstarted_orbs_replaced_total").increment(1);
@@ -1772,6 +1784,7 @@ impl Core {
                     kept_for_wakes,
                     wake_in_vain: false,
                     last_resort: false,
+                    loses: None,
                 };
                 Ok(Ok(plan))
             }
@@ -3013,23 +3026,7 @@ impl Core {
         now: u64,
         tx: Option<EventTx>,
     ) -> Result<()> {
-        let due = Deadlines::from_start(action.budget(), now);
-        let req = Req {
-            invocation_id: InvocationId::generate(),
-            offering_id: orb.offering_id.clone(),
-            amp_endpoint: orb.identity.amp_endpoint.clone(),
-            amp_orb_id: orb.identity.amp_orb_id.clone(),
-            action,
-            fingerprint: Some(by),
-            seq: 0,
-            start_ms: due.start_ms,
-            work_deadline_ms: due.work_ms,
-            cleanup_deadline_ms: due.cleanup_ms,
-            dispatch_deadline_ms: due.dispatch_ms,
-            status: ReqStatus::Queued,
-            operation_id: None,
-            result: None,
-        };
+        let req = job(orb, action, by, now);
         let inv = req.invocation_id;
         self.db
             .call(move |c| store::insert_request(c, &req, None))
@@ -3039,6 +3036,27 @@ impl Core {
         }
         self.evaluate_orb(orb).await;
         Ok(())
+    }
+}
+
+/// A job of orbd's own for `orb`.
+pub(super) fn job(orb: &OrbRecord, action: ReqAction, by: String, now: u64) -> Req {
+    let due = Deadlines::from_start(action.budget(), now);
+    Req {
+        invocation_id: InvocationId::generate(),
+        offering_id: orb.offering_id.clone(),
+        amp_endpoint: orb.identity.amp_endpoint.clone(),
+        amp_orb_id: orb.identity.amp_orb_id.clone(),
+        action,
+        fingerprint: Some(by),
+        seq: 0,
+        start_ms: due.start_ms,
+        work_deadline_ms: due.work_ms,
+        cleanup_deadline_ms: due.cleanup_ms,
+        dispatch_deadline_ms: due.dispatch_ms,
+        status: ReqStatus::Queued,
+        operation_id: None,
+        result: None,
     }
 }
 
@@ -3838,6 +3856,8 @@ pub(super) struct PlacementReport {
     wake_in_vain: bool,
     /// No host can take the orb that should: one that has it and should not may.
     pub(super) last_resort: bool,
+    /// What to say of an orb that starts without the programs it slept with.
+    pub(super) loses: Option<&'static str>,
 }
 
 impl PlacementReport {

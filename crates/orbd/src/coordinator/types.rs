@@ -267,6 +267,8 @@ pub struct CmdRow {
     pub command_digest: String,
     pub fingerprint: Option<String>,
     pub status: CmdStatus,
+    /// Its host has said that it took it, whatever is known of it since.
+    pub accepted: bool,
     pub outcome: Option<CommandOutcome>,
     pub submitted_ms: Option<u64>,
     pub work_deadline_ms: u64,
@@ -409,6 +411,7 @@ mod tests {
             command_digest: String::new(),
             fingerprint: None,
             status: CmdStatus::Accepted,
+            accepted: true,
             outcome: None,
             submitted_ms: None,
             work_deadline_ms,

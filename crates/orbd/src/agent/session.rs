@@ -485,34 +485,32 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
             generation: c.generation,
         })
         .unwrap_or_default();
-    if sh.draining.is_cancelled() {
-        // Shutting down: known operations replay, new ones wait for the next start.
-        let known = match CommandKey::try_from(&raw_key) {
-            Ok(k) => {
-                let op = k.operation_id;
-                sh.db.call(move |c| db::get_receipt(c, op)).await?
-            }
-            Err(_) => None,
-        };
-        match known {
-            Some(r) => {
-                sh.send_control(accepted_event(raw_key));
-                if r.terminal {
-                    sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
-                }
-            }
-            None => sh.send_control(rejected_event(
-                raw_key,
-                FailureCode::BackendUnavailable,
-                "agent is shutting down".into(),
-            )),
-        }
-        return Ok(());
-    }
-    let p = match parse_delivery(sh, &d) {
+    let parsed = match sh.draining.is_cancelled() {
+        true => Err((
+            FailureCode::BackendUnavailable,
+            "agent is shutting down".into(),
+        )),
+        false => parse_delivery(sh, &d),
+    };
+    let p = match parsed {
         Ok(p) => p,
         Err((code, msg)) => {
-            sh.send_control(rejected_event(raw_key, code, msg));
+            // One that was taken is never refused later: the orb would pass for unused.
+            let known = match CommandKey::try_from(&raw_key) {
+                Ok(k) => {
+                    let op = k.operation_id;
+                    sh.db.call(move |c| db::get_receipt(c, op)).await?
+                }
+                Err(_) => None,
+            };
+            let Some(r) = known else {
+                sh.send_control(rejected_event(raw_key, code, msg));
+                return Ok(());
+            };
+            sh.send_control(accepted_event(raw_key));
+            if r.terminal {
+                sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
+            }
             return Ok(());
         }
     };

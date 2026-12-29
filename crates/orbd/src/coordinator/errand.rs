@@ -10,7 +10,7 @@
 //! the store has it. From then on, and all along if the orb ran, the spawn waits and wakes the
 //! orb on the agent it goes to.
 
-use super::core::{Core, Refusal, gib, state_label};
+use super::core::{Core, Refusal, gib, job, state_label};
 use super::hosts::{OrbReply, name, not_ours, other_pool};
 use super::store;
 use super::types::*;
@@ -560,32 +560,41 @@ impl Core {
             s.no_hurry(id);
         }
         let to = name(&e.to);
-        let (agent, pool) = (to.clone(), e.change_pool);
+        let (agent, pool, loses) = (to.clone(), e.change_pool, e.lose_processes);
+        let slept = e.ran && e.paused;
         let there = end.is_ok();
         let host_pool = self.errand_pool(&e.to, id).await?;
-        let orb = self
+        let (orb, wakes) = self
             .db
             .call(move |c| {
                 let tx = c.transaction()?;
                 tx.execute("DELETE FROM errands WHERE orb_id = ?1", [id.to_string()])?;
                 if there {
                     tx.execute(
-                        "UPDATE backups SET prefer = ?2,
+                        "UPDATE backups SET prefer = ?2, prefer_loses = ?5,
                             pool = CASE WHEN ?3 THEN coalesce(?4, pool) ELSE pool END
                          WHERE orb_id = ?1 AND complete = 1",
                         params![
                             id.to_string(),
                             agent,
                             pool,
-                            host_pool.map(|p| p.to_string())
+                            host_pool.map(|p| p.to_string()),
+                            loses
                         ],
                     )?;
                 }
                 let orb = store::get_orb(&tx, id)?;
+                let wakes = orb.as_ref().filter(|o| !there && slept && asleep(o));
+                if let Some(o) = wakes {
+                    let by = store::by_operator(id);
+                    store::add_request(&tx, &job(o, ReqAction::Resume, by, unix_ms_now()))?;
+                }
+                let wakes = wakes.is_some();
                 tx.commit()?;
-                Ok(orb)
+                Ok((orb, wakes))
             })
             .await?;
+        crate::crash_point!("coordinator::errand::ended");
         let amp = orb.as_ref().map(|o| o.identity.amp_orb_id.to_string());
         let amp = amp.unwrap_or_else(|| id.to_string());
         let answer = match end {
@@ -601,7 +610,6 @@ impl Core {
                     Some((at, None)) => format!("on {}", name(at)),
                     _ => "in the store".into(),
                 };
-                let wakes = orb.as_ref().is_some_and(|o| e.ran && asleep(o));
                 let then = if wakes { ", and is woken" } else { "" };
                 Err(GrpcStatus::aborted(format!(
                     "{}it did not get to {to}: {why}. It is {at}{then}",
@@ -609,14 +617,11 @@ impl Core {
                 )))
             }
         };
-        let failed = answer.is_err();
         if let Some(reply) = e.reply.take() {
             let _ = reply.send(answer);
         }
-        if let Some(orb) = orb.filter(|o| failed && e.ran && e.paused && asleep(o)) {
-            let by = store::by_operator(id);
-            self.queue_job(&orb, ReqAction::Resume, by, unix_ms_now(), None)
-                .await?;
+        if let Some(orb) = orb.filter(|_| wakes) {
+            self.evaluate_orb(&orb).await;
         }
         Ok(())
     }

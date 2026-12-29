@@ -9,6 +9,7 @@
 //! [`BackendEvent::Copies`]: crate::backend::BackendEvent::Copies
 
 use super::core::{Core, PlacementReport, Refusal, refuse};
+use super::pull::{self, Able};
 use super::store;
 use super::types::*;
 use crate::backend::PlacementCandidate;
@@ -158,13 +159,15 @@ impl Core {
         Some(offering.pool.clone())
     }
 
-    /// The agent that an operator sent it to.
-    async fn preferred(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Option<String>> {
+    /// The agent that an operator sent it to, and whether also at the price of its programs.
+    async fn preferred(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Option<(String, bool)>> {
         let (id, version) = (orb.id, v.clone());
         let get = move |c: &mut Connection| {
-            let sql = "SELECT prefer FROM backups WHERE orb_id = ?1 AND version = ?2";
-            let row = c.query_row(sql, params![id.to_string(), version.0], |r| r.get(0));
-            Ok(row.optional()?.flatten())
+            let sql = "SELECT prefer, prefer_loses FROM backups
+                       WHERE orb_id = ?1 AND version = ?2 AND prefer IS NOT NULL";
+            let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+            Ok(c.query_row(sql, params![id.to_string(), version.0], get)
+                .optional()?)
         };
         self.db.call(get).await
     }
@@ -201,7 +204,8 @@ impl Core {
 
     /// A host with a copy of `orb`, stored as `v`, that can run a command for it; one that
     /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
-    /// the store, is asked only if no other host can take the orb.
+    /// the store, is asked only if no other host can take the orb. One that cannot restore its
+    /// memory does not count while any other host can ([`Able`]), with a copy or without.
     pub(super) async fn room_at_a_copy(
         &self,
         orb: &OrbRecord,
@@ -211,9 +215,17 @@ impl Core {
     ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
         let mut no = None;
         let pool = self.home_pool(orb, v).await?;
-        let needs = match (&self.backups, starts) {
-            (Some(s), true) => s.stored(orb.id, v).await.ok().and_then(|s| s.memory),
+        let s = match (&self.backups, starts) {
+            (Some(s), true) => s.stored(orb.id, v).await.ok(),
             _ => None,
+        };
+        let s = s.filter(|s| s.memory.is_some());
+        let keeps = match &s {
+            Some(s) => {
+                let able = self.hosts_for(orb, s, self.settling()).await?.able;
+                !matches!(able, Able::Nowhere)
+            }
+            None => false,
         };
         let mut hosts = Vec::new();
         let errand = self.errands.get(&orb.id).map(|e| &e.to);
@@ -244,18 +256,28 @@ impl Core {
                 no = away(m);
                 continue;
             }
-            let memory = needs
-                .as_ref()
-                .zip(host.store)
-                .map(|(n, h)| n.needs == h.memory);
-            let named = prefer.as_ref() == Some(&its);
-            hosts.push(((!named, memory == Some(false)), at));
+            let named = prefer.as_ref().filter(|(a, _)| *a == its);
+            let loses = s.as_ref().filter(|s| {
+                let needs = s.memory.as_ref().map(|m| &m.needs);
+                host.store
+                    .as_ref()
+                    .is_some_and(|h| Some(&h.memory) != needs)
+            });
+            let told = errand.is_some() || named.is_some_and(|(_, loses)| *loses);
+            if loses.is_some() && keeps && !told {
+                no = away(format!("{its} has the orb, but cannot restore its memory"));
+                continue;
+            }
+            hosts.push((named.is_none(), at, loses.map(pull::boots_from_disk)));
         }
-        // The one first that an operator named, and those that keep its programs.
-        hosts.sort_by_key(|(last, _)| *last);
-        for (_, at) in hosts {
+        // The one first that an operator named.
+        hosts.sort_by_key(|(last, ..)| *last);
+        for (_, at, loses) in hosts {
             match self.room_at(orb, &at, starts, report).await? {
-                Ok(c) => return Ok(Ok(c)),
+                Ok(c) => {
+                    report.loses = loses;
+                    return Ok(Ok(c));
+                }
                 Err(r) => no = Some(r),
             }
         }

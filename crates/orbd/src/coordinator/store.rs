@@ -64,7 +64,7 @@ fn orb_row(row: &Row) -> rusqlite::Result<OrbRecord> {
 
 const CMD_COLS: &str = "operation_id, orb_id, generation, action_json, command_digest, fingerprint, \
                         status, outcome_json, submitted_ms, work_deadline_ms, cleanup_deadline_ms, \
-                        cancel_requested_ms, location_json, version";
+                        cancel_requested_ms, location_json, version, accepted_ms IS NOT NULL";
 
 fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
     let status: String = row.get(6)?;
@@ -83,6 +83,7 @@ fn cmd_row(row: &Row) -> rusqlite::Result<CmdRow> {
         cancel_requested_ms: u_opt(row, 11)?,
         location: de(row, 12)?,
         version: row.get::<_, Option<String>>(13)?.map(OrbVersion),
+        accepted: row.get(14)?,
     })
 }
 
@@ -1286,7 +1287,20 @@ pub fn insert_request(
     sealed: Option<(String, Vec<u8>)>,
 ) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
+    add_request(&tx, req)?;
+    if let Some((owner, bytes)) = sealed {
+        tx.execute(
+            "INSERT INTO secret_payloads(owner, sealed, created_ms) VALUES (?1, ?2, ?3)",
+            params![owner, bytes, unix_ms_now() as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// One without secrets, as part of the caller's transaction.
+pub fn add_request(c: &Connection, req: &Req) -> Result<()> {
+    c.execute(
         "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id, action_json,
             fingerprint, status, start_ms, work_deadline_ms, cleanup_deadline_ms,
             dispatch_deadline_ms, operation_id)
@@ -1306,13 +1320,6 @@ pub fn insert_request(
             req.operation_id.map(|o| o.to_string()),
         ],
     )?;
-    if let Some((owner, bytes)) = sealed {
-        tx.execute(
-            "INSERT INTO secret_payloads(owner, sealed, created_ms) VALUES (?1, ?2, ?3)",
-            params![owner, bytes, unix_ms_now() as i64],
-        )?;
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1646,11 +1653,8 @@ pub fn apply_completion(
             reserve_for(&tx, orb.id, &outcome.observed)?;
         }
     }
-    let not_taken = match end {
-        End::Told => false,
-        End::Refused => true,
-        End::Unanswered => cmd.status != CmdStatus::Accepted,
-    };
+    // Not by its status, which is `unknown` again once its deadline has passed.
+    let not_taken = end != End::Told && !cmd.accepted;
     if end == End::Told {
         super::stored::taken(&tx, &cmd)?;
     }
@@ -1838,16 +1842,21 @@ pub(crate) mod tests {
         let asleep = OrbState::known(StableOrbState::Sleeping {
             checkpoint: SleepCheckpointRef { generation: 3 },
         });
-        for (status, end, back) in [
+        // Late: past its deadline, when it counts as unknown.
+        let cases = [
             (Pending, End::Refused, true),
             (Unknown, End::Refused, true),
             (Pending, End::Unanswered, true),
             (Unknown, End::Unanswered, true),
             (Accepted, End::Unanswered, false),
+            // Nor what it says later: it may have lost its database.
+            (Accepted, End::Refused, false),
             // A start that failed there, with the orb as it was: the files may have changed.
             (Pending, End::Told, false),
             (Accepted, End::Told, false),
-        ] {
+        ];
+        let twice = cases.iter().flat_map(|c| [(c, false), (c, true)]);
+        for (&(status, end, back), late) in twice {
             let mut c = crate::coordinator::db::test_connection();
             let id = orb(&c, &asleep, 0);
             let stored = Location::Stored {
@@ -1892,6 +1901,9 @@ pub(crate) mod tests {
                 Unknown => mark_unknown(&c, p.operation_id).unwrap(),
                 _ => {}
             }
+            if late {
+                mark_unknown(&c, p.operation_id).unwrap();
+            }
             let key = CommandKey {
                 operation_id: p.operation_id,
                 orb_id: id,
@@ -1904,7 +1916,7 @@ pub(crate) mod tests {
             let outcome = synthetic_outcome(asleep.clone(), failure);
             apply_completion(&mut c, key, &outcome, end, 2).unwrap();
             let expect = if back { stored } else { fleet("agent-b") };
-            assert_eq!(at(&c), expect, "{status:?} {end:?}");
+            assert_eq!(at(&c), expect, "{status:?} {end:?} {late}");
         }
     }
 

@@ -61,12 +61,23 @@ async fn stamp(sh: &Shared, orb: &OrbDefinition) -> Result<String> {
     Ok(serde_json::to_string(&files)?)
 }
 
-/// What the orb's files are, if they are `version`, for [`db::decide_delivery`] to compare.
+/// What the orb's files are, if they are `version`, for [`db::decide_delivery`] to compare. If
+/// they can't be read, also not a moment later, they are nothing.
 pub(super) async fn named(sh: &Shared, orb: &OrbDefinition, version: String) -> db::Copy {
-    let stamp = stamp(sh, orb).await.unwrap_or_else(|e| {
-        tracing::warn!(orb = %orb.id, error = %format!("{e:#}"), "reading what this host has of an orb");
-        String::new() // as no row has it
-    });
+    let mut tries = 3;
+    let stamp = loop {
+        tries -= 1;
+        match stamp(sh, orb).await {
+            Ok(s) => break s,
+            Err(e) => {
+                tracing::warn!(orb = %orb.id, error = %format!("{e:#}"), tries, "reading what this host has of an orb");
+            }
+        }
+        if tries == 0 {
+            break String::new(); // as no row has it
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
     db::Copy { version, stamp }
 }
 

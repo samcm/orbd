@@ -2390,12 +2390,23 @@ fn a_move_goes_through_the_store() {
     refused(&to(B), "on agent-b already");
 }
 
-/// A move of a running orb that cannot be finished: the orb goes on where it was.
+/// A move of a running orb that cannot be finished: the orb goes on where it was, also if the
+/// coordinator dies as it gives up.
 #[test]
 fn a_move_that_fails_wakes_the_orb() {
+    std::thread::scope(|s| {
+        s.spawn(|| move_and_fail(false));
+        s.spawn(|| move_and_fail(true));
+    });
+}
+
+fn move_and_fail(crash: bool) {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 6);
     stored_on(&c, A);
+    if crash {
+        restart(&mut c, "coordinator::errand::ended=return", 2);
+    }
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.slow_put = Duration::from_secs(5));
@@ -2408,10 +2419,16 @@ fn a_move_that_fails_wakes_the_orb() {
     wait_until(LONG, "it to be asleep", || info(&c)["state"] == "asleep");
     c.kill_agent(B);
     let out = format!("{:?}", mover.wait_with_output().unwrap());
-    assert!(
-        out.contains("agent-b is not connected") && out.contains("is woken"),
-        "{out}"
-    );
+    if crash {
+        c.wait_coordinator_crash(LONG);
+        c.start_coordinator("");
+        c.wait_connected(1);
+    } else {
+        assert!(
+            out.contains("agent-b is not connected") && out.contains("is woken"),
+            "{out}"
+        );
+    }
     wait_until(LONG, "it to run again", || info(&c)["state"] == "running");
     assert_eq!(info(&c)["agent_id"], A);
 }
@@ -2650,6 +2667,93 @@ fn a_host_that_restarts_is_waited_for() {
         said(&j)
     );
     assert_eq!(info(&c)["agent_id"], A);
+}
+
+/// An agent takes a wake, runs the orb, and is cut off. The job's deadline passes, and an operator
+/// removes the agent: what the orb did there is given up only on the operator's word.
+#[test]
+fn a_wake_that_was_taken_is_not_undone() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 2);
+    stored_on(&c, A);
+    c.kill_agent(A);
+    c.start_agent(A, "agent::spawn::after_start=return");
+    c.wait_connected(2);
+    let job = c.dispatch_bg("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "46000")]);
+    c.wait_agent_crash(A, LONG);
+    assert!(c.fake_orb(A, "amp-1").running, "it ran there");
+    assert_ne!(job.join().unwrap().code, 0);
+    let last = |c: &Cluster| {
+        let show = c.admin(&["orb", "show", "amp-1", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+        v["commands"][0].clone()
+    };
+    wait_until(LONG, "its deadline", || last(&c)["status"] == "unknown");
+    assert_ok(&c.admin(&["agent", "remove", A, "--force"]), "remove");
+    wait_until(LONG, "its end", || last(&c)["status"] == "terminal");
+    assert_eq!(info(&c)["agent_id"], A);
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0, "not as it was");
+    refused(&restore(&c, &[]), "--lose-changes");
+    assert_ok(&restore(&c, &["--lose-changes"]), "the operator's word");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(info(&c)["agent_id"], B);
+}
+
+/// The agent with the copy got another VMM, and dropped the memory: the orb wakes on one that can
+/// restore it.
+#[test]
+fn a_copy_whose_host_cannot_restore_it_any_more() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 2);
+    stored_on(&c, A);
+    c.kill_agent(A);
+    c.lose_checkpoints(A, "amp-1");
+    c.set_agent_yaml(A, OTHER_CPU);
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn");
+    let how = "restoring from memory checkpoint";
+    assert!(said(&j).contains(how), "{}", said(&j));
+    assert_eq!(info(&c)["agent_id"], B);
+}
+
+/// A copy without memory, from a move that an operator took back, does not win over the agent
+/// with the memory, which only restarts. One that the operator chose for good does.
+#[test]
+fn a_copy_without_memory() {
+    const C: &str = "agent-c";
+    for back in [true, false] {
+        let store = Store::new("");
+        let agents = [A, C];
+        let mut c = Cluster::new(&agents, 4);
+        c.set_agent_yaml(C, OTHER_CPU);
+        let mut c = asleep_in(c, &store, &agents, 2, "");
+        stored_on(&c, A);
+        let to = |c: &Cluster, h: &str, extra: &[&str]| {
+            let args = ["orb", "move", "amp-1", "--to", h];
+            assert_ok(&c.admin(&[args.as_slice(), extra].concat()), "move");
+        };
+        to(&c, C, &["--lose-processes"]);
+        if !back {
+            let j = c.dispatch("spawn", "amp-1", &[]);
+            assert_ok(&j, "spawn where it was sent");
+            assert_eq!(info(&c)["agent_id"], C);
+            assert!(said(&j).contains("boots from its disk"), "{}", said(&j));
+            continue;
+        }
+        to(&c, A, &[]);
+        c.kill_agent(A);
+        c.wait_connected(1);
+        let job = c.dispatch_bg("spawn", "amp-1", &[]);
+        std::thread::sleep(Duration::from_secs(5));
+        c.start_agent(A, "");
+        let j = job.join().unwrap();
+        assert_ok(&j, "spawn");
+        assert_eq!(info(&c)["agent_id"], A);
+        let how = "restoring from memory checkpoint";
+        assert!(said(&j).contains(how), "{}", said(&j));
+    }
 }
 
 const OFF: [(&str, &str); 1] = [("ORBD_STORE", "off")];

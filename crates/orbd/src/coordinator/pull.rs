@@ -89,6 +89,31 @@ pub(crate) fn trip(
         .transpose()
 }
 
+/// The hosts that come into question for an orb in the store.
+pub(super) struct Hosts {
+    pool: Option<PoolId>,
+    /// Those that can fetch it and run it.
+    there: Vec<Location>,
+    /// Why those that are closed can't.
+    closed: Vec<String>,
+    pub(super) able: Able,
+    /// Why the last one that tried could not fetch it.
+    failed: Option<String>,
+}
+
+/// Where the memory of an orb in the store can be restored. As long as that is anywhere, no other
+/// host starts the orb, which would lose its programs, unless an operator says so.
+pub(super) enum Able {
+    /// On these.
+    Here(Vec<Location>),
+    /// On one that went away a moment ago, or may still come.
+    Soon,
+    /// Only on one that has it and is closed: why.
+    Closed(String),
+    /// On none, or it has no memory.
+    Nowhere,
+}
+
 type Tried = std::result::Result<Step, Refusal>;
 
 impl Core {
@@ -119,7 +144,7 @@ impl Core {
         if self.not_woken_there(orb.id, &r).await? {
             return Ok(Ok(Step::Waiting));
         }
-        let settling = self.pulls.started.elapsed() < SETTLE;
+        let settling = self.settling();
         let s = match store.stored(orb.id, v).await {
             Ok(s) => s,
             Err(_) if settling => return Ok(Ok(Step::Waiting)),
@@ -130,20 +155,11 @@ impl Core {
             Ok(None) => return Ok(Ok(Step::Waiting)),
             Err(no) => return Ok(Err(also(r, &no.message))),
         };
-        let lost = match (memory, asleep(orb), s.record.synced) {
-            (false, true, true) => {
-                ". No agent is there that can restore its memory: it boots from its disk"
-            }
-            (false, true, false) => {
-                ". No agent is there that can restore its memory: it boots from its disk, which \
-                 may lack what was written last"
-            }
-            _ => "",
-        };
-        self.send_progress(
-            head.invocation_id,
-            format!("{} fetches the orb from the store{lost}", name(&to)),
-        );
+        let mut m = format!("{} fetches the orb from the store", name(&to));
+        if !memory && asleep(orb) {
+            m += &format!(". {}", boots_from_disk(&s));
+        }
+        self.send_progress(head.invocation_id, m);
         self.begin_trip(orb, v, to, memory, &r.message).await?;
         Ok(Ok(Step::Waiting))
     }
@@ -293,6 +309,96 @@ impl Core {
         );
     }
 
+    /// The hosts that come into question for `orb`, which is in the store as `s`. While
+    /// `settling`, one that has not been heard of yet may still come.
+    pub(super) async fn hosts_for(
+        &self,
+        orb: &OrbRecord,
+        s: &Stored,
+        settling: bool,
+    ) -> Result<Hosts> {
+        let backend = self.backend_of(&orb.location);
+        let all = backend.map(|b| b.orb_hosts(&orb.spec.template.target));
+        let all: Vec<_> = all.unwrap_or_default();
+        let version = s.record.orb_version();
+        let failed = self.pulls.failed.get(&orb.id).into_iter().flatten();
+        // Its memory may be what was damaged, and not be asked for any more.
+        let failed: Vec<_> = failed
+            .filter(|f| f.when.elapsed() < AVOID && f.version == version)
+            .filter(|f| s.memory.is_some() || !f.memory)
+            .collect();
+        let pool = self.home_pool(orb, &version).await?;
+        let at_home = |h: &OrbHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
+        let fits =
+            |h: &OrbHost| at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs);
+        let restores = |h: &OrbHost| match (&s.memory, &h.store) {
+            (Some(m), Some(h)) => m.needs == h.memory,
+            _ => false,
+        };
+        let (mut there, mut closed, mut here) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, h) in &all {
+            if !h.connected || h.removed || !fits(h) || failed.iter().any(|f| f.at == *at) {
+                continue;
+            }
+            if let Some(c) = self.closed(at) {
+                closed.push(c.refusal(&name(at)));
+                continue;
+            }
+            there.push(at.clone());
+            if restores(h) {
+                here.push(at.clone());
+            }
+        }
+        let back_soon = || {
+            all.iter().any(|(at, h)| {
+                !h.removed
+                    && self.closed(at).is_none()
+                    && fits(h)
+                    && restores(h)
+                    && h.away.is_some_and(|a| a < RESTART)
+            })
+        };
+        let unknown = || {
+            let mut all = all.iter();
+            all.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
+        };
+        let able = if s.memory.is_none() {
+            Able::Nowhere
+        } else if !here.is_empty() {
+            Able::Here(here)
+        } else if back_soon() || (settling && unknown()) {
+            Able::Soon
+        } else {
+            // A closed one that has it is better than none that keeps its programs.
+            let mut able = Able::Nowhere;
+            for at in self.copies_of(orb, &version).await? {
+                let h = self.orb_host(&at, orb);
+                if let Some(c) = self.closed(&at)
+                    && h.connected
+                    && fits(&h)
+                    && restores(&h)
+                {
+                    able = Able::Closed(c.refusal(&name(&at)));
+                }
+            }
+            able
+        };
+        Ok(Hosts {
+            pool,
+            there,
+            closed,
+            able,
+            failed: failed
+                .last()
+                .map(|f| format!("{} could not fetch it: {}", name(&f.at), f.why)),
+        })
+    }
+
+    /// Whether this process has only just started, and may not know much yet.
+    pub(super) fn settling(&self) -> bool {
+        self.pulls.started.elapsed() < SETTLE
+    }
+
     /// The host that is to have the orb, and whether it can restore its memory. None: to be
     /// asked again in a moment.
     async fn place_stored(
@@ -301,82 +407,33 @@ impl Core {
         s: &Stored,
         settling: bool,
     ) -> Result<std::result::Result<Option<(Location, bool)>, Refusal>> {
-        let template = &orb.spec.template;
-        let backend = self.backend_of(&orb.location);
-        let all = backend.map(|b| b.orb_hosts(&template.target));
-        let all: Vec<_> = all.unwrap_or_default();
         self.pulls.failed.retain(|_, f| {
             f.retain(|f| f.when.elapsed() < AVOID);
             !f.is_empty()
         });
-        let version = s.record.orb_version();
-        let failed = self.pulls.failed.get(&orb.id).into_iter().flatten();
-        // Its memory may be what was damaged, and not be asked for any more.
-        let failed: Vec<_> = failed
-            .filter(|f| f.version == version && (s.memory.is_some() || !f.memory))
-            .collect();
-        let pool = self.home_pool(orb, &version).await?;
-        let at_home = |h: &OrbHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
-        let fits =
-            |h: &OrbHost| at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs);
-        let mut closed = Vec::new();
-        let there: Vec<_> = all
-            .iter()
-            .filter(|(at, h)| {
-                h.connected && !h.removed && fits(h) && !failed.iter().any(|f| f.at == *at)
-            })
-            .filter(|(at, _)| match self.closed(at) {
-                Some(c) => {
-                    closed.push(c.refusal(&name(at)));
-                    false
-                }
-                None => true,
-            })
-            .collect();
-        let restores = |h: &OrbHost| match (&s.memory, &h.store) {
-            (Some(m), Some(h)) => m.needs == h.memory,
-            _ => false,
+        let Hosts {
+            pool,
+            there,
+            closed,
+            able,
+            failed,
+        } = self.hosts_for(orb, s, settling).await?;
+        let able = match able {
+            Able::Here(able) => able,
+            Able::Soon => return Ok(Ok(None)),
+            Able::Closed(why) => {
+                let m = format!("only {why} can restore its memory");
+                return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+            }
+            Able::Nowhere => Vec::new(),
         };
-        let able: Vec<Location> = there
-            .iter()
-            .filter(|(_, h)| restores(h))
-            .map(|(at, _)| at.clone())
-            .collect();
         let memory = !able.is_empty();
-        if s.memory.is_some() && !memory {
-            let back_soon = all.iter().any(|(at, h)| {
-                !h.removed
-                    && self.closed(at).is_none()
-                    && fits(h)
-                    && restores(h)
-                    && h.away.is_some_and(|a| a < RESTART)
-            });
-            let unknown = all
-                .iter()
-                .any(|(_, h)| !h.removed && !h.connected && h.runs.is_none());
-            if back_soon || (settling && unknown) {
-                return Ok(Ok(None));
-            }
-            // A closed one that has it is better than none that keeps its programs.
-            for at in self.copies_of(orb, &version).await? {
-                let h = self.orb_host(&at, orb);
-                if let Some(c) = self.closed(&at)
-                    && h.connected
-                    && fits(&h)
-                    && restores(&h)
-                {
-                    let m = format!("only {} can restore its memory", c.refusal(&name(&at)));
-                    return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
-                }
-            }
-        }
         if there.is_empty() && settling {
             return Ok(Ok(None));
         }
         if there.is_empty()
-            && let Some(f) = failed.last()
+            && let Some(m) = failed
         {
-            let m = format!("{} could not fetch it: {}", name(&f.at), f.why);
             return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
         }
         if there.is_empty() {
@@ -391,7 +448,7 @@ impl Core {
         }
         let hosts = match memory {
             true => able,
-            false => there.iter().map(|(at, _)| at.clone()).collect(),
+            false => there.clone(),
         };
         // Whether others are there, which would lose its programs.
         let others = memory && there.len() > hosts.len();
@@ -617,7 +674,18 @@ impl Core {
     }
 }
 
-fn asleep(orb: &OrbRecord) -> bool {
+/// Of an orb that sleeps, and starts where its memory is not restored.
+pub(super) fn boots_from_disk(s: &Stored) -> &'static str {
+    match s.record.synced {
+        true => "No agent is there that can restore its memory: it boots from its disk",
+        false => {
+            "No agent is there that can restore its memory: it boots from its disk, which may lack \
+             what was written last"
+        }
+    }
+}
+
+pub(super) fn asleep(orb: &OrbRecord) -> bool {
     matches!(
         orb.observation.state,
         OrbState::Known {
