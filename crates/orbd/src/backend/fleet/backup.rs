@@ -401,8 +401,9 @@ struct Now {
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
-    /// What the store held when it was last listed.
-    bytes: u64,
+    /// What the store held of each orb when that was last listed, whether it is needed or not: by
+    /// the first two parts of the names.
+    sizes: HashMap<String, u64>,
     /// Orbs that the store had nothing but records of then.
     empty: HashSet<OrbId>,
     /// Why the credentials may not delete, if so.
@@ -1695,7 +1696,7 @@ impl Backups {
         pb::BackupStatus {
             problem: now.problem.clone().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
-            stored_bytes: now.bytes,
+            stored_bytes: now.sizes.values().sum(),
             warn_bytes: self.warn,
             copies_stay: now.copies_stay.0 as u32,
             copies_stay_why: now.copies_stay.1.clone(),
@@ -1812,6 +1813,15 @@ impl Backups {
     }
 
     /// Which of these objects are not in the store, or have another size.
+    /// All data that the store has of `scope`, and how much each is.
+    async fn data_of(&self, scope: &str) -> Result<HashMap<String, u64>> {
+        let of = format!("data/{scope}");
+        let there = self.remote.list(&format!("{of}/")).await?;
+        let there: HashMap<String, u64> = there.into_iter().collect();
+        self.now().sizes.insert(of, there.values().sum());
+        Ok(there)
+    }
+
     fn open_memory(&self, task: &str, sealed: &[u8]) -> Result<crypto::Key> {
         let plain = crypto::open_record(self.master()?, task, sealed)?;
         Ok(serde_json::from_slice::<Memory>(&plain)?.key)
@@ -1836,8 +1846,7 @@ impl Backups {
     }
 
     async fn absent(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<Vec<String>> {
-        let there = self.remote.list(&format!("data/{scope}/")).await?;
-        let there: HashMap<String, u64> = there.into_iter().collect();
+        let there = self.data_of(scope).await?;
         let mut missing = Vec::new();
         for (name, len) in objects(scope, manifest, packs) {
             match there.get(&name) {
