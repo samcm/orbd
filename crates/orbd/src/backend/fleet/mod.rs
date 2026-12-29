@@ -291,10 +291,15 @@ impl FleetBackend {
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
+        crate::crash_point!("coordinator::agents_served");
         tokio::spawn(inner.clone().make_backups());
         let admin = admin::AdminService(inner.clone());
-        metrics::gauge!("orbd_fleet_connected_agents").set(0.0);
-        Inner::update_closed_gauge(&inner.lock());
+        {
+            // Counted: agents may have connected by now.
+            let st = inner.lock();
+            Inner::update_connected_gauge(&st);
+            Inner::update_closed_gauge(&st);
+        }
 
         // Control events always win over logs.
         let events = select_with_strategy(
