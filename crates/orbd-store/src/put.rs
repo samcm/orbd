@@ -77,6 +77,7 @@ pub struct Saved {
 }
 
 /// Makes a record of what was stored: until then, nobody finds it.
+/// [`Cancelled`] says that a complete one comes too late; it is then offered as incomplete.
 #[async_trait]
 pub trait Recorder: Send + Sync {
     async fn save(&self, s: Saved) -> Result<()>;
@@ -267,12 +268,16 @@ pub async fn put(
     rep.read_bytes = scan.bytes.load(Ordering::Relaxed);
     sent?;
     // Whoever cancels does so before the disk is written to, and all of it was read by now.
-    let r = match scanned.and_then(|()| o.cancel.check()) {
+    let whole = match scanned.and_then(|()| o.cancel.check()) {
         Ok(()) => {
             w.packer.flush().await?;
             crash_point!("put::after_packs");
             w.save(true).await.map(|_| ())
         }
+        Err(e) => Err(e),
+    };
+    let r = match whole {
+        Ok(()) => Ok(()),
         Err(e) => {
             if e.is::<Cancelled>() && w.packer.bytes + w.packer.pending() > saved_at {
                 w.save(false).await?;
