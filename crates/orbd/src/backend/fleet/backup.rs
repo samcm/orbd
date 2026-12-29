@@ -371,6 +371,8 @@ struct Now {
     /// Under way, of an orb each.
     tasks: Vec<Task>,
     failed: HashMap<OrbId, Backoff>,
+    /// Orbs that sleep in RAM, as of which command, until when, and by which session's word.
+    held: HashMap<OrbId, (u64, Instant, Option<Uuid>)>,
     /// Records that cannot be read.
     unreadable: Vec<String>,
     /// Requests signed for each trip under way whose agent gets what it asks for, and when the
@@ -2106,7 +2108,9 @@ impl Inner {
         let Ok(orb) = (&definition).try_into() else {
             return;
         };
+        let hurry = b.now().hurried.contains(&t.orb.id);
         let order = pb::BackupOrder {
+            hurry,
             task_id: t.id.clone(),
             controller_epoch: self.controller_epoch,
             orb: Some(orb),
@@ -2173,12 +2177,16 @@ impl Inner {
             })
             .await?;
         {
-            let (st, now) = (self.lock(), b.now());
+            let (st, mut now) = (self.lock(), b.now());
+            now.held.retain(|_, (_, until, _)| *until > Instant::now());
             let waits = |o: &OrbRecord| {
                 let f = now.failed.get(&o.id).filter(|f| f.until > Instant::now());
                 let agent = st.agents.get(&AgentId::new(host(&o.location)));
                 let session = agent.and_then(|s| s.session.as_ref()).map(|s| s.id);
-                f.is_some_and(|f| f.why.is_empty() || f.session == session)
+                let held = now.held.get(&o.id).is_some_and(|(generation, _, by)| {
+                    *generation == o.last_issued_generation && *by == session
+                });
+                held || f.is_some_and(|f| f.why.is_empty() || f.session == session)
             };
             due.retain(|o| obstacle(&st, o).is_none() && !waits(o));
         }
@@ -2628,6 +2636,17 @@ impl Inner {
     ) -> Result<(), Status> {
         let b = self.store_open()?;
         if let Ok(t) = b.task_of(agent, &r.task_id) {
+            if r.held_secs > 0 {
+                let until = Instant::now() + Duration::from_secs(r.held_secs.into());
+                let held = (t.orb.last_issued_generation, until, self.session_of(agent));
+                {
+                    let mut now = b.now();
+                    if !now.hurried.contains(&t.orb.id) {
+                        now.held.insert(t.orb.id, held);
+                    }
+                }
+                return self.end_task(b, &t, None).await.map_err(fine);
+            }
             let why: String = r.error.chars().take(500).collect();
             self.end_task(b, &t, Some(&why)).await.map_err(fine)?;
         }
@@ -2697,6 +2716,10 @@ impl Inner {
                     }
                     (_, Some(f)) => (&mut n.failing, format!("the last try failed: {}", f.why)),
                     _ if task.is_some() => (&mut n.waiting, "waiting: it is under way".into()),
+                    _ if now.held.contains_key(&o.id) => {
+                        let w = "waiting: it sleeps in RAM, and is stored once it is on disk";
+                        (&mut n.waiting, w.into())
+                    }
                     _ => (&mut n.waiting, "waiting for its turn".into()),
                 }
             };
@@ -2758,7 +2781,9 @@ impl Handle {
             return Some(why.clone());
         }
         if now.hurried.insert(orb.id) {
-            now.failed.remove(&orb.id); // tried anew
+            // Tried anew.
+            now.failed.remove(&orb.id);
+            now.held.remove(&orb.id);
         }
         let f = now.failed.get(&orb.id).filter(|f| !f.why.is_empty());
         f.map(|f| f.why.clone())

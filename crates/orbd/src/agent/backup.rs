@@ -68,7 +68,13 @@ struct Order {
     bad: HashSet<Id>,
     /// The task and key of its memory.
     memory: Option<(Id, orbd_store::crypto::Key)>,
+    hurry: bool,
 }
+
+/// The orb sleeps in RAM for this much longer: its memory is no file yet.
+#[derive(Debug, thiserror::Error)]
+#[error("the orb sleeps in RAM for {} s more", .0.as_secs())]
+struct Held(Duration);
 
 fn id(hex: &str) -> Result<Id> {
     let b = hex::decode(hex)?;
@@ -87,6 +93,7 @@ fn parse(o: &pb::BackupOrder) -> Result<Order> {
             true => None,
             false => Some(serde_json::from_str(&o.base)?),
         },
+        hurry: o.hurry,
         bad: o.bad_packs.iter().map(|p| id(p)).collect::<Result<_>>()?,
         memory: match &o.memory {
             Some(m) => Some((id(&m.task_id)?, crate::model::wire::store_key(&m.key)?)),
@@ -152,6 +159,7 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::BackupOrder) -> Result<()> {
 async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
     let started = Instant::now();
     let r = back_up(sh, o, cancel).await;
+    let mut held_secs = 0;
     let error = match r {
         Ok(r) => {
             tracing::info!(
@@ -161,6 +169,12 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
                 secs = started.elapsed().as_secs(),
                 "orb backed up"
             );
+            String::new()
+        }
+        Err(e) if e.is::<Held>() => {
+            let left = e.downcast_ref::<Held>().map_or(0, |h| h.0.as_secs());
+            held_secs = left.clamp(1, 24 * 3600) as u32;
+            tracing::debug!(orb = %o.orb.id, held_secs, "no backup yet: it sleeps in RAM");
             String::new()
         }
         Err(e) if e.is::<Cancelled>() || cancel.is_cancelled() => {
@@ -175,7 +189,11 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
     // If this gets lost, the coordinator asks again.
     let end = async {
         let task_id = o.task.clone();
-        let ask = pb::EndBackupRequest { task_id, error };
+        let ask = pb::EndBackupRequest {
+            task_id,
+            error,
+            held_secs,
+        };
         within(objects::client(sh).await?.end_backup(ask)).await
     };
     if let Err(e) = end.await {
@@ -202,6 +220,10 @@ async fn unused(sh: &Shared, o: &Order) -> Result<Option<OrbState>> {
 
 async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutReport> {
     let id = o.orb.id;
+    // Nothing is lost by it: only the next wake takes longer.
+    if o.hurry && super::hold::left(sh, id).is_some() && unused(sh, o).await?.is_some() {
+        super::hold::flush(sh, id, "store").await;
+    }
     let checkpoint = match unused(sh, o).await? {
         Some(OrbState::Known { state }) => match state {
             StableOrbState::Sleeping { checkpoint } => Some(checkpoint),
@@ -218,8 +240,9 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
     };
     let soon = Instant::now() + Duration::from_secs(60);
     let ctx = super::maintenance::context(id, o.generation, soon, soon);
-    if super::hold::is_held(&*rt, id) {
-        return Err(Cancelled.into()); // its memory is no file yet
+    if let Some(left) = super::hold::left(sh, id) {
+        ensure!(!o.hurry, "its memory could not be written to disk");
+        return Err(Held(left).into());
     }
     let disk = rt.export(&o.orb, None, &ctx).await?;
     let mut memory = None;

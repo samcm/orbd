@@ -461,8 +461,11 @@ message SaveBackupResponse {
 
 message EndBackupRequest {
   string task_id = 1;
-  // Why there is no backup; empty if there is one, or if the orb is in use again.
+  // Why there is no backup; empty if there is one, if the orb is in use again, or if it is
+  // held.
   string error = 2;
+  // The orb sleeps in RAM, and its memory is no file for about this much longer.
+  uint32 held_secs = 3;
 }
 
 message EndBackupResponse {}
@@ -502,6 +505,8 @@ message BackupOrder {
   repeated string bad_packs = 7;
   // Set if the orb sleeps: where its memory goes, beside the disk.
   optional MemoryTask memory = 8;
+  // Somebody waits for it: an orb that sleeps in RAM is written to disk for it.
+  bool hurry = 9;
 }
 
 message MemoryTask {
