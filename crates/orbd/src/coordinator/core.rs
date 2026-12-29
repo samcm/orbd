@@ -801,13 +801,13 @@ impl Core {
                     offering = Some(o2);
                     planned = Some(Ok(p));
                 }
-                // Its own agent will refuse it again: say why it goes nowhere else.
+                // Tried there again all the same: say why it goes nowhere else.
                 Err(Some(r)) => self.send_event(
                     head.invocation_id,
                     event(pb::dispatch_event::Event::Progress(pb::DispatchProgress {
                         operation_id: String::new(),
                         phase: "placing".into(),
-                        message: format!("trying its agent again, though {why}: {}", r.message),
+                        message: format!("{why}, and {}", r.message),
                     })),
                 ),
                 Err(None) => {}

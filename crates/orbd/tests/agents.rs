@@ -183,6 +183,19 @@ fn new_orbs_spill_across_architectures_and_stay_on_theirs() {
     let full = c.dispatch("spawn", "amp-4", &[]);
     assert_ne!(full.code, 0, "amp-4 must not be placed:\n{}", full.stdout);
     assert_eq!(orbs(&c, "amd"), 0, "an arm64 orb went to amd");
+
+    // With `wake_room_orbs`, amd's room for a wake makes a new orb spill as well.
+    assert_ok(&c.dispatch("delete", "amp-3", &[]), "delete amp-3");
+    c.offering = OFFERING.into();
+    assert_ok(&c.dispatch("spawn", "amp-5", &[]), "amp-5");
+    assert_ok(&c.dispatch("pause", "amp-5", &[]), "pause amp-5 on amd");
+    c.kill_coordinator();
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-6", &[]), "amp-6");
+    assert!(c.fake_orb("mac", "amp-6").running, "amp-6 spilled to mac");
+    assert_eq!(kept_out(&c, "diverted"), 1);
 }
 
 /// `orbd agent remove` cuts the agent off for good: its session ends, it cannot
