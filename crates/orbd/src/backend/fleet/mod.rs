@@ -142,6 +142,22 @@ struct AgentSlot {
     renewed: Option<Instant>,
 }
 
+impl AgentSlot {
+    /// Why none of its orbs use the store; empty if some do, or it has not said.
+    fn no_store(&self) -> String {
+        let runtimes = self.hello.as_ref().map_or(&[][..], |h| &h.runtimes);
+        if runtimes.iter().any(|r| store_host(r).is_some()) {
+            return String::new();
+        }
+        let mut why: Vec<&str> = runtimes
+            .iter()
+            .filter_map(|r| Some(r.store.as_ref()?.refused.as_str()))
+            .collect();
+        why.dedup();
+        why.join("; ")
+    }
+}
+
 struct Session {
     id: Uuid,
     /// Announced by heartbeat; a new session (agent restart) starts not draining.

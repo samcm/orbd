@@ -122,6 +122,10 @@ impl Admin for AdminService {
                     missing_start: s.missing_start,
                     pool: s.pool().map(|p| p.to_string()).unwrap_or_default(),
                     closed_since_unix_ms: s.closed.map_or(0, |c| c.since_ms),
+                    no_store: match &self.0.backups {
+                        Some(_) => s.no_store(),
+                        None => String::new(),
+                    },
                 }
             })
             .collect();

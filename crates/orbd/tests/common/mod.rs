@@ -377,12 +377,14 @@ offerings:
         self.run_agent(id, cmd);
     }
 
-    /// Starts agent `id` (minting its token) with `failpoints` and extra environment on
+    /// Starts agent `id` (minting its token the first time) with `failpoints` and extra environment on
     /// top of `agent_env`.
     pub fn start_agent_with(&mut self, id: &str, failpoints: &str, env: &[(&str, &str)]) {
-        let token = self.join_token(id);
-        self.tokens.insert(id.to_string(), token.clone());
-        let mut cmd = self.agent_command(id, &token, failpoints);
+        if !self.tokens.contains_key(id) {
+            let token = self.join_token(id);
+            self.tokens.insert(id.to_string(), token);
+        }
+        let mut cmd = self.agent_command(id, &self.tokens[id], failpoints);
         cmd.envs(env.iter().copied());
         self.run_agent(id, cmd);
     }

@@ -1082,6 +1082,12 @@ impl Core {
             (Err(r), Some(o)) if replaced.is_none() && head.action.starts() => {
                 match self.pull(head, o, r).await? {
                     Ok(step) => return Ok(step),
+                    Err(r) if o.location.stored().is_some() => {
+                        report.last_resort = true;
+                        self.plan(head, None, orb.as_ref(), &mut report, &[])
+                            .await?
+                            .map_err(|_| r)
+                    }
                     Err(r) => Err(r),
                 }
             }
@@ -1757,6 +1763,7 @@ impl Core {
                     snapshot: snapshot_placement,
                     kept_for_wakes,
                     wake_in_vain: false,
+                    last_resort: false,
                 };
                 Ok(Ok(plan))
             }
@@ -3835,6 +3842,8 @@ pub(super) struct PlacementReport {
     /// Refused for what waking agents does not change: those that can run it are closed, and
     /// none is away.
     wake_in_vain: bool,
+    /// No host can take the orb that should: one that has it and should not may.
+    pub(super) last_resort: bool,
 }
 
 impl PlacementReport {

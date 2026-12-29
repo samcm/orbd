@@ -53,6 +53,8 @@ pub struct AgentJson {
     pub missing_start: bool,
     /// Set while it is closed to new orbs (`orbd agent close`).
     pub closed_since_unix_ms: Option<u64>,
+    /// Why its orbs do not use the coordinator's store, if there is one: they stay on it.
+    pub no_store: Option<String>,
 }
 
 impl AgentJson {
@@ -100,6 +102,7 @@ impl AgentJson {
             refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
             heard: a.heard,
             missing_start: a.missing_start,
+            no_store: Some(a.no_store.clone()).filter(|w| !w.is_empty()),
             closed_since_unix_ms: Some(a.closed_since_unix_ms).filter(|ms| *ms > 0),
         }
     }
@@ -454,9 +457,13 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
             ),
             _ => String::new(),
         };
+        let store = match &a.no_store {
+            Some(why) => format!("\tno store: {why}"),
+            None => String::new(),
+        };
         out.push_str(&format!(
             "{}\t{state}\t{} orbs ({} running)\tvCPUs {}/{}\tmemory {}/{}{host_mem}\t{disk}\t\
-             certificate expires in {days}d\n",
+             certificate expires in {days}d{store}\n",
             a.agent_id,
             a.orbs,
             a.running_orbs,
@@ -594,6 +601,7 @@ Problem kinds (stable; `kind` in --json), worst first:
   backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
+  agent_without_store an agent's orbs do not use the store, by choice or for now (info)
   orb_cannot_wake     an orb's wake was refused lately and still would be
   orb_delete_failed   a delete of an orb started and did not finish
   orb_failing         an orb's spawn, pause or delete failed lately (info when a refused
@@ -1567,6 +1575,13 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
     }
     problems.extend(without_backup(&orbs));
     problems.extend(left_behind(agents, &orbs, now));
+    for a in agents.iter().filter(|a| a.state != "removed") {
+        if let Some(why) = &a.no_store {
+            let id = &a.agent_id;
+            let m = format!("{id} does without the store, so its orbs stay on it: {why}");
+            problems.push(Problem::new(Severity::Info, "agent_without_store", m).agent(id));
+        }
+    }
     for w in listed
         .wake_rooms
         .iter()
@@ -1828,6 +1843,7 @@ mod tests {
             heard: state == "connected",
             missing_start: false,
             closed_since_unix_ms: None,
+            no_store: None,
         }
     }
 

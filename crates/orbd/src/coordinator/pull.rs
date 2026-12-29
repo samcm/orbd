@@ -232,6 +232,18 @@ impl Core {
             if back_soon || (settling && unknown) {
                 return Ok(Ok(None));
             }
+            // A closed one that has it is better than none that keeps its programs.
+            for at in self.copies_of(orb, &version).await? {
+                let h = self.move_host(&at, orb);
+                if let Some(c) = self.closed(&at)
+                    && h.connected
+                    && fits(&h)
+                    && restores(&h)
+                {
+                    let m = format!("only {} can restore its memory", c.refusal(&name(&at)));
+                    return Ok(Err(refuse(FailureCode::BackendUnavailable, m)));
+                }
+            }
         }
         if there.is_empty() && settling {
             return Ok(Ok(None));

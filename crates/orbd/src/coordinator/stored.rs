@@ -184,7 +184,8 @@ impl Core {
     }
 
     /// A host with a copy of `orb`, stored as `v`, that can run a command for it; one that
-    /// `starts` it needs room.
+    /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
+    /// the store, is asked only if no other host can take the orb.
     pub(super) async fn room_at_a_copy(
         &self,
         orb: &OrbRecord,
@@ -194,20 +195,39 @@ impl Core {
     ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
         let mut no = None;
         let pool = self.home_pool(orb, v).await?;
+        let needs = match (&self.backups, starts) {
+            (Some(s), true) => s.stored(orb.id, v).await.ok().and_then(|s| s.memory),
+            _ => None,
+        };
+        let mut hosts = Vec::new();
         for at in self.copies_of(orb, v).await? {
-            let its = self.move_host(&at, orb).pool;
-            if let (Some(its), Some(pool)) = (&its, &pool)
-                && its != pool
+            let (host, its) = (self.move_host(&at, orb), super::moves::name(&at));
+            let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
+            if let (Some(p), Some(pool)) = (&host.pool, &pool)
+                && p != pool
             {
-                no.get_or_insert(refuse(
-                    FailureCode::BackendUnavailable,
-                    format!(
-                        "{} has a copy, but is in pool {its}, and the orb in {pool}",
-                        super::moves::name(&at)
-                    ),
-                ));
+                no = away(format!("{its} is in pool {p}, and the orb in {pool}"));
                 continue;
             }
+            let passed_over = match (self.closed(&at), &host.store) {
+                (Some(c), _) => Some(c.refusal(&its)),
+                // Its orbs stay on it: that it has a copy is from before.
+                (None, None) => Some(format!("{its} does without the store")),
+                (None, Some(_)) => None,
+            };
+            if let Some(m) = passed_over.filter(|_| starts && !report.last_resort) {
+                no = away(m);
+                continue;
+            }
+            let memory = needs
+                .as_ref()
+                .zip(host.store)
+                .map(|(n, h)| n.needs == h.memory);
+            hosts.push((memory == Some(false), at));
+        }
+        // Those first that keep its programs.
+        hosts.sort_by_key(|(loses, _)| *loses);
+        for (_, at) in hosts {
             match self.room_at(orb, &at, starts, report).await? {
                 Ok(c) => return Ok(Ok(c)),
                 Err(r) => no = Some(r),

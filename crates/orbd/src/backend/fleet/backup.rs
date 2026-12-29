@@ -2263,6 +2263,14 @@ impl Inner {
             if let Location::External { .. } = o.location {
                 continue;
             }
+            // Nor where a host does without the store: its orbs stay on it, by choice or for
+            // now.
+            if let Location::Fleet { agent_id, .. } = &o.location
+                && let Some(s) = st.agents.get(agent_id)
+                && !s.no_store().is_empty()
+            {
+                continue;
+            }
             if rows.get(&o.id).is_some_and(|r| r.is_current(o)) {
                 n.current += 1;
                 continue;

@@ -290,9 +290,13 @@ fn asleep_in(mut c: Cluster, store: &Store, agents: &[&str], mib: u64, extra: &s
         c.start_agent(a, "");
     }
     c.wait_connected(agents.len());
-    // A new bucket: only on an operator's word.
-    c.admin(&["orb", "backups", "--use-bucket"]);
+    begin(&c);
     c
+}
+
+/// A new bucket: only on an operator's word.
+fn begin(c: &Cluster) {
+    c.admin(&["orb", "backups", "--use-bucket"]);
 }
 
 /// Waits until the coordinator knows what the store has.
@@ -1410,7 +1414,7 @@ fn a_lost_coordinator_and_its_hosts() {
     refused(&c.dispatch("spawn", "amp-1", &[]), "orb was on agent-a");
     for a in [A, B] {
         c.kill_agent(a);
-        c.start_agent_with(a, "", &[]); // with a new token
+        c.start_agent_with_env(a, &[]); // with a new token
     }
     c.wait_connected(2);
 
@@ -2333,4 +2337,155 @@ fn a_host_that_restarts_is_waited_for() {
         said(&j)
     );
     assert_eq!(info(&c)["agent_id"], A);
+}
+
+const OFF: [(&str, &str); 1] = [("ORBD_STORE", "off")];
+
+fn stored_on(c: &Cluster, agent: &str) {
+    wait_until(LONG, "the orb to be stored, with a copy", || {
+        let i = info(c);
+        i["stored"] == true && i["copies_on"] == serde_json::json!([agent])
+    });
+}
+
+/// Orbs of an agent that does without the store sleep and wake there as if there were none,
+/// and that is no fault. Once it is switched on, they are stored.
+#[test]
+fn an_agent_without_the_store() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    store.configure(&c, "");
+    c.start_coordinator("");
+    c.start_agent_with(B, "", &OFF);
+    c.wait_connected(1);
+    begin(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb goes there");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    std::thread::sleep(Duration::from_secs(6));
+    let i = info(&c);
+    assert_eq!((&i["agent_id"], &i["stored"]), (&B.into(), &false.into()));
+    assert_eq!(i["no_backup"], serde_json::Value::Null, "{i}");
+    let why = "switched off there (ORBD_STORE=off)";
+    let list = c.admin(&["agent", "list"]).stdout;
+    assert!(list.contains(why), "{list}");
+    let status = c.admin(&["status", "--json"]);
+    assert_eq!(status.code, 0, "{}", status.stdout);
+    let v: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
+    let kinds: Vec<_> = v["problems"].as_array().unwrap().iter().collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|p| p["kind"] == "agent_without_store" && p["severity"] == "info"),
+        "{kinds:?}"
+    );
+    assert!(!kinds.iter().any(|p| p["kind"] == "not_backed_up"));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "it wakes there");
+    assert_eq!(info(&c)["agent_id"], B);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert!(store.fake.as_ref().unwrap().names("data/").is_empty());
+
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    let j = c.admin(&["orb", "move", "amp-1", "--to", A]);
+    refused(&j, "stays on agent-b, which does without the store");
+    refused(&j, why);
+    refused(&j, "Change Orb");
+
+    // Away: the orb is there, and nowhere else.
+    c.kill_agent(B);
+    c.wait_connected(1);
+    refused(
+        &c.dispatch("spawn", "amp-1", &[]),
+        "the orb's host is unavailable",
+    );
+
+    make_disk(&disk(&c, B), 2);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    stored_on(&c, B);
+}
+
+/// A stored orb goes to no agent that does without the store, unless that has a copy from
+/// before and nobody else can take the orb.
+#[test]
+fn a_stored_orb_avoids_agents_without_the_store() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B, C], 4);
+    c = asleep_in(c, &store, &[A], 2, "");
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+
+    // Switched off with a copy of a stored orb: another agent takes that.
+    c.kill_agent(A);
+    c.start_agent_with(A, "", &OFF);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn elsewhere");
+    assert_eq!(info(&c)["agent_id"], B);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, B);
+    wait_until(LONG, "the old copy to go", || !has_orb(&c, A, id));
+
+    // Its only copy is on an agent that is gone, and the only other one does without.
+    lose(&mut c, B);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "no agent is there that can fetch it");
+    assert!(!has_orb(&c, A, id));
+    c.start_agent(C, "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on the third");
+    assert_eq!(info(&c)["agent_id"], C);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, C);
+
+    // Nobody else is there: better on the agent that has it than not at all.
+    lose(&mut c, A);
+    c.kill_agent(C);
+    c.start_agent_with(C, "", &OFF);
+    c.wait_connected(1);
+    assert_ok(
+        &c.dispatch("spawn", "amp-1", &[]),
+        "spawn where the copy is",
+    );
+    assert_eq!(info(&c)["agent_id"], C);
+}
+
+/// A stored orb keeps to its pool, goes to no closed agent, and wakes on a closed one that has it
+/// only if no open one can take it.
+#[test]
+fn a_stored_orb_heeds_pools_and_closed_agents() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B, C], 4);
+    c = asleep_in(c, &store, &[A], 2, "");
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    let on = |c: &Cluster| info(c)["agent_id"].as_str().unwrap().to_owned();
+
+    // The only open agent is in another pool: better the closed one that has the orb.
+    c.start_agent_with(B, "", &[("ORBD_POOL", "spot")]);
+    c.wait_connected(2);
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn where it is");
+    assert_eq!(on(&c), A);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+
+    // An open one in its pool comes first, though it has to fetch the orb.
+    c.start_agent(C, "");
+    c.wait_connected(3);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on the open one");
+    assert_eq!(on(&c), C);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, C);
+
+    // Its agent is gone, and the others are not for it.
+    lose(&mut c, C);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "agent-a is closed since ");
+    assert!(!has_orb(&c, B, id));
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(on(&c), A);
 }

@@ -1078,6 +1078,8 @@ message AgentInfo {
   uint64 closed_since_unix_ms = 22;
   // The pool it is in, as it last said; empty if it has not since the coordinator started.
   string pool = 24;
+  // The coordinator has a store, and this agent's orbs do not use it: why. They stay on it.
+  string no_store = 21;
 }
 
 message ListAgentsResponse {

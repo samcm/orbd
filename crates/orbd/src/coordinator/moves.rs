@@ -275,6 +275,12 @@ pub(super) fn not_ours(orb: &OrbRecord) -> Option<String> {
     }
 }
 
+/// Why orbs of the runtime asked about do not use the store on a host that is connected.
+fn no_store(h: &MoveHost) -> Option<&str> {
+    let runs = h.runs == Some(true) && h.store.is_none();
+    runs.then_some(h.refused.as_str())
+}
+
 /// Everything a move needs, checked.
 struct Vetted {
     orb: OrbRecord,
@@ -468,6 +474,23 @@ impl Core {
                 return Ok(Err(GrpcStatus::unavailable(format!(
                     "{agent} is not connected"
                 ))));
+            }
+        }
+        if self.backups.as_ref().is_some_and(|s| s.is_configured()) {
+            if let Some(why) = no_store(&source) {
+                return no(format!(
+                    "{amp_orb_id} stays on {from}, which does without the store: {why}. Orbs move \
+                     only through the store. Ways out: let {from} use it, if it can \
+                     (ORBD_STORE=on and a restart), and the orb can move once it was at rest \
+                     there; or have Amp carry the thread's work over to a new orb (Change Orb... \
+                     in the thread's Orb menu)"
+                ));
+            }
+            if let Some(why) = no_store(&host) {
+                return no(format!(
+                    "{to} does without the store, and orbs move only through it: {why}. Choose \
+                     another agent (`orbd agent list` says which do without)"
+                ));
             }
         }
         // Both agents say what they can move; one that is older, or whose runtime cannot,
