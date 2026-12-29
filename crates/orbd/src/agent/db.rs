@@ -107,6 +107,10 @@ const ADDED: &str = "CREATE TABLE IF NOT EXISTS moves (
             part_json TEXT NOT NULL,
             at_unix_ms INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS moves_orb ON moves(orb_id);
+         CREATE TABLE IF NOT EXISTS copies (
+            orb_id TEXT PRIMARY KEY,
+            version TEXT NOT NULL,
+            stamp TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS imported_orbs (
             orb_id TEXT PRIMARY KEY,
             orb_json TEXT NOT NULL,
@@ -275,10 +279,19 @@ pub struct NewReceipt {
     pub orb: OrbDefinition,
     /// The coordinator says that the orb was started before.
     pub orb_exists: bool,
+    /// The version it is to start from, if it names one, with the files as they are now.
+    pub copy: Option<Copy>,
     pub sealed_env: Vec<u8>,
     pub work_deadline_unix_ms: u64,
     pub cleanup_deadline_unix_ms: u64,
     pub now_unix_ms: u64,
+}
+
+/// A version of an orb, and this host's files that are a copy of it (see [`super::copies`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub version: String,
+    pub stamp: String,
 }
 
 pub enum Decision {
@@ -391,6 +404,17 @@ pub fn decide_delivery(
             ),
         ));
     }
+    if let Some(want) = &new.copy
+        && get_copy(&tx, new.command.orb_id)?.as_ref() != Some(want)
+    {
+        tx.commit()?;
+        return Ok(reject(
+            FailureCode::BackendUnavailable,
+            "this agent does not have the orb as it was last stored",
+        ));
+    }
+    // From here on the files may change.
+    tx.execute("DELETE FROM copies WHERE orb_id = ?1", [&orb])?;
     // Any accepted command supersedes a maintenance restore intent.
     tx.execute(
         "INSERT INTO orbs(orb_id, highest_generation) VALUES (?1, ?2)
@@ -556,6 +580,52 @@ pub struct RestoreIntent {
     pub checkpoint: SleepCheckpointRef,
 }
 
+/// Records that the orb's files, unchanged since its command `generation` ended, are a copy of
+/// a version that the store has. False if they may not be: something came since.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the push at sleep"))]
+pub fn record_copy(
+    conn: &mut Connection,
+    orb: OrbId,
+    generation: u64,
+    copy: &Copy,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let at_rest = |r: &OrbRow| {
+        r.created
+            && r.highest_generation == generation
+            && matches!(
+                r.last_state,
+                Some(OrbState::Known {
+                    state: StableOrbState::Sleeping { .. } | StableOrbState::DiskOnlyStopped { .. }
+                })
+            )
+    };
+    tx.execute("DELETE FROM copies WHERE orb_id = ?1", [orb.to_string()])?;
+    if !get_orb_claimed(&tx, orb)?.is_some_and(|(r, claimed)| !claimed && at_rest(&r)) {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO copies(orb_id, version, stamp) VALUES (?1, ?2, ?3)",
+        params![orb.to_string(), copy.version, copy.stamp],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn get_copy(conn: &Connection, orb: OrbId) -> rusqlite::Result<Option<Copy>> {
+    conn.query_row(
+        "SELECT version, stamp FROM copies WHERE orb_id = ?1",
+        [orb.to_string()],
+        |r| {
+            Ok(Copy {
+                version: r.get(0)?,
+                stamp: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
 /// Records what a maintenance step observed, with the restore intent it leaves.
 pub fn record_maintenance(
     conn: &Connection,
@@ -694,13 +764,15 @@ pub fn list_orbs(conn: &Connection, after: &str, limit: usize) -> rusqlite::Resu
 
 /// Orb rows, each with whether something other than its recorded state decides what
 /// happens to it next: an accepted operation that is not terminal, a maintenance
-/// restore intent, or a move to another agent.
+/// restore intent, a move to another agent, or, as it is a copy of what the store has, the
+/// coordinator.
 const CLAIMED_ORBS: &str = "SELECT orb_id, highest_generation, created, last_state_json,
         restore_json IS NOT NULL, restore_json IS NOT NULL OR EXISTS (
             SELECT 1 FROM receipts r WHERE r.orb_id = o.orb_id AND r.status = 'accepted')
         OR EXISTS (
             SELECT 1 FROM moves m WHERE m.orb_id = o.orb_id
                 AND m.state IN ('fenced', 'receiving', 'failed', 'staged'))
+        OR EXISTS (SELECT 1 FROM copies p WHERE p.orb_id = o.orb_id)
      FROM orbs o";
 
 fn claimed_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(OrbRow, bool)> {
@@ -1300,10 +1372,82 @@ mod tests {
             },
             orb: orb.clone(),
             orb_exists: false,
+            copy: None,
             sealed_env: Vec::new(),
             work_deadline_unix_ms: 1,
             cleanup_deadline_unix_ms: 1,
             now_unix_ms: 5_000,
+        }
+    }
+
+    /// A start that names a version is accepted only from exactly that, and nothing is called a
+    /// copy any more once a command came.
+    #[test]
+    fn a_start_takes_only_the_version_it_names() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        let orb = def(OrbId::generate(), "o");
+        let copy = |version: &str, stamp: &str| Copy {
+            version: version.into(),
+            stamp: stamp.into(),
+        };
+        let decide = |c: &mut Connection, generation, named: Option<Copy>, action| {
+            let mut new = delivery(&orb, generation);
+            (new.copy, new.command.action) = (named, action);
+            let op = new.command.operation_id;
+            match decide_delivery(c, 1, new).unwrap() {
+                Decision::Accepted => Ok(op),
+                Decision::Rejected(f) => Err(f.message),
+                Decision::Replay(_) => panic!("replayed"),
+            }
+        };
+        let asleep = |c: &mut Connection, op| {
+            let state = OrbState::known(StableOrbState::Sleeping {
+                checkpoint: SleepCheckpointRef { generation: 1 },
+            });
+            let done = CommandOutcome {
+                result: Ok(crate::model::ActionResult::Paused { checkpoint: None }),
+                observed: state,
+                processes: crate::model::ProcessDisposition::Preserved,
+                snapshot: crate::model::SnapshotDisposition::NotRequested,
+            };
+            begin_create(c, op, orb.id, &Progress::default()).unwrap();
+            complete(c, op, orb.id, &done, 1).unwrap();
+        };
+        let refused = "as it was last stored";
+        let spawn = |c: &mut Connection, g, named| decide(c, g, named, Action::Spawn);
+
+        let e = spawn(&mut c, 1, Some(copy("v1", "s"))).unwrap_err();
+        assert!(e.contains(refused), "nothing is here: {e}");
+        let op = spawn(&mut c, 1, None).unwrap();
+        assert!(
+            !record_copy(&mut c, orb.id, 1, &copy("v1", "s")).unwrap(),
+            "runs"
+        );
+        asleep(&mut c, op);
+        assert!(!record_copy(&mut c, orb.id, 2, &copy("v1", "s")).unwrap());
+        assert!(record_copy(&mut c, orb.id, 1, &copy("v1", "s")).unwrap());
+        assert!(
+            get_orb_claimed(&c, orb.id).unwrap().unwrap().1,
+            "left alone"
+        );
+        for other in [copy("v2", "s"), copy("v1", "changed"), copy("v1", "")] {
+            assert!(spawn(&mut c, 2, Some(other)).unwrap_err().contains(refused));
+        }
+        // Woken elsewhere meanwhile, under numbers this host never saw.
+        let op = spawn(&mut c, 7, Some(copy("v1", "s"))).unwrap();
+        assert_eq!(get_copy(&c, orb.id).unwrap(), None);
+        asleep(&mut c, op);
+        let e = spawn(&mut c, 8, Some(copy("v1", "s"))).unwrap_err();
+        assert!(e.contains(refused), "it ran since: {e}");
+
+        // So does any other command, and one that names none is taken as ever.
+        for action in [Action::Spawn, Action::Delete] {
+            let g = get_orb(&c, orb.id).unwrap().unwrap().highest_generation;
+            assert!(record_copy(&mut c, orb.id, g, &copy("v2", "s")).unwrap());
+            let op = decide(&mut c, g + 1, None, action).unwrap();
+            assert_eq!(get_copy(&c, orb.id).unwrap(), None);
+            asleep(&mut c, op);
         }
     }
 

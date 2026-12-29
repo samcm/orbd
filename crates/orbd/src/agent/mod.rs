@@ -40,6 +40,7 @@
 mod archive;
 pub(crate) mod backup;
 mod checkpoint_age;
+mod copies;
 pub(crate) mod db;
 mod detect;
 mod executor;

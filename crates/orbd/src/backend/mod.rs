@@ -108,6 +108,8 @@ pub struct CommandDelivery {
     pub orb: OrbDefinition,
     /// It was started before: its host is not to make a new disk for it.
     pub orb_exists: bool,
+    /// The version it is to start from, if it sleeps in the store.
+    pub version: Option<String>,
     pub location: Location,
     pub secrets: CommandSecrets,
 }

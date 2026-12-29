@@ -889,6 +889,9 @@ message CommandDelivery {
   CommandSecrets secrets = 6;
   // The orb was started before: an agent without its disk refuses to make a new one.
   bool orb_exists = 7;
+  // A start of an orb that sleeps in the store: the version it is to start from. An agent that
+  // does not have exactly that refuses.
+  string version = 8;
 }
 
 message CancelCommand {

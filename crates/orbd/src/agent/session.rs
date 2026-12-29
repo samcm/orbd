@@ -497,10 +497,15 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let sealed_env = sh
         .key
         .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes());
+    let copy = match d.version.is_empty() {
+        true => None,
+        false => Some(super::copies::named(sh, &p.orb, d.version).await),
+    };
     let new = NewReceipt {
         command: p.command,
         orb: p.orb,
         orb_exists: d.orb_exists,
+        copy,
         sealed_env,
         work_deadline_unix_ms: work,
         cleanup_deadline_unix_ms: cleanup,

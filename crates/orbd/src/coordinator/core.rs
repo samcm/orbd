@@ -2054,6 +2054,7 @@ impl Core {
             },
             orb: self.definition(&orb),
             orb_exists: store::has_disk(&orb),
+            version: None,
             location: orb.location.clone(),
             secrets,
         };

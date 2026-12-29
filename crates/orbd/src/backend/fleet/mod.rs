@@ -963,6 +963,7 @@ impl ComputeBackend for FleetBackend {
         };
         let msg = pb::CommandDelivery {
             orb_exists: delivery.orb_exists,
+            version: delivery.version.clone().unwrap_or_default(),
             command: Some((&delivery.command).into()),
             controller_epoch: delivery.controller_epoch,
             orb: Some((&delivery.orb).try_into().map_err(to_bytes_err)?),
