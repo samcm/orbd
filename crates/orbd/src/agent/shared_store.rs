@@ -1,7 +1,7 @@
 //! This agent's use of the shared store, which the coordinator keeps (see
-//! `backend::fleet::shared_store` for who may do what): a cache of project snapshots and
-//! prepared images. Everything here may fail at any time, and orbs then start and pause as
-//! they do without it.
+//! `backend::fleet::shared_store` for who may do what): a cache of project snapshots.
+//! Everything here may fail at any time, and orbs then start and pause as they do without
+//! it.
 //!
 //! * After a pause published a project snapshot, and hourly, the snapshots published here
 //!   are offered and, if the store lacks them, stored: one at a time, on threads of the
@@ -11,8 +11,6 @@
 //!   `ORBD_STORE_WAIT_SECS` and as long as enough of Amp's five minutes stays for starting
 //!   it ([`KEEP_FOR_START`]). A fetch that takes longer goes on, at that rate, for the
 //!   next orb.
-//! * Agents in the coordinator's `store.images_from` store the images they prepared; every
-//!   agent asks for one before it prepares it itself.
 //!
 //! What is fetched is checked chunk by chunk, and gets its name here only once it is
 //! complete and on disk.
@@ -33,7 +31,6 @@ use orbd_store::get::{GetOptions, Progress, Room};
 use orbd_store::manifest::VersionRef;
 use orbd_store::put::PutOptions;
 use orbd_store::{Cancel, Object, Objects, RateLimit, Store};
-use pb::store_begin_request::What;
 use pb::store_refusal::Reason;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -70,8 +67,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const PUT_TIMEOUT: Duration = Duration::from_secs(960);
 /// What a disk is copied at, at least, where files cannot be cloned.
 const COPY_RATE: u64 = 100 << 20;
-/// Everything about fetching one image; then it is prepared here.
-const IMAGE_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the first session is waited for, which tells whether there is a store.
 const FIRST_SESSION: Duration = Duration::from_secs(20);
 const PART: usize = 1 << 20;
@@ -79,20 +74,23 @@ const MAX_DISK: u64 = crate::backend::fleet::STORE_MAX_DISK;
 /// How often a fetch looks whether other writes took the space it counted on.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// What the coordinator last said: None until it said anything.
-type Said = Option<Option<pb::SharedStore>>;
-
 pub(crate) struct SharedStore {
     identity: Identity,
-    said: watch::Sender<Said>,
+    /// Whether there is a store, once the coordinator has said it.
+    there: watch::Sender<Option<bool>>,
     offer: Notify,
     /// For what no orb waits for.
     background: Arc<RateLimit>,
     move_rate: u64,
     /// The longest an orb waits for its snapshot.
     wait: Duration,
-    /// By the snapshot's key, or `image:` and the image's.
-    fetches: Mutex<HashMap<String, Fetch>>,
+    fetches: Arc<Fetches>,
+}
+
+/// The fetches that run.
+#[derive(Default)]
+struct Fetches {
+    running: Mutex<HashMap<ProjectSnapshotKey, Fetch>>,
     /// Held while a fetch counts the room there is and takes its part of it.
     taking: Mutex<()>,
 }
@@ -101,6 +99,8 @@ pub(crate) struct SharedStore {
 struct Fetch {
     progress: Arc<Progress>,
     rate: Arc<RateLimit>,
+    /// Orbs that wait for it.
+    waiting: Arc<Mutex<usize>>,
     /// Turns true when it is over, however it ended.
     done: watch::Receiver<bool>,
 }
@@ -113,19 +113,18 @@ impl SharedStore {
     pub fn new(identity: Identity, move_rate: u64, wait: Duration) -> Self {
         Self {
             identity,
-            said: watch::Sender::new(None),
+            there: watch::Sender::new(None),
             offer: Notify::new(),
             background: Arc::new(RateLimit::new(move_rate)),
             move_rate,
             wait,
-            fetches: Mutex::default(),
-            taking: Mutex::default(),
+            fetches: Arc::default(),
         }
     }
 
     /// A session has started: whether there is a store.
-    pub fn welcome(&self, store: Option<pb::SharedStore>) {
-        self.said.send_replace(Some(store));
+    pub fn welcome(&self, there: bool) {
+        self.there.send_replace(Some(there));
         self.offer.notify_one();
     }
 
@@ -134,31 +133,28 @@ impl SharedStore {
         self.offer.notify_one();
     }
 
-    fn there(&self) -> Option<pb::SharedStore> {
-        (*self.said.borrow()).flatten()
+    fn there(&self) -> bool {
+        *self.there.borrow() == Some(true)
     }
 
     /// The same, once the first session since this agent started has said it. Without a
     /// session there is nobody to report an orb's start to either.
-    async fn there_soon(&self, within: Duration) -> Option<pb::SharedStore> {
-        let mut said = self.said.subscribe();
-        let known = said.wait_for(|s| s.is_some());
+    async fn there_soon(&self, within: Duration) -> bool {
+        let mut there = self.there.subscribe();
+        let known = there.wait_for(|t| t.is_some());
         let _ = tokio::time::timeout(within, known).await;
         self.there()
     }
 
     /// What the fetches running may still write.
     pub fn disk_in_flight(&self) -> u64 {
-        lock(&self.fetches)
-            .values()
-            .map(|f| f.progress.left())
-            .sum()
+        self.fetches.disk_in_flight()
     }
 
     /// On a connection of its own, so that nothing holds up the session.
     async fn begin(
         &self,
-        what: What,
+        key: &ProjectSnapshotKey,
         put: bool,
         meta: String,
         cancel: &CancellationToken,
@@ -167,7 +163,7 @@ impl SharedStore {
             fail::fail_point!("agent::store::begin", |_| bail!("injected"));
             let channel = self.identity.mtls_channel().await?;
             let r = pb::StoreBeginRequest {
-                what: Some(what),
+                snapshot: key.0.clone(),
                 put,
                 meta,
             };
@@ -211,32 +207,19 @@ struct Granted {
     store: Store,
     keys: ScopeKeys,
     version: Option<VersionRef>,
-    base: Option<(VersionRef, ScopeKeys)>,
     task: pb::StoreTask,
 }
 
 impl Granted {
     fn new(remote: Remote, task: pb::StoreTask) -> Result<Self> {
-        let keys = |scope: &str, key: &[u8]| -> Result<ScopeKeys> {
-            Ok(ScopeKeys::new(scope, key.try_into().context("bad key")?))
-        };
-        let version = |s: &str| -> Result<Option<VersionRef>> {
-            (!s.is_empty())
-                .then(|| serde_json::from_str(s).context("bad version"))
-                .transpose()
-        };
-        let base = match version(&task.base)? {
-            Some(b) => {
-                let k = keys(&b.scope, &task.base_key)?;
-                Some((b, k))
-            }
-            None => None,
-        };
+        let key = task.key[..].try_into().context("bad key")?;
+        let version = (!task.version.is_empty())
+            .then(|| serde_json::from_str(&task.version).context("bad version"))
+            .transpose()?;
         Ok(Self {
             store: Arc::new(remote.clone()),
-            keys: keys(&task.scope, &task.key)?,
-            version: version(&task.version)?,
-            base,
+            keys: ScopeKeys::new(&task.scope, key),
+            version,
             remote,
             task,
         })
@@ -304,8 +287,7 @@ impl Granted {
         let v = self.version.as_ref().context("no version")?;
         ensure!(v.disk_size <= MAX_DISK, "the disk is too large");
         let cancel = o.cancel.clone();
-        let base = self.base.as_ref().map(|b| &b.1);
-        let get = orbd_store::get::get(&self.store, v, &self.keys, base, dest, o);
+        let get = orbd_store::get::get(&self.store, v, &self.keys, dest, o);
         let r = match self.during(&cancel, get).await {
             Ok(r) => r,
             Err(e) => {
@@ -321,8 +303,7 @@ impl Granted {
         tracing::info!(
             mib = (r.chunks * orbd_store::CHUNK as u64) >> 20,
             downloaded_mib = r.download_bytes >> 20,
-            from_image_mib = (r.from_base_image * orbd_store::CHUNK as u64) >> 20,
-            from_older_mib = (r.from_old_copy * orbd_store::CHUNK as u64) >> 20,
+            from_here_mib = (r.from_old_copy * orbd_store::CHUNK as u64) >> 20,
             "fetched from the shared store"
         );
         Ok(())
@@ -474,7 +455,7 @@ pub(super) fn remove_leftovers(state_dir: &Path) {
 pub(super) async fn run_loop(sh: Arc<Shared>) {
     let store = &sh.shared_store;
     let mut wait = EVERY;
-    let mut failed: HashMap<String, Failed> = HashMap::new();
+    let mut failed: HashMap<ProjectSnapshotKey, Failed> = HashMap::new();
     loop {
         tokio::select! {
             _ = sh.draining.cancelled() => return,
@@ -482,23 +463,15 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
             _ = store.offer.notified() => tokio::time::sleep(SETTLE).await,
         }
         wait = EVERY;
-        let Some(there) = store.there() else {
+        if !store.there() {
             continue;
-        };
-        let mut todo = Vec::new();
-        if let (true, Some(images)) = (there.put_images, sh.images.clone()) {
-            let current = tokio::task::spawn_blocking(move || images.current());
-            for i in current.await.unwrap_or_default() {
-                todo.push((What::Image(i.key), i.rootfs, i.meta));
-            }
         }
-        match snapshots(&sh).await {
-            Ok(s) => todo.extend(s),
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "listing project snapshots"),
-        }
-        for (what, disk, meta) in todo {
-            let name = format!("{what:?}");
-            if let Some(f) = failed.get(&name) {
+        let todo = snapshots(&sh).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "listing project snapshots");
+            Vec::new()
+        });
+        for (key, disk, meta) in todo {
+            if let Some(f) = failed.get(&key) {
                 let left = f.until.map(|t| t.saturating_duration_since(Instant::now()));
                 match left {
                     None => continue,
@@ -509,17 +482,16 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
                     Some(_) => {}
                 }
             }
-            match offer(&sh, what, disk, meta).await {
+            match offer(&sh, &key, disk, meta).await {
                 Ok(next) => {
-                    failed.remove(&name);
+                    failed.remove(&key);
                     wait = wait.min(next);
                 }
                 Err(_) if sh.draining.is_cancelled() => return,
                 Err(e) => {
-                    let f = failed.entry(name.clone()).or_default();
-                    let again = f.again(&e);
+                    let again = failed.entry(key.clone()).or_default().again(&e);
                     tracing::warn!(
-                        what = name,
+                        %key,
                         error = %format!("{e:#}"),
                         again_in_secs = again.map(|t| t.as_secs()),
                         "not stored in the shared store"
@@ -541,7 +513,7 @@ struct Failed {
 impl Failed {
     /// Counts one more failure and says when to try again.
     fn again(&mut self, e: &anyhow::Error) -> Option<Duration> {
-        // Other refusals may pass, as when the image it was relative to was found damaged.
+        // Other refusals may pass, as when what it was relative to was found damaged.
         let too_large = |s: &Status| s.code() == Code::OutOfRange;
         let never = e.is::<TooLarge>() || e.downcast_ref().is_some_and(too_large);
         let wait = LATER * 2u32.pow(self.times.min(6));
@@ -559,7 +531,7 @@ struct TooLarge(u64);
 
 /// The project snapshots published here, oldest first, so that one is stored before those
 /// made from it: key, disk and `meta.json`.
-async fn snapshots(sh: &Arc<Shared>) -> Result<Vec<(What, PathBuf, String)>> {
+async fn snapshots(sh: &Arc<Shared>) -> Result<Vec<(ProjectSnapshotKey, PathBuf, String)>> {
     let keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let projects = sh.config.agent.state_dir.join("projects");
     let mut found = Vec::new();
@@ -573,15 +545,20 @@ async fn snapshots(sh: &Arc<Shared>) -> Result<Vec<(What, PathBuf, String)>> {
         };
         if meta.get(FETCHED).is_none() {
             let created = meta.get("created_unix_ms").and_then(|v| v.as_u64());
-            found.push((created, What::Snapshot(key), dir.join("disk.raw"), text));
+            found.push((created, ProjectSnapshotKey(key), dir.join("disk.raw"), text));
         }
     }
     found.sort_by_key(|f| f.0);
-    Ok(found.into_iter().map(|(_, w, d, m)| (w, d, m)).collect())
+    Ok(found.into_iter().map(|(_, k, d, m)| (k, d, m)).collect())
 }
 
 /// Stores a disk the store lacks. Returns when to ask again.
-async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Result<Duration> {
+async fn offer(
+    sh: &Arc<Shared>,
+    key: &ProjectSnapshotKey,
+    disk: PathBuf,
+    meta: String,
+) -> Result<Duration> {
     let store = &sh.shared_store;
     let meta_of_disk = std::fs::metadata(&disk)?;
     let size = meta_of_disk.len();
@@ -592,7 +569,7 @@ async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Res
         .modified()
         .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < AGAIN * 10));
     let stop = sh.draining.child_token();
-    let g = match store.begin(what.clone(), true, meta, &stop).await {
+    let g = match store.begin(key, true, meta, &stop).await {
         Ok(Ok(g)) => g,
         Ok(Err(Reason::Busy)) => return Ok(AGAIN),
         Ok(Err(Reason::Unavailable)) => return Ok(LATER),
@@ -604,7 +581,7 @@ async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Res
         // is back, it is asked at once.
         Err(e) => {
             let error = format!("{e:#}");
-            tracing::warn!(?what, error, "cannot ask the coordinator to store it");
+            tracing::warn!(%key, error, "cannot ask the coordinator to store it");
             return Ok(LATER);
         }
     };
@@ -613,12 +590,9 @@ async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Res
         g.end_quietly(End::Failed).await;
         return Err(TooLarge(size >> 20).into());
     }
-    let (mut packs, mut base_packs) = (HashMap::new(), HashMap::new());
-    // Which scope a pack is of does not matter: ids are random.
+    let mut packs = HashMap::new();
     for p in &g.task.packs {
-        let id: [u8; 16] = p.id[..].try_into().context("bad pack")?;
-        packs.insert(id, p.bytes);
-        base_packs.insert(id, p.bytes);
+        packs.insert(p.id[..].try_into().context("bad pack")?, p.bytes);
     }
     let task = orbd_store::put::Task {
         scope: g.task.scope.clone(),
@@ -626,9 +600,7 @@ async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Res
         seq: g.task.seq,
         id: hex_id(&g.task.id)?,
         last: g.version.clone(),
-        base: g.base.clone(),
         packs,
-        base_packs,
     };
     let cancel = Cancel::default();
     let o = PutOptions {
@@ -649,7 +621,7 @@ async fn offer(sh: &Arc<Shared>, what: What, disk: PathBuf, meta: String) -> Res
     crate::crash_point!("agent::store::stored");
     g.end(End::Stored(&v)).await?;
     tracing::info!(
-        ?what,
+        %key,
         read_mib = r.read_bytes >> 20,
         stored_mib = (r.pack_bytes + r.manifest_bytes) >> 20,
         secs = started.elapsed().as_secs(),
@@ -692,16 +664,14 @@ pub(super) async fn fetch_for_spawn(
         let wait = store.wait.saturating_sub(started.elapsed());
         may_wait(deadline, if copies { size } else { 0 }).min(wait)
     };
-    if dir.join("disk.raw").is_file()
-        || store.there_soon(left(0).min(FIRST_SESSION)).await.is_none()
-    {
+    if dir.join("disk.raw").is_file() || !store.there_soon(left(0).min(FIRST_SESSION)).await {
         return;
     }
     let f = start_fetch(sh, key, image_ref);
     let fetching = Instant::now();
     log("fetching the project snapshot from the shared store");
     let mut done = f.done.clone();
-    f.rate.set(0);
+    let _waiting = f.wait(store.move_rate);
     let why = loop {
         tokio::select! {
             _ = done.wait_for(|d| *d) => {
@@ -720,8 +690,6 @@ pub(super) async fn fetch_for_spawn(
             break "it takes too long";
         }
     };
-    // For the next orb, without getting in this one's way.
-    f.rate.set(store.move_rate);
     log(&format!("not waiting for the project snapshot: {why}"));
     metrics::counter!("orbd_shared_store_fetches_total", "result" => "too_slow").increment(1);
 }
@@ -732,7 +700,33 @@ fn may_wait(deadline: Duration, copy: u64) -> Duration {
     deadline.saturating_sub(KEEP_FOR_START + Duration::from_secs(copy / COPY_RATE))
 }
 
+/// An orb waits for a fetch, which has no rate limit until the last one stops waiting: then
+/// it goes on for the next orb, without getting in the way of those here.
+struct Waiting {
+    f: Fetch,
+    rate_after: u64,
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut n = lock(&self.f.waiting);
+        *n -= 1;
+        if *n == 0 {
+            self.f.rate.set(self.rate_after);
+        }
+    }
+}
+
 impl Fetch {
+    fn wait(&self, rate_after: u64) -> Waiting {
+        let mut n = lock(&self.waiting);
+        *n += 1;
+        self.rate.set(0);
+        Waiting {
+            f: self.clone(),
+            rate_after,
+        }
+    }
+
     /// Bytes the disk takes, once that is known.
     fn size(&self) -> u64 {
         let total = &self.progress.total;
@@ -756,7 +750,7 @@ impl Fetch {
 
 /// The fetch of `key` that runs, or a new one.
 fn start_fetch(sh: &Arc<Shared>, key: &ProjectSnapshotKey, image_ref: &str) -> Fetch {
-    let (f, end) = match sh.shared_store.fetching(key.0.clone()) {
+    let (f, end) = match sh.shared_store.fetches.start(key) {
         Ok(new) => new,
         Err(f) => return f,
     };
@@ -781,50 +775,57 @@ fn start_fetch(sh: &Arc<Shared>, key: &ProjectSnapshotKey, image_ref: &str) -> F
     f
 }
 
-/// A fetch that runs, among [`SharedStore::fetches`]. Dropped however the work ends, a
-/// panic included.
+/// A fetch that runs, among [`Fetches`]. Dropped however the work ends, a panic included.
 struct Running {
-    store: Arc<SharedStore>,
-    name: String,
+    all: Arc<Fetches>,
+    key: ProjectSnapshotKey,
     done: watch::Sender<bool>,
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        lock(&self.store.fetches).remove(&self.name);
+        lock(&self.all.running).remove(&self.key);
         let _ = self.done.send(true);
     }
 }
 
-impl SharedStore {
+impl Fetches {
+    /// What they may still write.
+    fn disk_in_flight(&self) -> u64 {
+        lock(&self.running)
+            .values()
+            .map(|f| f.progress.left())
+            .sum()
+    }
+
     /// A new fetch, or the one that runs already.
-    fn fetching(self: &Arc<Self>, name: String) -> Result<(Fetch, Running), Fetch> {
-        let mut all = lock(&self.fetches);
-        if let Some(f) = all.get(&name) {
+    fn start(self: &Arc<Self>, key: &ProjectSnapshotKey) -> Result<(Fetch, Running), Fetch> {
+        let mut all = lock(&self.running);
+        if let Some(f) = all.get(key) {
             return Err(f.clone());
         }
         let (tx, done) = watch::channel(false);
         let f = Fetch {
             progress: Arc::default(),
             rate: Arc::new(RateLimit::new(0)),
+            waiting: Arc::default(),
             done,
         };
-        all.insert(name.clone(), f.clone());
-        let store = self.clone();
-        let done = tx;
-        Ok((f, Running { store, name, done }))
+        all.insert(key.clone(), f.clone());
+        let running = Running {
+            all: self.clone(),
+            key: key.clone(),
+            done: tx,
+        };
+        Ok((f, running))
     }
 
     /// Takes room for `f` when its size is known, if `room`, which counts what the others
     /// still write ([`disk_in_flight`](Self::disk_in_flight)), has that much.
-    fn room(
-        self: &Arc<Self>,
-        f: &Fetch,
-        room: impl Fn() -> Result<u64> + Send + Sync + 'static,
-    ) -> Room {
-        let (store, progress) = (self.clone(), f.progress.clone());
+    fn room(self: &Arc<Self>, f: &Fetch, room: impl Fn() -> u64 + Send + Sync + 'static) -> Room {
+        let (all, progress) = (self.clone(), f.progress.clone());
         Arc::new(move |bytes| {
-            let _one = lock(&store.taking);
-            let room = room()?;
+            let _one = lock(&all.taking);
+            let room = room();
             let too_little = NoRoom {
                 needs: bytes >> 20,
                 room: room >> 20,
@@ -845,8 +846,7 @@ async fn fetch_snapshot(
 ) -> Result<Result<(), Reason>> {
     let state = &sh.config.agent.state_dir;
     let stop = sh.draining.child_token();
-    let what = What::Snapshot(key.0.clone());
-    let begun = sh.shared_store.begin(what, false, String::new(), &stop);
+    let begun = sh.shared_store.begin(key, false, String::new(), &stop);
     let g = match begun.await? {
         Ok(g) => g,
         Err(why) => return Ok(Err(why)),
@@ -878,27 +878,20 @@ async fn fetch_snapshot(
     let there = |p: PathBuf| p.is_file().then_some(p);
     let parent = meta.get("parent").and_then(|p| p.as_str());
     let parent = parent.filter(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
-    let image = &g.task.base_image;
-    let image = Some(image).filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_hexdigit()));
     let nonce = uuid::Uuid::new_v4().simple();
     let staging = state.join("staging").join(format!("shared-{nonce}"));
-    // The snapshot it was made from, and an image: the one it was stored relative to if
-    // that is here, else the orb's own, of which most is the same.
-    let base_image = image.and_then(|i| there(state.join("images").join(i).join("rootfs.ext4")));
-    let mut old_copies =
-        Vec::from_iter(parent.and_then(|p| there(state.join("projects").join(p).join("disk.raw"))));
-    if base_image.is_none() {
-        old_copies.extend(own_image.map(|i| i.rootfs));
-    }
+    // The snapshot it was made from, and the orb's image, of which most is the same.
+    let project = |p| there(state.join("projects").join(p).join("disk.raw"));
+    let old_copies = parent.and_then(project).into_iter();
+    let old_copies = old_copies.chain(own_image.map(|i| i.rootfs)).collect();
     let disk = staging.join("disk.raw");
     let work = async {
         std::fs::create_dir_all(&staging)?;
         let sh2 = sh.clone();
         let o = GetOptions {
-            base_image,
             old_copies,
             rate: f.rate.clone(),
-            room: sh.shared_store.room(f, move || Ok(room(&sh2))),
+            room: sh.shared_store.fetches.room(f, move || room(&sh2)),
             progress: f.progress.clone(),
             ..Default::default()
         };
@@ -960,53 +953,9 @@ fn disk_fills_up() -> bool {
 fn room(sh: &Shared) -> u64 {
     let free = sh.disk_room().saturating_sub(sh.disk_reserve);
     let allocated = sh.disk_allocated.load(std::sync::atomic::Ordering::Relaxed);
-    let allowed = sh.capacity.disk_bytes.saturating_sub(allocated);
+    let taken = allocated.saturating_add(sh.shared_store.disk_in_flight());
+    let allowed = sh.capacity.disk_bytes.saturating_sub(taken);
     free.min(allowed).saturating_sub(KEEP_FREE)
-}
-
-#[async_trait]
-impl crate::image::ImageCache for Arc<SharedStore> {
-    async fn fetch(&self, key: &str, rootfs: &Path) -> Option<String> {
-        self.there_soon(FIRST_SESSION).await?;
-        let stop = CancellationToken::new();
-        let _stop = stop.clone().drop_guard();
-        let work = async {
-            // The image store prepares one at a time.
-            let Ok((f, _running)) = self.fetching(format!("image:{key}")) else {
-                bail!("it is being fetched");
-            };
-            let what = What::Image(key.to_owned());
-            let g = match self.begin(what, false, String::new(), &stop).await? {
-                Ok(g) => g,
-                Err(_) => return Ok(None),
-            };
-            let folder = rootfs.parent().context("no folder")?.to_owned();
-            let store = self.clone();
-            let half = move || {
-                let free = orbd_store::disk::free_bytes(&folder)?;
-                Ok(free.saturating_sub(store.disk_in_flight()) / 2)
-            };
-            let o = GetOptions {
-                room: self.room(&f, half),
-                progress: f.progress.clone(),
-                ..Default::default()
-            };
-            g.fetch(rootfs, o).await?;
-            g.end_quietly(End::Fetched).await;
-            anyhow::Ok(Some(g.task.meta.clone()))
-        };
-        match tokio::time::timeout(IMAGE_TIMEOUT, work).await {
-            Ok(Ok(meta)) => meta,
-            Ok(Err(e)) => {
-                tracing::warn!(key, error = %format!("{e:#}"), "image not fetched from the shared store");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(key, "image not fetched from the shared store in time");
-                None
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1021,6 +970,46 @@ mod tests {
         assert_eq!(may_wait(secs(240), 10 << 30), secs(38));
         assert_eq!(may_wait(secs(240), 40 << 30), Duration::ZERO);
         assert_eq!(may_wait(secs(90), 0), Duration::ZERO);
+    }
+
+    /// Two fetches that find out at once how much they need do not both get the last room.
+    #[test]
+    fn room_is_given_once() {
+        let all = Arc::new(Fetches::default());
+        let ask = |key: &str| {
+            let Ok((f, running)) = all.start(&ProjectSnapshotKey(key.into())) else {
+                panic!("it runs already")
+            };
+            let left = all.clone();
+            let room = all.room(&f, move || {
+                let left = 100 - left.disk_in_flight();
+                std::thread::sleep(Duration::from_millis(100));
+                left
+            });
+            (room, running)
+        };
+        let ((a, _a), (b, _b)) = (ask("a"), ask("b"));
+        let got = std::thread::scope(|s| {
+            let both = [a, b].map(|room| s.spawn(move || room(60).is_ok()));
+            both.map(|t| t.join().unwrap())
+        });
+        assert!(got[0] != got[1], "{got:?}");
+    }
+
+    /// One orb that gives up does not slow a fetch down for another that still waits.
+    #[test]
+    fn a_fetch_is_slowed_down_once_nobody_waits() {
+        let all = Arc::new(Fetches::default());
+        let Ok((f, _running)) = all.start(&ProjectSnapshotKey("k".into())) else {
+            panic!("it runs already")
+        };
+        let (one, two) = (f.wait(5), f.wait(5));
+        drop(one);
+        assert_eq!(f.rate.get(), 0);
+        drop(two);
+        assert_eq!(f.rate.get(), 5);
+        let _three = f.wait(5);
+        assert_eq!(f.rate.get(), 0);
     }
 
     /// What is too large is not uploaded again; what failed otherwise ever less often.

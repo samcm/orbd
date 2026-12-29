@@ -55,15 +55,14 @@ CREATE TABLE IF NOT EXISTS shared_scopes (
     next_seq INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS shared_versions (
-    kind TEXT NOT NULL CHECK (kind IN ('snapshot', 'image')),
+    -- The project snapshot's.
     key TEXT NOT NULL,
     arch TEXT NOT NULL,
     scope TEXT NOT NULL REFERENCES shared_scopes(name),
     seq INTEGER NOT NULL,
-    -- The version, and that of its base (orbd_store::manifest::VersionRef).
+    -- orbd_store::manifest::VersionRef.
     version_json TEXT NOT NULL,
     id TEXT NOT NULL,
-    base_id TEXT,
     meta TEXT NOT NULL,
     -- Who stored it.
     agent_id TEXT NOT NULL,
@@ -71,7 +70,7 @@ CREATE TABLE IF NOT EXISTS shared_versions (
     -- Last fetched, or made; and last offered by an agent that has it.
     used_ms INTEGER NOT NULL,
     offered_ms INTEGER NOT NULL,
-    PRIMARY KEY (kind, key, arch)
+    PRIMARY KEY (key, arch)
 );
 -- Which agent has which project snapshot from a pause of its own. Written with or without
 -- a store, and kept for as long as one may be stored.

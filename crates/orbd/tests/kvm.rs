@@ -1374,7 +1374,7 @@ fn spawn_boots_from_a_snapshot_in_the_shared_store() {
         }
     }
     assert_eq!(b.metadata().unwrap().len(), a.metadata().unwrap().len());
-    // Most of it is in the image here, though the store has no image.
+    // Most of it is in the image here.
     let metrics = c.metrics().unwrap();
     let bytes = |direction: &str| -> f64 {
         let line = metrics

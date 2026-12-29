@@ -296,9 +296,7 @@ impl Inner {
                 controller_epoch: self.controller_epoch,
                 protocol_version: orbd_proto::CONTROL_PROTOCOL_VERSION,
                 heartbeat_interval_ms: self.heartbeat_interval.as_millis() as u64,
-                shared_store: self.shared.as_ref().map(|s| pb::SharedStore {
-                    put_images: s.takes_images_of(agent.as_str()),
-                }),
+                shared_store: self.shared.is_some(),
             })),
         });
         slot.session = Some(Session {

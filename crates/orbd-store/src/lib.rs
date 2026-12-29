@@ -8,9 +8,8 @@
 //!   packs, and exists only once the caller has recorded its [`manifest::VersionRef`].
 //! * Those records, and the keys, are not in the store: whoever controls it can withhold
 //!   data, never pass off other or older data.
-//! * A *scope* holds versions that share chunks: those of one project, or of the base
-//!   images. Scopes have their own keys. A version may refer to chunks of one version of
-//!   another scope, its base, and to nothing else outside its own.
+//! * A *scope* holds versions that share chunks: those of one project. Scopes have their
+//!   own keys, and a version refers to nothing outside its own.
 //!
 //! [`put`] and [`get`] take [`Objects`]: a [`bucket::Bucket`], or an agent's way to the
 //! coordinator, which has one.
@@ -45,6 +44,9 @@ pub const CHUNK: usize = 64 << 10;
 pub const PACK: usize = 16 << 20;
 /// No object is larger: a pack closes with the chunk that fills it.
 pub const MAX_OBJECT: usize = PACK + manifest::MAX_SEALED + put::PACK_HEADER;
+
+/// Nor is a pack smaller than one with a single short chunk.
+pub const MIN_PACK: usize = put::PACK_HEADER + crypto::TAG + 1;
 
 /// Names an object. The random ids are never reused, so an object never changes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -164,9 +166,12 @@ impl RateLimit {
     pub fn set(&self, bytes_per_sec: u64) {
         self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
     }
+    pub fn get(&self) -> u64 {
+        self.bytes_per_sec.load(Ordering::Relaxed)
+    }
     pub fn take(&self, bytes: usize, cancel: &Cancel) -> Result<()> {
         cancel.check()?;
-        let rate = self.bytes_per_sec.load(Ordering::Relaxed);
+        let rate = self.get();
         if rate == 0 {
             return Ok(());
         }

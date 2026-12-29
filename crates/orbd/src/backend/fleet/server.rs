@@ -398,9 +398,9 @@ impl AgentControl for Service {
         request: Request<pb::StoreBeginRequest>,
     ) -> Result<Response<pb::StoreBeginReply>, Status> {
         let agent = self.agent_of(&request)?;
-        let (at, arch) = (self.inner.location(&agent), self.inner.arch_of(&agent));
+        let at = self.inner.location(&agent);
         let shared = self.shared()?;
-        let r = shared.begin(agent.as_str(), &at, arch, request.into_inner());
+        let r = shared.begin(agent.as_str(), &at, request.into_inner());
         Ok(Response::new(r.await?))
     }
 

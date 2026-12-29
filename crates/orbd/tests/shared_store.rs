@@ -453,7 +453,6 @@ fn find(dir: &Path, name: &str) -> PathBuf {
 #[test]
 fn agents_are_kept_to_their_own_tasks() {
     use pb::store_begin_reply::Reply;
-    use pb::store_begin_request::What;
     let mut c = publish(cluster(), "", "", 4);
     wait_stored(&c, 1);
     c.start_agent(B, "");
@@ -462,36 +461,33 @@ fn agents_are_kept_to_their_own_tasks() {
     rt.block_on(async {
         let (mut a, mut b) = (client(&c, A).await, client(&c, B).await);
         let k1 = ProjectSnapshotKey::from_external("project-1").0;
-        let ask = |what, put| pb::StoreBeginRequest {
-            what: Some(what),
+        let ask = |key: &str, put| pb::StoreBeginRequest {
+            snapshot: key.into(),
             put,
             meta: "{}".into(),
         };
-        let snap = |k: &str| What::Snapshot(k.to_owned());
         let refused = |r: pb::StoreBeginReply| match r.reply.unwrap() {
             Reply::Refused(r) => r.reason(),
             Reply::Granted(_) => panic!("granted"),
         };
         use pb::store_refusal::Reason::*;
         for (r, why) in [
-            (ask(snap(&k1), false), NotAllowed),
-            (ask(snap(&k1), true), NotAllowed),
-            (ask(snap("other"), true), NotAllowed),
-            (ask(What::Image("i".into()), true), NotAllowed),
-            (ask(What::Image("i".into()), false), Absent),
+            (ask(&k1, false), NotAllowed),
+            (ask(&k1, true), NotAllowed),
+            (ask("other", true), NotAllowed),
         ] {
             let got = refused(b.store_begin(r.clone()).await.unwrap().into_inner());
             assert_eq!(got, why, "{r:?}");
         }
-        let got = a.store_begin(ask(snap(&k1), true)).await.unwrap();
+        let got = a.store_begin(ask(&k1, true)).await.unwrap();
         assert_eq!(refused(got.into_inner()), Stored);
         // Not even the agent that published it, without an orb that starts from it.
-        let got = a.store_begin(ask(snap(&k1), false)).await.unwrap();
+        let got = a.store_begin(ask(&k1, false)).await.unwrap();
         assert_eq!(refused(got.into_inner()), NotAllowed);
 
         // agent-a gets such an orb.
         assert_ok(&c.dispatch("spawn", "amp-2", &[K1]), "amp-2");
-        let t = a.store_begin(ask(snap(&k1), false)).await.unwrap();
+        let t = a.store_begin(ask(&k1, false)).await.unwrap();
         let Some(Reply::Granted(t)) = t.into_inner().reply else {
             panic!("refused")
         };
@@ -538,6 +534,17 @@ fn agents_are_kept_to_their_own_tasks() {
 /// other orb starts from its image. The coordinator does not take that for damage.
 #[test]
 fn fetches_share_the_room_there_is() {
+    // 1000 GiB are free, less this reserve, less the 20 that a fetch leaves: 1 GiB.
+    one_of_two_is_fetched("ORBD_DISK_RESERVE_GIB", 979);
+}
+
+/// The same with the room the operator gave the agent.
+#[test]
+fn fetches_share_the_capacity_there_is() {
+    one_of_two_is_fetched("ORBD_CAPACITY_DISK_GIB", 21);
+}
+
+fn one_of_two_is_fetched(setting: &'static str, gib: u32) {
     let mut c = cluster();
     c.start_coordinator("store::get_ms=return(300)");
     wait_until(LONG, "the store open", || {
@@ -555,9 +562,7 @@ fn fetches_share_the_room_there_is() {
         assert_ok(&c.dispatch("pause", orb, &[key]), orb);
     }
     wait_until(LONG * 2, "both stored", || stored(&c) == 2);
-    // 1000 GiB are free, less this reserve, less the 20 that a fetch leaves: 1 GiB.
-    c.agent_env
-        .push(("ORBD_DISK_RESERVE_GIB".into(), "979".into()));
+    c.agent_env.push((setting.into(), gib.to_string()));
     only_b(&mut c, "");
     let jobs = [("amp-3", K1), ("amp-4", K2)].map(|(orb, key)| c.dispatch_bg("spawn", orb, &[key]));
     for j in jobs {
@@ -626,6 +631,41 @@ fn a_disk_that_is_too_large_is_not_uploaded() {
     assert_eq!(refused(), 2);
 }
 
+/// A snapshot that could not be stored is left alone for a while, whatever else is stored.
+#[test]
+fn a_failed_upload_is_not_repeated_at_once() {
+    let mut c = cluster();
+    // Off, until the disk is one that cannot be read.
+    std::fs::remove_dir(store_dir(&c)).unwrap();
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    let publish = |c: &Cluster, orb: &str, key| {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        write_payload(&payload(c, A, orb), 4, 1);
+        assert_ok(&c.dispatch("pause", orb, &[key]), orb);
+    };
+    publish(&c, "amp-1", K1);
+    let disk = snapshot(&c, A, "project-1");
+    std::fs::remove_file(&disk).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(store_dir(&c)).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    let failed = || c.logs().matches("not stored in the shared store").count();
+    wait_until(LONG * 2, "the first try", || failed() == 1);
+    publish(&c, "amp-2", K2);
+    wait_stored(&c, 1);
+    let granted = ["task=\"put\"", "result=\"granted\""];
+    assert_eq!(
+        (
+            metric(&c, "orbd_shared_store_tasks_total", &granted),
+            failed()
+        ),
+        (2, 1)
+    );
+}
+
 /// An orb the host has no place for is refused at once, not after its snapshot is there.
 #[test]
 fn an_orb_that_does_not_fit_waits_for_no_fetch() {
@@ -655,7 +695,10 @@ fn a_disk_that_hangs_holds_nothing_up() {
     assert_ok(&c.dispatch("spawn", "amp-2", &[K1]), "from the snapshot");
     assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     assert_eq!(metric(&c, "orbd_shared_store_up", &[]), 0);
-    c.kill_coordinator();
+    // Nor the end of the coordinator, though a thread waits for the disk for ever.
+    let t = Instant::now();
+    assert!(c.terminate_coordinator(Duration::from_secs(40)));
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     c.start_coordinator("");
     c.wait_connected(1);
     wait_stored(&c, 1);

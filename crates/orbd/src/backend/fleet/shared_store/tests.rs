@@ -7,7 +7,6 @@ use futures::StreamExt as _;
 use orbd_store::get::GetOptions;
 use orbd_store::put::PutOptions;
 use pb::store_begin_reply::Reply;
-use pb::store_begin_request::What;
 use std::path::Path;
 
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -27,13 +26,6 @@ fn at(agent: &str) -> Location {
 
 fn orb_id(n: u32) -> String {
     format!("00000000-0000-4000-8000-{n:012}")
-}
-
-fn snap(key: &str) -> What {
-    What::Snapshot(key.into())
-}
-fn image(key: &str) -> What {
-    What::Image(key.into())
 }
 
 fn spec(from: Option<&str>) -> OrbSpec {
@@ -106,7 +98,6 @@ impl T {
             url: dir.join("store").display().to_string(),
             key_file: None,
             max_gib: 1,
-            images_from: vec!["trusted".into()],
         };
         Arc::new(SharedStore::new(&cfg, dir, db.clone()))
     }
@@ -188,13 +179,13 @@ impl T {
             .unwrap();
     }
 
-    async fn ask(&self, agent: &str, what: What, put: bool) -> Result<pb::StoreTask, Reason> {
+    async fn ask(&self, agent: &str, key: &str, put: bool) -> Result<pb::StoreTask, Reason> {
         let r = pb::StoreBeginRequest {
-            what: Some(what),
+            snapshot: key.into(),
             put,
             meta: "{}".into(),
         };
-        let r = self.s.begin(agent, &at(agent), Some(Arch::Amd64), r).await;
+        let r = self.s.begin(agent, &at(agent), r).await;
         match r.unwrap().reply.unwrap() {
             Reply::Granted(t) => Ok(t),
             Reply::Refused(r) => Err(r.reason()),
@@ -205,38 +196,6 @@ impl T {
     async fn write(&self, t: &pb::StoreTask, content: &[u8]) -> VersionRef {
         self.write_to(t, content, self.s.ready().unwrap().store.clone())
             .await
-    }
-    /// The same relative to the version `base`, whose key the agent does not have: it makes
-    /// one up that looks the same from outside, and stores the new one beside it.
-    async fn write_onto(&self, base: &VersionRef, t: &pb::StoreTask, content: &[u8]) -> VersionRef {
-        let dir = self.dir.path().join("made-up");
-        std::fs::create_dir(&dir).unwrap();
-        let store: Store = Arc::new(Bucket::open(dir.to_str().unwrap()).await.unwrap());
-        let made_up = pb::StoreTask {
-            token: "made-up".into(),
-            scope: base.scope.clone(),
-            key: vec![0; 32],
-            seq: base.seq,
-            id: base.id.clone(),
-            ..Default::default()
-        };
-        let made_up = self.write_to(&made_up, content, store.clone()).await;
-        let mut t = t.clone();
-        (t.base, t.base_key) = (js(&made_up), vec![0; 32]);
-        let mut v = self.write_to(&t, content, store).await;
-        assert_eq!(v.base.as_deref(), Some(&made_up));
-        for kind in ["packs", "manifests"] {
-            let (from, to) = (dir.join(kind), self.store_dir().join(kind));
-            let Ok(all) = std::fs::read_dir(from.join(&t.scope)) else {
-                continue;
-            };
-            std::fs::create_dir_all(to.join(&t.scope)).unwrap();
-            for f in all.flatten() {
-                std::fs::copy(f.path(), to.join(&t.scope).join(f.file_name())).unwrap();
-            }
-        }
-        v.base = Some(Box::new(base.clone()));
-        v
     }
     fn lease_task(&self, t: &pb::StoreTask) -> Task {
         lock(&self.s.leases)[&t.token].task.clone()
@@ -256,11 +215,6 @@ impl T {
             seq: t.seq,
             id: hex::decode(&t.id).unwrap().try_into().unwrap(),
             last: version(&t.version),
-            base: version(&t.base).map(|b| {
-                let k = keys(&b.scope, &t.base_key);
-                (b, k)
-            }),
-            base_packs: packs.clone(),
             packs,
         };
         let put = orbd_store::put::put(&store, &task, file, PutOptions::default());
@@ -282,8 +236,8 @@ impl T {
         self.s.end(agent, r).await
     }
 
-    async fn store(&self, agent: &str, what: What, content: &[u8]) -> VersionRef {
-        let t = self.ask(agent, what, true).await.unwrap();
+    async fn store(&self, agent: &str, key: &str, content: &[u8]) -> VersionRef {
+        let t = self.ask(agent, key, true).await.unwrap();
         let v = self.write(&t, content).await;
         self.end(agent, &t, Some(&v)).await.unwrap();
         v
@@ -292,10 +246,9 @@ impl T {
     async fn read(&self, t: &pb::StoreTask) -> Vec<u8> {
         let dest = self.dir.path().join(format!("read-{}", t.token));
         let v: VersionRef = de(&t.version).unwrap();
-        let base = v.base.as_ref().map(|b| keys(&b.scope, &t.base_key));
         let store = self.s.ready().unwrap().store.clone();
         let o = GetOptions::default();
-        orbd_store::get::get(&store, &v, &keys(&t.scope, &t.key), base.as_ref(), &dest, o)
+        orbd_store::get::get(&store, &v, &keys(&t.scope, &t.key), &dest, o)
             .await
             .unwrap();
         std::fs::read(dest).unwrap()
@@ -329,16 +282,16 @@ async fn snapshots_go_from_their_publisher_to_the_orbs_that_start_from_them() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
     for (agent, key) in [("b", "k"), ("a", "other")] {
-        assert_eq!(t.ask(agent, snap(key), true).await, Err(Reason::NotAllowed));
+        assert_eq!(t.ask(agent, key, true).await, Err(Reason::NotAllowed));
     }
-    let v = t.store("a", snap("k"), &disk(1)).await;
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Stored));
+    let v = t.store("a", "k", &disk(1)).await;
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Stored));
     assert_eq!(t.s.snapshot_arch("k").await, Some(Arch::Amd64));
     assert_eq!(t.s.snapshot_arch("other").await, None);
 
-    assert_eq!(t.ask("b", snap("k"), false).await, Err(Reason::NotAllowed));
+    assert_eq!(t.ask("b", "k", false).await, Err(Reason::NotAllowed));
     t.orb(2, "b", Some("k"), None).await;
-    let g = t.ask("b", snap("k"), false).await.unwrap();
+    let g = t.ask("b", "k", false).await.unwrap();
     assert_eq!(de::<VersionRef>(&g.version).unwrap(), v);
     assert!(t.read(&g).await == disk(1));
     let fetched = t.end("b", &g, None).await.unwrap();
@@ -346,24 +299,21 @@ async fn snapshots_go_from_their_publisher_to_the_orbs_that_start_from_them() {
     // Not once the orb is deleted.
     t.sql("INSERT INTO delete_tombstones SELECT 'e', id, id, 0 FROM orbs WHERE location_json LIKE '%\"b\"%'")
         .await;
-    assert_eq!(t.ask("b", snap("k"), false).await, Err(Reason::NotAllowed));
+    assert_eq!(t.ask("b", "k", false).await, Err(Reason::NotAllowed));
 
     // Published too long ago.
     t.orb(3, "a", None, Some("late")).await;
     let old = now_ms() - 3 * DAY_MS - 1;
     let q = "UPDATE shared_published SET published_ms = ?1";
     t.db.call(move |c| Ok(c.execute(q, [old])?)).await.unwrap();
-    assert_eq!(
-        t.ask("a", snap("late"), true).await,
-        Err(Reason::NotAllowed)
-    );
+    assert_eq!(t.ask("a", "late", true).await, Err(Reason::NotAllowed));
     // But what the agent stored itself is kept for as long as it offers it.
     t.sql("UPDATE shared_versions SET used_ms = 0, offered_ms = 0")
         .await;
     let offered = "SELECT offered_ms FROM shared_versions";
-    assert_eq!(t.ask("b", snap("k"), true).await, Err(Reason::NotAllowed));
+    assert_eq!(t.ask("b", "k", true).await, Err(Reason::NotAllowed));
     assert_eq!(t.number(offered).await, 0);
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Stored));
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Stored));
     assert!(t.number(offered).await > 0);
     // Which is not to use it.
     assert_eq!(t.number("SELECT used_ms FROM shared_versions").await, 0);
@@ -375,22 +325,22 @@ async fn a_version_is_recorded_only_if_it_is_there_and_of_this_task() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k1")).await;
     t.orb(2, "b", None, Some("k2")).await;
-    let other = t.store("b", snap("k2"), &disk(2)).await;
+    let other = t.store("b", "k2", &disk(2)).await;
     let refused = |r: Result<_, Status>| r.unwrap_err().code() == tonic::Code::FailedPrecondition;
 
-    let g = t.ask("a", snap("k1"), true).await.unwrap();
+    let g = t.ask("a", "k1", true).await.unwrap();
     assert!(
         refused(t.end("a", &g, Some(&other)).await),
         "another scope's"
     );
-    let g = t.ask("a", snap("k1"), true).await.unwrap();
+    let g = t.ask("a", "k1", true).await.unwrap();
     let v = t.write(&g, &disk(1)).await;
     let mut wrong = v.clone();
     wrong.disk_size = MAX_DISK + 1;
     assert!(refused(t.end("a", &g, Some(&wrong)).await), "too large");
-    let g = t.ask("a", snap("k1"), true).await.unwrap();
+    let g = t.ask("a", "k1", true).await.unwrap();
     assert!(refused(t.end("a", &g, Some(&v)).await), "an earlier task's");
-    let g = t.ask("a", snap("k1"), true).await.unwrap();
+    let g = t.ask("a", "k1", true).await.unwrap();
     let v = t.write(&g, &disk(1)).await;
     let packs = t.dir.path().join("store/packs").join(&g.scope);
     for p in std::fs::read_dir(&packs).unwrap() {
@@ -407,8 +357,8 @@ async fn a_version_is_recorded_only_if_it_is_there_and_of_this_task() {
 async fn tasks_are_renewed_replaced_and_run_out() {
     let mut t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let old = t.ask("a", snap("k"), true).await.unwrap();
-    let new = t.ask("a", snap("k"), true).await.unwrap();
+    let old = t.ask("a", "k", true).await.unwrap();
+    let new = t.ask("a", "k", true).await.unwrap();
     assert!(t.s.renew("a", &old.token).await.is_err());
     let v = t.write(&new, &disk(1)).await;
     t.restart().await.unwrap();
@@ -424,17 +374,17 @@ async fn tasks_are_renewed_replaced_and_run_out() {
     // The answer to the end was lost: the same again.
     t.end("a", &new, Some(&v)).await.unwrap();
     assert!(t.end("a", &new, Some(&v)).await.is_err());
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Stored));
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Stored));
 
     t.orb(2, "a", None, Some("k2")).await;
-    let g = t.ask("a", snap("k2"), true).await.unwrap();
+    let g = t.ask("a", "k2", true).await.unwrap();
     t.sql("UPDATE shared_leases SET expires_ms = 1").await;
     t.restart().await.unwrap();
     assert!(t.s.renew("a", &g.token).await.is_err());
 }
 
 /// Snapshots made from one another are stored one after another, and share what they have
-/// in common; so do an image and the snapshots made from it.
+/// in common; those of another project are apart.
 #[tokio::test]
 async fn what_belongs_together_is_stored_together() {
     let t = T::new().await;
@@ -447,84 +397,41 @@ async fn what_belongs_together_is_stored_together() {
         }
         n
     };
-    let i = t.store("trusted", image("img"), &disk(0)).await;
-    let first = stored(&t);
     t.orb(1, "a", None, Some("k1")).await;
-    let v1 = t.store("a", snap("k1"), &disk(1)).await;
-    assert_eq!(v1.base.as_deref(), Some(&i));
-    assert_ne!(v1.scope, i.scope);
+    let v1 = t.store("a", "k1", &disk(1)).await;
+    let first = stored(&t);
     t.orb(2, "b", Some("k1"), Some("k2")).await;
     t.orb(3, "c", Some("k1"), Some("k3")).await;
-    let g = t.ask("b", snap("k2"), true).await.unwrap();
+    let g = t.ask("b", "k2", true).await.unwrap();
     assert_eq!(g.scope, v1.scope);
     // Another agent waits for its turn in the scope.
-    assert_eq!(t.ask("c", snap("k3"), true).await, Err(Reason::Busy));
+    assert_eq!(t.ask("c", "k3", true).await, Err(Reason::Busy));
     let v2 = t.write(&g, &disk(2)).await;
     t.end("b", &g, Some(&v2)).await.unwrap();
-    t.store("c", snap("k3"), &disk(3)).await;
+    t.store("c", "k3", &disk(3)).await;
     assert!(stored(&t) < first + (1 << 20), "{} of {first}", stored(&t));
 
-    let g = t.ask("b", snap("k1"), false).await.unwrap();
-    assert_eq!(g.base_image, "img");
+    let g = t.ask("b", "k1", false).await.unwrap();
     assert!(t.read(&g).await == disk(1));
+    t.orb(4, "a", None, Some("k4")).await;
+    assert_ne!(t.store("a", "k4", &disk(1)).await.scope, v1.scope);
 }
 
-/// Images come only from the agents the operator listed, and are gone for everyone once
-/// their agent is not listed any more. Every agent may fetch them.
-#[tokio::test]
-async fn images_come_from_listed_agents_only() {
-    let mut t = T::new().await;
-    assert_eq!(t.ask("a", image("i"), true).await, Err(Reason::NotAllowed));
-    assert_eq!(t.ask("a", image("i"), false).await, Err(Reason::Absent));
-    t.store("trusted", image("i"), &disk(0)).await;
-    t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
-    let g = t.ask("a", image("i"), false).await.unwrap();
-    assert!(t.read(&g).await == disk(0));
-    // For its architecture.
-    let r = pb::StoreBeginRequest {
-        what: Some(image("i")),
-        put: false,
-        meta: String::new(),
-    };
-    let arm =
-        t.s.begin("m", &at("m"), Some(Arch::Arm64), r)
-            .await
-            .unwrap();
-    assert!(matches!(arm.reply, Some(Reply::Refused(r)) if r.reason() == Reason::Absent));
-
-    let mut cfg = t.s.cfg.clone();
-    cfg.images_from = vec!["another".into()];
-    t.s = Arc::new(SharedStore::new(&cfg, t.dir.path(), t.db.clone()));
-    t.up().await.unwrap();
-    assert_eq!(t.ask("a", image("i"), false).await, Err(Reason::Absent));
-    // What was stored relative to it still reads, and another agent's takes its place.
-    t.gc().await.unwrap();
-    t.orb(2, "b", Some("k"), None).await;
-    let g = t.ask("b", snap("k"), false).await.unwrap();
-    assert!(t.read(&g).await == disk(1));
-    t.store("another", image("i"), &disk(9)).await;
-    let g = t.ask("a", image("i"), false).await.unwrap();
-    assert!(t.read(&g).await == disk(9));
-}
-
-/// What nobody used for three days is deleted, but not what something else refers to;
-/// what is deleted leaves nothing behind.
+/// What nobody used for three days is deleted, and leaves nothing behind.
 #[tokio::test]
 async fn what_nobody_uses_is_deleted() {
     let t = T::new().await;
-    t.store("trusted", image("img"), &disk(0)).await;
     t.orb(1, "a", None, Some("k1")).await;
-    t.store("a", snap("k1"), &disk(1)).await;
+    t.store("a", "k1", &disk(1)).await;
     t.orb(2, "a", Some("k1"), Some("k2")).await;
-    t.store("a", snap("k2"), &disk(2)).await;
+    t.store("a", "k2", &disk(2)).await;
     t.sql("UPDATE shared_versions SET used_ms = 0, offered_ms = 0 WHERE key <> 'k2'")
         .await;
     t.gc().await.unwrap();
     let versions = "SELECT count(*) FROM shared_versions";
-    assert_eq!(t.number(versions).await, 2, "k1 gone, k2 and its base kept");
+    assert_eq!(t.number(versions).await, 1, "k1 gone, k2 kept");
     t.orb(3, "b", Some("k2"), None).await;
-    let g = t.ask("b", snap("k2"), false).await.unwrap();
+    let g = t.ask("b", "k2", false).await.unwrap();
     assert!(t.read(&g).await == disk(2));
     assert!(t.s.used.load(Ordering::Relaxed) > 0);
 
@@ -544,13 +451,13 @@ async fn what_nobody_uses_is_deleted() {
 async fn a_full_store_takes_nothing_more() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
     t.s.used.store(1 << 30, Ordering::Relaxed);
     t.orb(2, "b", Some("k"), Some("k2")).await;
-    assert_eq!(t.ask("b", snap("k2"), true).await, Err(Reason::Unavailable));
-    assert!(t.ask("b", snap("k"), false).await.is_ok());
+    assert_eq!(t.ask("b", "k2", true).await, Err(Reason::Unavailable));
+    assert!(t.ask("b", "k", false).await.is_ok());
     t.s.trouble(&anyhow::anyhow!("no answer"));
-    assert_eq!(t.ask("b", snap("k"), false).await, Err(Reason::Unavailable));
+    assert_eq!(t.ask("b", "k", false).await, Err(Reason::Unavailable));
     assert_eq!(t.s.snapshot_arch("k").await, None);
 }
 
@@ -560,7 +467,7 @@ async fn a_full_store_takes_nothing_more() {
 async fn only_the_right_store_is_opened() {
     let mut t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
     let (store, key) = (t.dir.path().join("store"), t.dir.path().join("store.key"));
     let (away, key_away) = (t.dir.path().join("away"), t.dir.path().join("key-away"));
     let error = async |t: &mut T| format!("{:#}", t.restart().await.unwrap_err());
@@ -584,7 +491,7 @@ async fn only_the_right_store_is_opened() {
     std::fs::remove_file(&key).unwrap();
     std::fs::rename(&key_away, &key).unwrap();
     t.restart().await.unwrap();
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Stored));
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Stored));
 
     // Another store.
     let note = store.join(NOTE);
@@ -610,7 +517,7 @@ async fn only_the_right_store_is_opened() {
     t.restart().await.unwrap();
     assert_ne!(std::fs::read(&key).unwrap(), before);
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
 }
 
 /// The store is swapped while it is open: gc notices before it deletes anything.
@@ -636,6 +543,8 @@ fn parts(token: &str, object: &str, data: &[u8]) -> Vec<Result<pb::StorePart, St
         data: data.to_vec(),
     })]
 }
+/// As small as one can be.
+const PACK: [u8; MIN_PACK] = [1; MIN_PACK];
 fn pack_name(t: &pb::StoreTask, n: u8) -> String {
     format!("packs/{}/{}", t.scope, hex::encode([n; 16]))
 }
@@ -650,8 +559,8 @@ async fn a_moved_orbs_snapshot_stays_its_publishers() {
     t.db.call(move |c| Ok(c.execute("UPDATE orbs SET location_json = ?1", [to])?))
         .await
         .unwrap();
-    assert_eq!(t.ask("b", snap("k"), true).await, Err(Reason::NotAllowed));
-    t.store("a", snap("k"), &disk(1)).await;
+    assert_eq!(t.ask("b", "k", true).await, Err(Reason::NotAllowed));
+    t.store("a", "k", &disk(1)).await;
 }
 
 /// An agent stores relative to the snapshot its orb started from, not to whatever was
@@ -660,45 +569,43 @@ async fn a_moved_orbs_snapshot_stays_its_publishers() {
 async fn a_task_reads_only_what_its_orb_started_from() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k1")).await;
-    let v1 = t.store("a", snap("k1"), &disk(1)).await;
+    let v1 = t.store("a", "k1", &disk(1)).await;
     t.orb(2, "b", Some("k1"), Some("k2")).await;
-    let v2 = t.store("b", snap("k2"), &disk(2)).await;
+    let v2 = t.store("b", "k2", &disk(2)).await;
     t.orb(3, "c", Some("k1"), Some("k3")).await;
-    let g = t.ask("c", snap("k3"), true).await.unwrap();
+    let g = t.ask("c", "k3", true).await.unwrap();
     assert_eq!(de::<VersionRef>(&g.version).unwrap(), v1);
     let (_, lease) = t.s.lease("c", &g.token).await.unwrap();
-    let name = |v: &VersionRef| v.object().unwrap().to_string();
-    assert!(lease.readable.contains(&name(&v1)));
-    assert!(!lease.readable.contains(&name(&v2)));
+    assert!(lease.may_read(&v1.object().unwrap()));
+    assert!(!lease.may_read(&v2.object().unwrap()));
     let v3 = t.write(&g, &disk(3)).await;
     t.end("c", &g, Some(&v3)).await.unwrap();
     assert_eq!(v3.scope, v1.scope);
 }
 
 /// The coordinator chooses the id of a version, so none can pass for another's; and what
-/// is forgotten for damage is that version and what needs it, nothing else.
+/// is forgotten for damage is that version, nothing else.
 #[tokio::test]
 async fn an_agent_cannot_have_others_versions_forgotten() {
     let t = T::new().await;
-    let base = t.store("trusted", image("img"), &disk(0)).await;
     t.orb(1, "a", None, Some("k1")).await;
-    t.store("a", snap("k1"), &disk(1)).await;
+    let good = t.store("a", "k1", &disk(1)).await;
     t.orb(2, "evil", None, Some("k2")).await;
-    // Whole and sealed as it should be, but under the image's id or one of its own choice.
-    for id in [base.id.clone(), "07".repeat(16)] {
-        let mut g = t.ask("evil", snap("k2"), true).await.unwrap();
+    // Whole and sealed as it should be, but under another's id or one of its own choice.
+    for id in [good.id.clone(), "07".repeat(16)] {
+        let mut g = t.ask("evil", "k2", true).await.unwrap();
         g.id = id;
         let v = t.write(&g, &disk(2)).await;
         assert_eq!(v.id, g.id);
         assert!(t.end("evil", &g, Some(&v)).await.is_err());
     }
     // Nor does the database take one, should two ever have the same.
-    let g = t.ask("evil", snap("k2"), true).await.unwrap();
+    let g = t.ask("evil", "k2", true).await.unwrap();
     let v = t.write(&g, &disk(2)).await;
     let mut task = t.s.task("evil", &g.token).await.unwrap().0;
-    task.id = base.id.clone();
+    task.id = good.id.clone();
     let mut twin = v.clone();
-    twin.id = base.id.clone();
+    twin.id = good.id.clone();
     let twice = t.db.call(move |c| record(c, &task, &twin, now_ms())).await;
     assert!(twice.unwrap_err().to_string().contains("has this id"));
     t.end("evil", &g, Some(&v)).await.unwrap();
@@ -710,7 +617,6 @@ async fn an_agent_cannot_have_others_versions_forgotten() {
     assert_eq!(t.s.forget_damaged(&open, &v.scope).await.unwrap(), 1);
     assert_eq!(t.s.snapshot_arch("k2").await, None);
     assert_eq!(t.s.snapshot_arch("k1").await, Some(Arch::Amd64));
-    assert!(t.ask("a", image("img"), false).await.is_ok());
 }
 
 /// A compromised agent stores garbage where a good chunk should be, under its right id.
@@ -720,15 +626,13 @@ async fn an_agent_cannot_have_others_versions_forgotten() {
 async fn garbage_under_a_good_id_is_never_read_and_goes_away() {
     let t = T::new().await;
     t.orb(1, "evil", None, Some("k1")).await;
-    let g = t.ask("evil", snap("k1"), true).await.unwrap();
+    let g = t.ask("evil", "k1", true).await.unwrap();
     let v = t.write(&g, &disk(1)).await;
     // Its first chunk, sealed anew over other content with the scope's key.
     let k = keys(&g.scope, &g.key);
     let store = t.s.ready().unwrap().store.clone();
     let m = Manifest::load(&store, &k, &v).await.unwrap();
-    let orbd_store::manifest::Src::Own { id, loc } = m.entries[0].src else {
-        panic!("no base")
-    };
+    let (id, loc) = (m.entries[0].id, m.entries[0].loc);
     let pack = &m.packs[loc.pack as usize];
     let path = t.files("packs", &g.scope).into_iter();
     let path = path.max_by_key(|p| p.metadata().unwrap().len()).unwrap();
@@ -742,13 +646,13 @@ async fn garbage_under_a_good_id_is_never_read_and_goes_away() {
     t.end("evil", &g, Some(&v)).await.unwrap();
 
     t.orb(2, "b", Some("k1"), Some("k2")).await;
-    t.store("b", snap("k2"), &disk(2)).await;
+    t.store("b", "k2", &disk(2)).await;
     t.orb(3, "c", Some("k2"), None).await;
-    let g = t.ask("c", snap("k2"), false).await.unwrap();
+    let g = t.ask("c", "k2", false).await.unwrap();
     let v: VersionRef = de(&g.version).unwrap();
     let dest = t.dir.path().join("out");
     let o = GetOptions::default();
-    let got = orbd_store::get::get(&store, &v, &keys(&g.scope, &g.key), None, &dest, o).await;
+    let got = orbd_store::get::get(&store, &v, &keys(&g.scope, &g.key), &dest, o).await;
     assert!(is_damage(&got.unwrap_err()) && !dest.exists());
     let damaged = pb::StoreEndRequest {
         token: g.token.clone(),
@@ -763,35 +667,29 @@ async fn garbage_under_a_good_id_is_never_read_and_goes_away() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(t.s.snapshot_arch("k1").await, None);
-    t.store("b", snap("k2"), &disk(2)).await;
-    let g = t.ask("c", snap("k2"), false).await.unwrap();
+    t.store("b", "k2", &disk(2)).await;
+    let g = t.ask("c", "k2", false).await.unwrap();
     assert!(t.read(&g).await == disk(2));
 }
 
-/// Nobody gets what a removed agent stored, nor what cannot be read without it.
+/// Nobody gets what a removed agent stored.
 #[tokio::test]
 async fn a_removed_agents_versions_are_forgotten() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k1")).await;
-    t.store("a", snap("k1"), &disk(1)).await;
-    t.store("trusted", image("img"), &disk(0)).await;
+    t.store("a", "k1", &disk(1)).await;
     t.orb(2, "a", None, Some("k2")).await;
-    t.store("a", snap("k2"), &disk(2)).await;
+    t.store("a", "k2", &disk(2)).await;
     t.orb(3, "b", None, Some("k3")).await;
-    t.store("b", snap("k3"), &disk(3)).await;
-    let remove = async |agent: &'static str| {
-        let done = t.db.call(move |c| {
-            let can = crate::coordinator::removal::Abilities::default();
-            super::super::registry::remove(c, agent, &at(agent), &can, true)
-        });
-        done.await.unwrap();
-    };
-    remove("a").await;
+    t.store("b", "k3", &disk(3)).await;
+    let done = t.db.call(|c| {
+        let can = crate::coordinator::removal::Abilities::default();
+        super::super::registry::remove(c, "a", &at("a"), &can, true)
+    });
+    done.await.unwrap();
     for (k, there) in [("k1", false), ("k2", false), ("k3", true)] {
         assert_eq!(t.s.snapshot_arch(k).await.is_some(), there, "{k}");
     }
-    remove("trusted").await;
-    assert_eq!(t.s.snapshot_arch("k3").await, None, "it needs the image");
 }
 
 /// Full, the store forgets the snapshots that nobody fetched for longest, whoever offers
@@ -801,7 +699,7 @@ async fn a_full_store_makes_room() {
     let t = T::new().await;
     for (n, k) in [(1, "k1"), (2, "k2"), (3, "k3")] {
         t.orb(n, "a", None, Some(k)).await;
-        t.store("a", snap(k), &disk(n as u8)).await;
+        t.store("a", k, &disk(n as u8)).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     t.gc().await.unwrap();
@@ -809,14 +707,14 @@ async fn a_full_store_makes_room() {
     assert!(used > 12 << 20, "{used}");
     // k1 is fetched; k2 is only offered.
     t.orb(4, "b", Some("k1"), None).await;
-    let g = t.ask("b", snap("k1"), false).await.unwrap();
+    let g = t.ask("b", "k1", false).await.unwrap();
     t.end("b", &g, None).await.unwrap();
-    assert_eq!(t.ask("a", snap("k2"), true).await, Err(Reason::Stored));
+    assert_eq!(t.ask("a", "k2", true).await, Err(Reason::Stored));
 
     let mut t = t;
     t.up_with(|s| s.max = used - 1).await;
     assert_eq!(
-        t.ask("a", snap("new"), true).await,
+        t.ask("a", "new", true).await,
         Err(Reason::Unavailable),
         "nothing before it is counted"
     );
@@ -828,12 +726,12 @@ async fn a_full_store_makes_room() {
 
     // There is room for it now, but not for long.
     t.s.limit.store(left + (4 << 20), Ordering::Relaxed);
-    let again = t.ask("a", snap("k2"), true).await.unwrap();
+    let again = t.ask("a", "k2", true).await.unwrap();
     t.end("a", &again, None).await.unwrap();
     t.s.limit.store(left + (1 << 20), Ordering::Relaxed);
-    assert_eq!(t.ask("a", snap("k2"), true).await, Err(Reason::Unavailable));
+    assert_eq!(t.ask("a", "k2", true).await, Err(Reason::Unavailable));
     t.orb(5, "a", None, Some("k5")).await;
-    assert!(t.ask("a", snap("k5"), true).await.is_ok(), "a later one");
+    assert!(t.ask("a", "k5", true).await.is_ok(), "a later one");
 }
 
 /// Whatever happened to a version's objects, that version is forgotten, and neither the
@@ -864,16 +762,16 @@ async fn damage_costs_only_what_is_damaged() {
         for by_gc in [true, false] {
             let t = T::new().await;
             t.orb(1, "a", None, Some("good")).await;
-            t.store("a", snap("good"), &disk(1)).await;
+            t.store("a", "good", &disk(1)).await;
             t.orb(2, "a", None, Some("bad")).await;
-            let v = t.store("a", snap("bad"), &disk(2)).await;
+            let v = t.store("a", "bad", &disk(2)).await;
             t.orb(3, "b", Some("bad"), None).await;
             t.orb(4, "b", Some("good"), None).await;
             harm(&t.files(dir, &v.scope)[0]);
             if by_gc && dir == "manifests" {
                 t.gc().await.unwrap();
                 assert!(t.s.used.load(Ordering::Relaxed) > 4 << 20, "counted");
-            } else if let Ok(g) = t.ask("b", snap("bad"), false).await {
+            } else if let Ok(g) = t.ask("b", "bad", false).await {
                 let pack = Object::Pack {
                     scope: v.scope.clone(),
                     id: Manifest::root(&t.s.ready().unwrap().store, &keys(&g.scope, &g.key), &v)
@@ -904,49 +802,249 @@ async fn damage_costs_only_what_is_damaged() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert_eq!(t.s.snapshot_arch("bad").await, None, "{dir} {what}");
-            let g = t.ask("b", snap("good"), false).await.unwrap();
+            let g = t.ask("b", "good", false).await.unwrap();
             assert!(t.read(&g).await == disk(1));
-            t.store("a", snap("bad"), &disk(2)).await;
+            t.store("a", "bad", &disk(2)).await;
         }
     }
 }
 
 /// One upload that fails is that agent's to repeat. Only a store that fails again and
-/// again, or is gone, is left alone, until a test of it succeeds.
+/// again takes nothing more, until a test of it succeeds; what is there is fetched all
+/// the same.
 #[tokio::test]
-async fn one_failure_does_not_turn_the_store_off() {
+async fn one_failure_does_not_stop_the_store() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
+    t.orb(2, "b", None, Some("k2")).await;
+    t.store("b", "k2", &disk(2)).await;
+    t.orb(3, "b", Some("k2"), None).await;
+    let g = t.ask("a", "k", true).await.unwrap();
     let put = async |n| {
-        let p = parts(&g.token, &pack_name(&g, n), b"data");
+        let p = parts(&g.token, &pack_name(&g, n), &PACK);
         t.s.put("a", futures::stream::iter(p)).await
     };
     // No folder can be made where a file is.
-    let dir = t.store_dir().join("packs");
-    std::fs::remove_dir_all(&dir).ok();
+    let dir = t.store_dir().join("packs").join(&g.scope);
     std::fs::write(&dir, b"").unwrap();
-    for _ in 0..2 {
+    for _ in 0..FAILURES - 1 {
         assert_eq!(put(1).await.unwrap_err().code(), tonic::Code::Unavailable);
-        assert!(t.s.ready().is_some());
     }
     std::fs::remove_file(&dir).unwrap();
     put(2).await.unwrap();
-    std::fs::rename(&dir, t.store_dir().join("aside")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, b"").unwrap();
     for _ in 0..FAILURES {
+        assert_eq!(t.s.state().await.unwrap().cannot_store, "");
         assert!(put(3).await.is_err());
     }
-    assert!(t.s.ready().is_none());
     let s = t.s.state().await.unwrap();
-    assert!(!s.problem.is_empty());
+    assert!(s.problem.is_empty() && !s.cannot_store.is_empty());
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Unavailable));
+    let get = t.ask("b", "k2", false).await.unwrap();
+    assert!(t.read(&get).await == disk(2));
     // Tasks last meanwhile.
     t.s.renew("a", &g.token).await.unwrap();
     std::fs::remove_file(&dir).unwrap();
-    std::fs::rename(t.store_dir().join("aside"), &dir).unwrap();
+    assert!(put(3).await.is_err(), "not before it was tried");
     t.s.revive().await;
     put(3).await.unwrap();
-    assert_eq!(t.s.state().await.unwrap().problem, "");
+}
+
+/// The coordinator starts with a store whose disk takes no writes, as when others filled
+/// it: what is there is fetched, and storing goes on once it can.
+#[tokio::test]
+async fn a_store_that_cannot_be_written_is_read() {
+    let mut t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    t.store("a", "k", &disk(1)).await;
+    t.orb(2, "b", Some("k"), Some("k2")).await;
+    // For root as well: a file cannot take the place of a folder.
+    let probe = t.store_dir().join(PROBE);
+    std::fs::remove_file(&probe).unwrap();
+    std::fs::create_dir(&probe).unwrap();
+    t.restart().await.unwrap();
+    assert!(!t.s.state().await.unwrap().cannot_store.is_empty());
+    let g = t.ask("b", "k", false).await.unwrap();
+    assert!(t.read(&g).await == disk(1));
+    assert_eq!(t.ask("b", "k2", true).await, Err(Reason::Unavailable));
+    std::fs::remove_dir(&probe).unwrap();
+    t.s.revive().await;
+    t.store("b", "k2", &disk(2)).await;
+}
+
+/// What an agent does wrong with its own objects is no trouble of the store's.
+#[tokio::test]
+async fn one_agent_cannot_stop_the_store() {
+    let t = T::new().await;
+    t.orb(1, "evil", None, Some("k")).await;
+    let g = t.ask("evil", "k", true).await.unwrap();
+    let put = async |n, data: &[u8]| {
+        let p = parts(&g.token, &pack_name(&g, n), data);
+        t.s.put("evil", futures::stream::iter(p)).await
+    };
+    put(1, &PACK).await.unwrap();
+    for _ in 0..FAILURES * 2 {
+        let e = put(1, &[9; MIN_PACK]).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::AlreadyExists);
+    }
+    let s = t.s.state().await.unwrap();
+    assert_eq!((s.problem.as_str(), s.cannot_store.as_str()), ("", ""));
+
+    // Files that would hardly count, one after another.
+    let e = put(2, &PACK[1..]).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    let lease = lock(&t.s.leases)[&g.token].clone();
+    let other = |n: usize| Object::Manifest {
+        scope: "s".into(),
+        seq: n as u64,
+        id: [0; 16],
+    };
+    lock(&lease.stored)
+        .objects
+        .extend((1..TASK_OBJECTS).map(other));
+    let e = put(3, &PACK).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::OutOfRange);
+    put(1, &PACK).await.unwrap();
+}
+
+/// An upload whose agent goes away before the answer counts like any other, once.
+#[tokio::test]
+async fn uploads_cut_off_are_counted() {
+    let t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    let g = t.ask("a", "k", true).await.unwrap();
+    let before = t.s.used.load(Ordering::Relaxed);
+    let data = vec![7; 400_000];
+    let mut cut = 0;
+    for n in 0..20 {
+        let name = pack_name(&g, n);
+        let put = || {
+            t.s.put("a", futures::stream::iter(parts(&g.token, &name, &data)))
+        };
+        let file = t.store_dir().join(&name);
+        {
+            let mut put = std::pin::pin!(put());
+            while futures::poll!(&mut put).is_pending() && !file.exists() {
+                tokio::task::yield_now().await;
+            }
+            cut += file.exists() as u32;
+        }
+        if n % 2 == 0 {
+            put().await.unwrap();
+        }
+    }
+    assert!(cut > 10, "{cut} cut off");
+    let there: u64 = t
+        .files("packs", &g.scope)
+        .iter()
+        .map(|p| p.metadata().unwrap().len())
+        .sum();
+    let counted = || t.s.used.load(Ordering::Relaxed) - before;
+    for _ in 0..100 {
+        if counted() == there {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(counted(), there);
+}
+
+/// One agent's tasks are granted one after another, others' beside them.
+#[tokio::test]
+async fn an_agent_waits_for_its_own_tasks_only() {
+    let t = T::new().await;
+    let begins = t.s.slots("a").begins.clone();
+    let _all = begins
+        .acquire_many_owned(AGENT_BEGINS as u32)
+        .await
+        .unwrap();
+    let soon = Duration::from_millis(300);
+    assert!(
+        tokio::time::timeout(soon, t.ask("a", "k", true))
+            .await
+            .is_err()
+    );
+    assert_eq!(t.ask("b", "k", true).await, Err(Reason::NotAllowed));
+}
+
+/// However often damage is reported, a scope waits for one look at it; and a scope that
+/// was forgotten meanwhile has none, which is no trouble of the store's.
+#[tokio::test]
+async fn reports_of_damage_do_not_pile_up() {
+    let t = T::new().await;
+    t.orb(1, "a", None, Some("k")).await;
+    t.store("a", "k", &disk(1)).await;
+    t.orb(2, "b", Some("k"), None).await;
+    let another = t.s.checking.lock().await;
+    let tasks = || {
+        let now = tokio::runtime::Handle::current().metrics();
+        now.num_alive_tasks()
+    };
+    let before = tasks();
+    for _ in 0..20 {
+        let g = t.ask("b", "k", false).await.unwrap();
+        let damaged = pb::StoreEndRequest {
+            token: g.token,
+            damaged: true,
+            ..Default::default()
+        };
+        t.s.end("b", damaged).await.unwrap();
+    }
+    assert_eq!(tasks() - before, 1);
+    t.db.call(|c| forget_agent(c, "a")).await.unwrap();
+    t.gc().await.unwrap();
+    assert_eq!(t.number("SELECT count(*) FROM shared_scopes").await, 0);
+    drop(another);
+    while tasks() > before {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(t.s.ready().is_some());
+}
+
+/// Full, the store keeps what is fetched just now and what another snapshot is being
+/// stored relative to, however long ago they were used.
+#[tokio::test]
+async fn what_is_in_use_is_not_driven_out() {
+    let mut t = T::new().await;
+    for (n, k) in [(1, "fetched"), (2, "built-on"), (3, "last")] {
+        t.orb(n, "a", None, Some(k)).await;
+        t.store("a", k, &disk(n as u8)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    t.orb(4, "b", Some("fetched"), None).await;
+    let get = t.ask("b", "fetched", false).await.unwrap();
+    t.sql("UPDATE shared_versions SET used_ms = 0 WHERE key = 'fetched'")
+        .await;
+    t.orb(5, "c", Some("built-on"), Some("new")).await;
+    let put = t.ask("c", "new", true).await.unwrap();
+    t.up_with(|s| s.max = 1).await;
+    t.gc().await.unwrap();
+    for (k, there) in [("fetched", true), ("built-on", true), ("last", false)] {
+        assert_eq!(t.s.snapshot_arch(k).await.is_some(), there, "{k}");
+    }
+    assert!(t.read(&get).await == disk(1));
+    t.s.renew("c", &put.token).await.unwrap();
+}
+
+/// A store opened again and again while its disk hangs keeps no more threads each time.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_disk_that_hangs_keeps_the_same_threads() {
+    let mut t = T::new().await;
+    let url = t.s.cfg.url.clone();
+    t.up_with(|_| {}).await;
+    let free = t.s.threads.free();
+    fail::cfg("bucket::hang", &format!("return({url})")).unwrap();
+    for _ in 0..3 {
+        *lock(&t.s.problem) = Some("tried again".into());
+        *lock(&t.s.open) = None;
+        let soon = Duration::from_millis(200);
+        assert!(tokio::time::timeout(soon, t.s.revive()).await.is_err());
+    }
+    let left = t.s.threads.free();
+    fail::remove("bucket::hang");
+    assert_eq!(left, free - 3);
 }
 
 /// An agent that sends nothing, or drips, holds up neither others nor its own place for
@@ -957,10 +1055,10 @@ async fn an_agent_cannot_take_all_places_or_all_room() {
     for (n, a, k) in [(1, "a", "k1"), (2, "b", "k2")] {
         t.orb(n, a, None, Some(k)).await;
     }
-    let evil = t.ask("a", snap("k1"), true).await.unwrap();
-    let good = t.ask("b", snap("k2"), true).await.unwrap();
+    let evil = t.ask("a", "k1", true).await.unwrap();
+    let good = t.ask("b", "k2", true).await.unwrap();
     let silent = || {
-        let first = futures::stream::iter(parts(&evil.token, &pack_name(&evil, 1), b"x"));
+        let first = futures::stream::iter(parts(&evil.token, &pack_name(&evil, 1), &PACK));
         let (s, never) = (t.s.clone(), first.chain(futures::stream::pending()));
         tokio::spawn(async move { s.put("a", Box::pin(never)).await })
     };
@@ -1012,7 +1110,7 @@ async fn an_agent_cannot_take_all_places_or_all_room() {
 async fn tasks_do_not_last_for_ever() {
     let mut t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let g = t.ask("a", "k", true).await.unwrap();
     let q = "UPDATE shared_leases SET expires_ms = expires_ms - ?1,
                  task_json = json_set(task_json, '$.created_ms', ?2)";
     let created = now_ms() - TASK_MS + 60_000;
@@ -1025,11 +1123,11 @@ async fn tasks_do_not_last_for_ever() {
     assert!(left <= 60_000, "{left}");
 
     t.orb(2, "b", None, Some("k2")).await;
-    t.store("b", snap("k2"), &disk(1)).await;
+    t.store("b", "k2", &disk(1)).await;
     t.orb(3, "b", Some("k2"), None).await;
-    let first = t.ask("b", snap("k2"), false).await.unwrap();
+    let first = t.ask("b", "k2", false).await.unwrap();
     for _ in 0..AGENT_FETCHES {
-        t.ask("b", snap("k2"), false).await.unwrap();
+        t.ask("b", "k2", false).await.unwrap();
     }
     assert!(t.s.renew("b", &first.token).await.is_err());
     let q = "SELECT count(*) FROM shared_leases WHERE agent_id = 'b'";
@@ -1041,10 +1139,10 @@ async fn tasks_do_not_last_for_ever() {
 async fn a_snapshot_is_no_larger_than_its_orbs_disk() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let g = t.ask("a", "k", true).await.unwrap();
     let v = t.write(&g, &[disk(1), vec![0; 1 << 20]].concat()).await;
     assert!(t.end("a", &g, Some(&v)).await.is_err());
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
 }
 
 /// A fetch that failed does not make its agent one that holds the snapshot.
@@ -1052,10 +1150,10 @@ async fn a_snapshot_is_no_larger_than_its_orbs_disk() {
 async fn a_failed_fetch_is_not_a_fetch() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
     t.orb(2, "b", Some("k"), None).await;
     for fetched in [false, true] {
-        let g = t.ask("b", snap("k"), false).await.unwrap();
+        let g = t.ask("b", "k", false).await.unwrap();
         let end = pb::StoreEndRequest {
             token: g.token,
             fetched,
@@ -1088,7 +1186,7 @@ async fn a_store_that_hangs_is_left_alone() {
     let started = std::time::Instant::now();
     let mut asked = Vec::new();
     for _ in 0..5 {
-        asked.push(t.ask("a", snap("k"), true).await);
+        asked.push(t.ask("a", "k", true).await);
     }
     let took = started.elapsed();
     // First, or a failure waits for its threads.
@@ -1098,7 +1196,7 @@ async fn a_store_that_hangs_is_left_alone() {
     let s = t.s.state().await.unwrap();
     assert!(s.problem.contains("does not answer"), "{}", s.problem);
     t.s.revive().await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
 }
 
 /// Trouble with the store just as an upload ends does not cost the upload.
@@ -1106,7 +1204,7 @@ async fn a_store_that_hangs_is_left_alone() {
 async fn an_upload_ends_once_the_store_answers() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let g = t.ask("a", "k", true).await.unwrap();
     let v = t.write(&g, &disk(1)).await;
     let (dir, aside) = (t.store_dir().join("packs"), t.store_dir().join("aside"));
     std::fs::rename(&dir, &aside).unwrap();
@@ -1116,6 +1214,7 @@ async fn an_upload_ends_once_the_store_answers() {
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&aside, &dir).unwrap();
     t.end("a", &g, Some(&v)).await.unwrap();
+    assert!(t.s.state().await.unwrap().last_stored_unix_ms > 0);
 }
 
 /// The store's disk is unmounted while it is in use: nothing is granted, taken or found
@@ -1126,10 +1225,10 @@ async fn an_unmounted_store_is_noticed_at_once() {
     t.orb(1, "a", None, Some("k")).await;
     t.orb(2, "b", None, Some("k2")).await;
     t.orb(3, "b", Some("k2"), None).await;
-    t.store("b", snap("k2"), &disk(2)).await;
-    let up = t.ask("a", snap("k"), true).await.unwrap();
+    t.store("b", "k2", &disk(2)).await;
+    let up = t.ask("a", "k", true).await.unwrap();
     let v = t.write(&up, &disk(1)).await;
-    let get = t.ask("b", snap("k2"), false).await.unwrap();
+    let get = t.ask("b", "k2", false).await.unwrap();
     let object = get_pack(&t, &get).await;
     let away = t.dir.path().join("away");
     std::fs::rename(t.store_dir(), &away).unwrap();
@@ -1148,22 +1247,36 @@ async fn an_unmounted_store_is_noticed_at_once() {
     // Each of these, were it the first to come.
     let back = || *lock(&t.s.problem) = None;
     back();
-    let p = parts(&up.token, &pack_name(&up, 1), b"x");
+    let p = parts(&up.token, &pack_name(&up, 1), &PACK);
     assert!(t.s.put("a", futures::stream::iter(p)).await.is_err());
     assert!(!mounted().await);
     back();
     let e = t.end("a", &up, Some(&v)).await.unwrap_err();
     assert_eq!(e.code(), tonic::Code::Unavailable);
     back();
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Unavailable));
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Unavailable));
     assert!(!mounted().await);
     t.s.revive().await;
     assert!(!mounted().await);
     assert_eq!(std::fs::read_dir(t.store_dir()).unwrap().count(), 0);
 
+    // In use again when it is back, also as another folder than before.
     std::fs::remove_dir(t.store_dir()).unwrap();
     std::fs::rename(&away, t.store_dir()).unwrap();
     t.s.revive().await;
+    assert!(mounted().await);
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&t.store_dir(), &away])
+        .status();
+    assert!(copied.unwrap().success());
+    std::fs::rename(t.store_dir(), t.dir.path().join("old")).unwrap();
+    std::fs::rename(&away, t.store_dir()).unwrap();
+    *lock(&t.s.problem) = Some("tried again".into());
+    t.s.revive().await;
+    assert!(!mounted().await, "not the folder it was");
+    t.s.revive().await;
+    assert!(mounted().await);
     t.end("a", &up, Some(&v)).await.unwrap();
     assert!(t.read(&get).await == disk(2));
 }
@@ -1182,13 +1295,13 @@ async fn get_pack(t: &T, g: &pb::StoreTask) -> String {
 async fn nothing_is_stored_without_the_note() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
+    let g = t.ask("a", "k", true).await.unwrap();
     let v = t.write(&g, &disk(1)).await;
     let (note, aside) = (t.store_dir().join(NOTE), t.dir.path().join("note"));
     std::fs::rename(&note, &aside).unwrap();
     assert!(t.end("a", &g, Some(&v)).await.is_err());
     *lock(&t.s.problem) = None;
-    assert_eq!(t.ask("a", snap("k"), true).await, Err(Reason::Unavailable));
+    assert_eq!(t.ask("a", "k", true).await, Err(Reason::Unavailable));
     assert_eq!(t.number("SELECT count(*) FROM shared_versions").await, 0);
     std::fs::rename(&aside, &note).unwrap();
     t.s.revive().await;
@@ -1200,7 +1313,7 @@ async fn nothing_is_stored_without_the_note() {
 async fn what_cannot_be_checked_is_kept() {
     let t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    let v = t.store("a", snap("k"), &disk(1)).await;
+    let v = t.store("a", "k", &disk(1)).await;
     // Unreadable, so it is tried once more a second later.
     let m = t.files("manifests", &v.scope).remove(0);
     let aside = t.dir.path().join("m");
@@ -1225,12 +1338,12 @@ async fn what_cannot_be_checked_is_kept() {
 async fn unread_downloads_end() {
     let mut t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
     t.orb(2, "b", Some("k"), None).await;
     t.orb(3, "c", Some("k"), None).await;
     t.up_with(|s| s.net_timeout = Duration::from_secs(2)).await;
     let ask = async |agent: &'static str| {
-        let g = t.ask(agent, snap("k"), false).await.unwrap();
+        let g = t.ask(agent, "k", false).await.unwrap();
         pb::StoreGetRequest {
             object: get_pack(&t, &g).await,
             token: g.token,
@@ -1261,15 +1374,14 @@ async fn unread_downloads_end() {
 #[tokio::test]
 async fn an_upload_that_runs_loses_nothing() {
     let t = T::new().await;
-    t.store("trusted", image("img"), &disk(0)).await;
     t.orb(1, "a", None, Some("k1")).await;
-    t.store("a", snap("k1"), &disk(1)).await;
+    t.store("a", "k1", &disk(1)).await;
     t.orb(2, "a", Some("k1"), Some("k2")).await;
     t.orb(3, "b", None, Some("k3")).await;
-    // One beside its predecessor, one relative to the image only.
-    let g2 = t.ask("a", snap("k2"), true).await.unwrap();
-    let g3 = t.ask("b", snap("k3"), true).await.unwrap();
-    assert!(!g2.version.is_empty() && !g3.base.is_empty());
+    // One relative to its predecessor, one to nothing.
+    let g2 = t.ask("a", "k2", true).await.unwrap();
+    let g3 = t.ask("b", "k3", true).await.unwrap();
+    assert!(!g2.version.is_empty() && g3.version.is_empty());
     let (v2, v3) = (t.write(&g2, &disk(2)).await, t.write(&g3, &disk(3)).await);
     t.sql("UPDATE shared_versions SET used_ms = 0, offered_ms = 0")
         .await;
@@ -1281,36 +1393,25 @@ async fn an_upload_that_runs_loses_nothing() {
     t.end("b", &g3, Some(&v3)).await.unwrap();
     for (n, k) in [(2, "k2"), (3, "k3")] {
         t.orb(10 + n, "c", Some(k), None).await;
-        let g = t.ask("c", snap(k), false).await.unwrap();
+        let g = t.ask("c", k, false).await.unwrap();
         assert!(t.read(&g).await == disk(n as u8));
     }
 }
 
-/// What a version refers to is that of its task, and still there; and under one key there
-/// is one version, whoever comes first.
+/// Under one key there is one version, whoever comes first, and none that was found damaged
+/// meanwhile.
 #[tokio::test]
 async fn a_version_that_does_not_fit_is_refused() {
     let t = T::new().await;
     let refused = |r: Result<_, Status>| r.unwrap_err().code() == tonic::Code::FailedPrecondition;
-    let base = t.store("trusted", image("img"), &disk(0)).await;
-    t.orb(1, "v", None, Some("secret")).await;
-    let secret = t.store("v", snap("secret"), &disk(7)).await;
-    assert_eq!(secret.base.as_deref(), Some(&base));
-
-    // Relative to another project's snapshot: whoever fetches it would get that one's key.
     t.orb(2, "a", None, Some("k")).await;
-    let g = t.ask("a", snap("k"), true).await.unwrap();
-    let v = t.write_onto(&secret, &g, &disk(1)).await;
-    assert!(refused(t.end("a", &g, Some(&v)).await), "another base");
-    assert_eq!(t.s.snapshot_arch("k").await, None);
-
     // Two agents published it. The other one's task ran out, but it does not know.
     t.orb(3, "b", None, Some("k")).await;
-    let late = t.ask("a", snap("k"), true).await.unwrap();
+    let late = t.ask("a", "k", true).await.unwrap();
     let v_late = t.write(&late, &disk(1)).await;
-    assert_eq!(t.ask("b", snap("k"), true).await, Err(Reason::Busy));
+    assert_eq!(t.ask("b", "k", true).await, Err(Reason::Busy));
     t.sql("UPDATE shared_leases SET expires_ms = 1").await;
-    let v = t.store("b", snap("k"), &disk(2)).await;
+    let v = t.store("b", "k", &disk(2)).await;
     let (open, task) = (t.s.ready().unwrap(), t.lease_task(&late));
     let e = t.s.commit(&open, &task, &js(&v_late)).await.unwrap_err();
     assert!(e.to_string().contains("too late"), "{e:#}");
@@ -1320,57 +1421,33 @@ async fn a_version_that_does_not_fit_is_refused() {
     t.db.call(move |c| Ok(c.execute(q, row)?)).await.unwrap();
     assert!(refused(t.end("a", &late, Some(&v_late)).await), "a second");
     t.orb(4, "c", Some("k"), None).await;
-    let g = t.ask("c", snap("k"), false).await.unwrap();
+    let g = t.ask("c", "k", false).await.unwrap();
     assert_eq!(de::<VersionRef>(&g.version).unwrap(), v);
 
-    // The base was found damaged meanwhile.
-    t.orb(5, "a", None, Some("k5")).await;
-    let g = t.ask("a", snap("k5"), true).await.unwrap();
-    let v = t.write(&g, &disk(5)).await;
-    t.sql("DELETE FROM shared_versions WHERE kind = 'image'")
-        .await;
-    assert!(refused(t.end("a", &g, Some(&v)).await), "the base is gone");
+    // Stored as it was already, which was found damaged meanwhile.
+    t.orb(5, "a", Some("k"), Some("k5")).await;
+    let g = t.ask("a", "k5", true).await.unwrap();
+    let same = t.write(&g, &disk(2)).await;
+    assert_eq!(same, v);
+    t.sql("DELETE FROM shared_versions").await;
+    assert!(refused(t.end("a", &g, Some(&same)).await), "it is gone");
 }
 
-/// An image whose data is lost takes with it what was stored relative to it; and what is
-/// stored just then does without it.
+/// A last version that cannot be read is done without.
 #[tokio::test]
-async fn a_lost_base_is_done_without() {
+async fn a_lost_version_is_done_without() {
     let t = T::new().await;
-    let base = t.store("trusted", image("img"), &disk(0)).await;
     t.orb(1, "a", None, Some("k1")).await;
-    let v1 = t.store("a", snap("k1"), &disk(1)).await;
-    assert_eq!(v1.base.as_deref(), Some(&base));
+    let v1 = t.store("a", "k1", &disk(1)).await;
     t.orb(2, "a", Some("k1"), Some("k2")).await;
-    t.orb(3, "b", Some("k1"), None).await;
-    let get = t.ask("b", snap("k1"), false).await.unwrap();
-    std::fs::remove_file(&t.files("manifests", &base.scope)[0]).unwrap();
-
-    // Its predecessor is whole, but refers to the base.
-    let g = t.ask("a", snap("k2"), true).await.unwrap();
-    assert!(g.version.is_empty() && g.base.is_empty());
+    std::fs::remove_file(&t.files("manifests", &v1.scope)[0]).unwrap();
+    let g = t.ask("a", "k2", true).await.unwrap();
+    assert!(g.version.is_empty() && g.packs.is_empty());
     let v = t.write(&g, &disk(2)).await;
-    assert_eq!(v.base, None);
     t.end("a", &g, Some(&v)).await.unwrap();
-
-    let end = pb::StoreEndRequest {
-        token: get.token,
-        damaged: true,
-        ..Default::default()
-    };
-    t.s.end("b", end).await.unwrap();
-    for _ in 0..100 {
-        if t.number("SELECT count(*) FROM shared_versions").await == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(t.s.snapshot_arch("k1").await, None);
     t.orb(4, "b", Some("k2"), None).await;
-    let g = t.ask("b", snap("k2"), false).await.unwrap();
+    let g = t.ask("b", "k2", false).await.unwrap();
     assert!(t.read(&g).await == disk(2));
-    // And the image can be stored again.
-    t.store("trusted", image("img"), &disk(0)).await;
 }
 
 /// The last of the disk is not the store's to fill; and what one scope takes counts also
@@ -1379,7 +1456,7 @@ async fn a_lost_base_is_done_without() {
 async fn the_disk_keeps_free_space_and_all_is_counted() {
     let mut t = T::new().await;
     t.orb(1, "a", None, Some("k")).await;
-    t.store("a", snap("k"), &disk(1)).await;
+    t.store("a", "k", &disk(1)).await;
     t.orb(2, "a", None, Some("k2")).await;
     t.gc().await.unwrap();
     let used = t.s.used.load(Ordering::Relaxed);
@@ -1388,13 +1465,13 @@ async fn the_disk_keeps_free_space_and_all_is_counted() {
     t.up_with(|_| {}).await;
     t.gc().await.unwrap();
     assert_eq!(t.s.used.load(Ordering::Relaxed), used);
-    assert!(t.ask("a", snap("k2"), true).await.is_ok());
+    assert!(t.ask("a", "k2", true).await.is_ok());
 
     t.up_with(|s| s.keep_free = 1 << 60).await;
     t.gc().await.unwrap();
     assert_eq!(t.s.limit.load(Ordering::Relaxed), 0);
     t.s.limit.store(1 << 40, Ordering::Relaxed);
-    assert_eq!(t.ask("a", snap("k2"), true).await, Err(Reason::Unavailable));
+    assert_eq!(t.ask("a", "k2", true).await, Err(Reason::Unavailable));
 }
 
 /// A snapshot is offered only to agents that can run it.

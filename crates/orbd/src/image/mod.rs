@@ -90,7 +90,7 @@ pub enum ImageError {
 }
 
 /// `images/<key>/image.json`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ImageMeta {
     key: String,
     image_ref: String,
@@ -138,25 +138,8 @@ enum Job {
     },
 }
 
-/// Where an image may already be prepared (see `agent::shared_store`).
-#[async_trait::async_trait]
-pub trait ImageCache: Send + Sync {
-    /// Writes the root disk of the image `key` to the new file `rootfs` and returns its
-    /// `image.json`; None if it cannot, for whatever reason.
-    async fn fetch(&self, key: &str, rootfs: &Path) -> Option<String>;
-}
-
-/// An image to put into an [`ImageCache`].
-pub struct Publication {
-    pub key: String,
-    pub rootfs: PathBuf,
-    /// Its `image.json`.
-    pub meta: String,
-}
-
 struct Inner {
     config: ImagesConfig,
-    cache: Option<Arc<dyn ImageCache>>,
     images: PathBuf,
     staging: PathBuf,
     trash: PathBuf,
@@ -229,15 +212,6 @@ impl ImageStore {
     /// Opens the store under `state_dir`, clears stale staging, and starts preparing
     /// `config.prewarm` in the background. Must be called inside a tokio runtime.
     pub fn open(config: &ImagesConfig, state_dir: &Path) -> Result<Self, ImageError> {
-        Self::open_with(config, state_dir, None)
-    }
-
-    /// The same; an image `cache` has is not prepared here.
-    pub fn open_with(
-        config: &ImagesConfig,
-        state_dir: &Path,
-        cache: Option<Arc<dyn ImageCache>>,
-    ) -> Result<Self, ImageError> {
         let failed = |e: String| ImageError::Failed(e);
         let mut config = config.clone();
         config.prewarm.retain(|r| match config.allow.check(r) {
@@ -284,7 +258,6 @@ impl ImageStore {
         let store = Self {
             inner: Arc::new(Inner {
                 config: config.clone(),
-                cache,
                 blobs: registry::BlobCache::new(images.join("blobs/sha256")),
                 images,
                 staging,
@@ -618,9 +591,7 @@ impl ImageStore {
             .or_default()
             .clone();
         let _guard = lock.lock().await;
-        if self.published(image_ref, &digest).is_none()
-            && !self.fetch(image_ref, &digest, &key, &set).await
-        {
+        if self.published(image_ref, &digest).is_none() {
             self.build(&resolved, &key, &set).await?;
         }
         let image = self
@@ -628,73 +599,6 @@ impl ImageStore {
             .ok_or_else(|| format!("image {key} vanished after publication"))?;
         self.write_ref(image_ref, &image)?;
         Ok(image)
-    }
-
-    /// Publishes the image `key` from the cache, if it is there and is this very image.
-    async fn fetch(&self, image_ref: &str, digest: &str, key: &str, set: &impl Fn(&str)) -> bool {
-        let Some(cache) = &self.inner.cache else {
-            return false;
-        };
-        set("looking in the shared store");
-        let nonce = uuid::Uuid::new_v4().simple();
-        let out = self.inner.staging.join(format!("image-{key}-{nonce}"));
-        let fetched = async {
-            let file = out.join(ROOTFS_FILE);
-            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            let Some(meta) = cache.fetch(key, &file).await else {
-                return Ok(false);
-            };
-            let meta: ImageMeta = serde_json::from_str(&meta).map_err(|e| e.to_string())?;
-            let bytes = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
-            if meta.key != key
-                || meta.manifest_digest != digest
-                || meta.recipe_version != RECIPE_VERSION
-                || meta.guest_integration_digest != self.inner.integration.digest
-                || meta.rootfs_bytes != bytes
-            {
-                return Err("it is not what its name says".to_owned());
-            }
-            let meta = ImageMeta {
-                image_ref: image_ref.to_owned(),
-                ..meta
-            };
-            self.publish(key, &out, &meta).map(|()| true)
-        };
-        let done = fetched.await;
-        let _ = std::fs::remove_dir_all(&out);
-        match done {
-            Ok(true) => tracing::info!(image_ref, key, "image fetched from the shared store"),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(image_ref, key, "not using the shared store's image: {e}");
-                return false;
-            }
-        }
-        done == Ok(true)
-    }
-
-    /// The images that references resolve to now, for an [`ImageCache`].
-    pub fn current(&self) -> Vec<Publication> {
-        let mut out: Vec<Publication> = Vec::new();
-        let refs = std::fs::read_dir(self.inner.images.join("refs"));
-        for e in refs.into_iter().flatten().flatten() {
-            let record = std::fs::read(e.path()).ok();
-            let Some(r) = record.and_then(|b| serde_json::from_slice::<RefRecord>(&b).ok()) else {
-                continue;
-            };
-            let key = self.cache_key(&r.manifest_digest);
-            let dir = self.inner.images.join(&key);
-            if let Ok(meta) = std::fs::read_to_string(dir.join(META_FILE))
-                && !out.iter().any(|p| p.key == key)
-            {
-                out.push(Publication {
-                    key,
-                    rootfs: dir.join(ROOTFS_FILE),
-                    meta,
-                });
-            }
-        }
-        out
     }
 
     /// Records that `image_ref` resolves to the prepared `image` now.
@@ -813,29 +717,26 @@ impl ImageStore {
             Some(format!("layer={}", bottom.digest))
         });
         set("publishing");
-        let meta = ImageMeta {
-            key: key.to_owned(),
-            image_ref: resolved.reference.whole(),
-            manifest_digest: resolved.manifest_digest.clone(),
-            recipe_version: RECIPE_VERSION,
-            guest_integration_digest: self.inner.integration.digest.clone(),
-            rootfs_bytes: bytes,
-            created_unix: now_unix(),
-            lineage: base.map(|b| lineage(&b)),
-        };
-        self.publish(key, &out, &meta)
-    }
-
-    /// Makes the directory `out`, which holds the root disk, the image `key`.
-    fn publish(&self, key: &str, out: &Path, meta: &ImageMeta) -> Result<(), String> {
-        let file = out.join(ROOTFS_FILE);
         let f = std::fs::File::open(&file).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o444))
             .map_err(|e| e.to_string())?;
-        write_json_atomic(&out.join(META_FILE), meta).map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &out.join(META_FILE),
+            &ImageMeta {
+                key: key.to_owned(),
+                image_ref: resolved.reference.whole(),
+                manifest_digest: resolved.manifest_digest.clone(),
+                recipe_version: RECIPE_VERSION,
+                guest_integration_digest: self.inner.integration.digest.clone(),
+                rootfs_bytes: bytes,
+                created_unix: now_unix(),
+                lineage: base.map(|b| lineage(&b)),
+            },
+        )
+        .map_err(|e| e.to_string())?;
         let target = self.inner.images.join(key);
-        match std::fs::rename(out, &target) {
+        match std::fs::rename(&out, &target) {
             Ok(()) => {}
             // Published concurrently by another preparation: keep that one.
             Err(_) if target.join(META_FILE).exists() => return Ok(()),
@@ -889,80 +790,6 @@ mod tests {
     fn age(path: &Path, days: u64) {
         let t = SystemTime::now() - Duration::from_secs(days * 86_400);
         std::fs::File::open(path).unwrap().set_modified(t).unwrap();
-    }
-
-    /// Has one image: this description of it, and 5 bytes.
-    struct OneImage(ImageMeta);
-    #[async_trait::async_trait]
-    impl ImageCache for OneImage {
-        async fn fetch(&self, key: &str, rootfs: &Path) -> Option<String> {
-            std::fs::write(rootfs, b"image").unwrap();
-            // Whatever is asked for: the caller has to look.
-            (key != "absent").then(|| serde_json::to_string(&self.0).unwrap())
-        }
-    }
-
-    /// An image from the cache is published as if it had been prepared here, if it is the
-    /// one asked for; anything else leaves no trace, and the image is prepared.
-    #[tokio::test]
-    async fn a_cached_image_is_published_if_it_is_the_right_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let helper = tmp.path().join("orbd-guest");
-        std::fs::write(&helper, b"\x7fELF test").unwrap();
-        let mut config = crate::config::agent::AgentConfig::default().images.unwrap();
-        config.guest_helper = helper;
-        config.prewarm = vec![];
-        let state = tmp.path().join("state");
-        let plain = ImageStore::open(&config, &state).unwrap();
-        let (image_ref, digest) = ("example.invalid/i:latest", "sha256:d");
-        let key = plain.cache_key(digest);
-        assert!(!plain.fetch(image_ref, digest, &key, &|_: &str| {}).await);
-        let right = ImageMeta {
-            key: key.clone(),
-            image_ref: "example.invalid/i:older-tag".into(),
-            manifest_digest: digest.into(),
-            recipe_version: RECIPE_VERSION,
-            guest_integration_digest: plain.inner.integration.digest.clone(),
-            rootfs_bytes: 5,
-            created_unix: 1,
-            lineage: Some("l".into()),
-        };
-        let wrong: [fn(&mut ImageMeta); 5] = [
-            |m| m.key = "other".into(),
-            |m| m.manifest_digest = "sha256:other".into(),
-            |m| m.recipe_version += 1,
-            |m| m.guest_integration_digest = "other".into(),
-            |m| m.rootfs_bytes = 6,
-        ];
-        let open = |meta| {
-            let cache = Some(Arc::new(OneImage(meta)) as Arc<dyn ImageCache>);
-            ImageStore::open_with(&config, &state, cache).unwrap()
-        };
-        for change in wrong {
-            let mut meta = right.clone();
-            change(&mut meta);
-            let store = open(meta);
-            assert!(!store.fetch(image_ref, digest, &key, &|_: &str| {}).await);
-            assert!(store.published(image_ref, digest).is_none());
-        }
-        let store = open(right);
-        assert!(
-            !store
-                .fetch(image_ref, digest, "absent", &|_: &str| {})
-                .await
-        );
-        let staging = std::fs::read_dir(&store.inner.staging).unwrap();
-        assert_eq!(staging.count(), 0);
-        assert!(store.fetch(image_ref, digest, &key, &|_: &str| {}).await);
-        let p = store.published(image_ref, digest).unwrap();
-        assert_eq!(std::fs::read(&p.rootfs).unwrap(), b"image");
-        assert_eq!((p.rootfs_bytes, p.lineage.as_deref()), (5, Some("l")));
-        assert!(
-            std::fs::metadata(&p.rootfs)
-                .unwrap()
-                .permissions()
-                .readonly()
-        );
     }
 
     /// Images go once no orb is built on them and nothing used them for the idle time,

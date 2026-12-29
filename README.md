@@ -617,14 +617,14 @@ The coordinator places a new orb that names a project snapshot on an agent holdi
 it when one fits. `orbd_project_snapshot_placements_total{result}` counts these
 placements: `hit`, `elsewhere` (the agents holding it could not take the orb: full,
 down, overflow or of another architecture), `wake_room` (an agent holding it could, but
-only with the room it keeps to wake its own orbs, see above), `shared` (on an agent that
-fetches it from the [shared store](#shared-store)), `absent` (no agent of the
+only with the room it keeps to wake its own orbs, see above), `shared` (on an agent without it that can fetch it from the [shared
+store](#shared-store), whether it then does in time or not), `absent` (no agent of the
 backends tried holds it) and `unsupported` (placed where project snapshots are not kept,
 e.g. on Boat); each `elsewhere`, `wake_room` and `absent` is logged. An agent counts orbs it creates from the
 image although placed for a snapshot, once each, in
 `orbd_project_snapshot_fallbacks_total{reason}`: `missing` (deleted before the
-coordinator heard; a dead snapshot deleted early shows up here rather than under
-`lineage`) or `lineage`.
+coordinator heard, or not fetched from the shared store in time; a dead snapshot deleted
+early shows up here rather than under `lineage`) or `lineage`.
 
 `prefer` sets where new orbs go, in order: `[local, boat]` (the default) runs them on
 the agents and sends them to Boat when no agent can take them (all full, down or
@@ -783,10 +783,14 @@ folder or an S3 bucket (coordinator config, off by default):
 store:
   url: /mnt/orbd-store   # a folder that exists, or s3://bucket
   max_gib: 500           # default; what was not fetched for longest goes first
-  images_from: []        # default; see "Prepared images" below
 ```
 
-In a container, mount the folder too (`-v /mnt/orbd-store:/mnt/orbd-store`). Its filesystem
+Whether it would help is in the coordinator's metrics before you turn it on: it serves the orbs
+that `orbd_project_snapshot_placements_total` counts as `elsewhere` and `wake_room`. With two
+agents that is rare, as most orbs go to the agent that has their snapshot.
+
+Mount the folder's disk before the coordinator starts; a coordinator in a container needs the
+folder mounted too (`-v /mnt/orbd-store:/mnt/orbd-store`). Its filesystem
 must have hard links (exFAT and some network filesystems do not). For `s3://`, set
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and, for another server than
 Amazon's, `AWS_ENDPOINT` in the coordinator's environment. Use a folder or bucket for this
@@ -801,10 +805,11 @@ to a coordinator that does not know `store:`, remove it from the configuration.
   snapshot its orb started from are not sent again. The rest is compressed. An upload goes on
   after the coordinator was away for a few minutes, or the store for up to half an hour.
 - A new orb goes to an agent that holds its snapshot, as before, else to one that can fetch
-  it. That agent copies what it can from images and snapshots it has and fetches the rest. The
-  orb waits for that up to 60 seconds (`ORBD_STORE_WAIT_SECS` on the agent), less if its spawn
-  has little time left, more of which is kept where disks cannot be cloned. Then it starts
-  from its image, and the fetch goes on in the background for the next one.
+  it. That agent copies what it can from the orb's image and snapshots it has and fetches the
+  rest. The orb waits for that up to 60 seconds (`ORBD_STORE_WAIT_SECS` on the agent), less if
+  its spawn has little time left, more of which is kept where disks cannot be cloned. Then it
+  starts from its image, and the fetch goes on in the background for the next one. While an orb
+  waits, its fetch has no rate limit; after that `ORBD_MOVE_MIB_S` holds.
 - Hourly, snapshots are deleted that no agent has offered or fetched for 72 hours, and when the
   store is full (`max_gib`, or less than 10 GiB free on its disk) those not fetched for longest.
   A snapshot is stored only within 72 hours of the pause that published it, and only if its
@@ -814,22 +819,26 @@ to a coordinator that does not know `store:`, remove it from the configuration.
 
 **It is only a cache.** If the store is off, slow, full, damaged or lost, orbs start and pause as
 they do without it. Everything fetched is checked, chunk by chunk. A snapshot found damaged or
-unreadable is forgotten, and stored again if an agent still has it and it is not older than 72
-hours. If the whole store fails, it is left alone and tried again every minute. `orbd status` says
-whether it is in use and how full it is, and why if it is not. Nothing in it needs a backup. If the folder's disk is unmounted while the
-store is in use, nothing is written to its mount point.
+unreadable is forgotten. If the whole store fails, it is left alone and tried again every minute;
+if only writing fails, what is there is still fetched. Whenever snapshots are lost, agents store
+again those they still have from pauses of the last 72 hours, and no older ones. `orbd status`
+says whether the store is in use and why not, how full it is, and how many fetches succeeded and
+were given up. Nothing in it needs a backup. If the folder's disk is unmounted while the store is
+in use, nothing is written to its mount point. To move the store, stop the coordinator, copy the
+whole folder or bucket and change `url`.
 
 **Its key.** Everything in the store is encrypted, under keys that the coordinator's database
 holds sealed with a master key. orbd makes that key when it first uses the store, as `store.key` in
 `state_dir` (readable by its owner only), and says so in its log. `key_file` names another place;
 in a container it must be on a volume, or an update loses the key. Keep a copy of it, but not in the store:
 without the key what is stored cannot be read, and the store stays off until the key is back.
-Whoever has only the folder or bucket learns how much is stored and when, not what.
+Losing it for good costs only that agents upload their snapshots again. Whoever has only the
+folder or bucket learns how much is stored and when, not what.
 
 The store also stays off, with an error in the coordinator's log each minute, if its folder is
 empty although it was used before (a disk that is not mounted) or belongs to another
-coordinator. To start over, empty the folder or bucket and delete the key file; agents then
-store what they have again. A coordinator database put back from a backup, or a new one, keeps
+coordinator. To start over, empty the folder or bucket and delete the key file. A coordinator
+database put back from a backup, or a new one, keeps
 the store: what it does not know there is deleted.
 
 **Trust.** The coordinator decides from its own records who may do what. An agent can store
@@ -843,7 +852,9 @@ cannot replace, change or delete what others stored. But:
   orbs on that agent.)
 - It can store snapshots that turn out unreadable, which also spoils those made from them.
   Whoever fetches one notices and starts its orb from the image, and the coordinator forgets it.
-- It can fill its share of the store and so drive out others' snapshots.
+- It can fill the store, which drives out others' snapshots or keeps new ones from being stored.
+- It can go on storing beside a snapshot that its orb started from, and others that made one from
+  the same snapshot cannot store theirs meanwhile.
 
 `orbd agent remove` also forgets everything the agent stored. Snapshots that other agents made
 from it stay, as do copies already fetched; to be rid of those too, start over (above) and delete
@@ -853,24 +864,11 @@ Whoever can write to the folder or bucket can delete or damage what is in it, wh
 not content: agents and coordinator accept only what the coordinator recorded. In a folder, the
 coordinator follows no links and touches only files named as its own.
 
-**Prepared images** are what every new orb boots, so a compromised agent whose images were shared
-would have all orbs on all agents. A prepared image cannot be checked against its registry:
-preparing one twice does not give the same bytes. So agents share none unless you list the
-agents to take them from in `images_from`; list only agents you would trust with every orb.
-The others then fetch an image instead of preparing it, if it was made from the same registry
-image, by the same recipe and guest integration, and prepare it as before if they cannot.
-Listing an agent also makes snapshots smaller, as they are stored relative to its image. The
-images of an agent you take off the list are no longer handed out; those already fetched stay
-until they are unused.
-
-Metrics of the coordinator: `orbd_shared_store_up` (0: off or in trouble),
-`orbd_shared_store_bytes`, `orbd_shared_store_max_bytes`, `orbd_shared_store_versions{kind}`,
-`orbd_shared_store_last_gc_timestamp_seconds`, `orbd_shared_store_last_stored_timestamp_seconds`,
-`orbd_shared_store_tasks_total{task,kind,result}`, `orbd_shared_store_bytes_total{direction}`,
-`orbd_shared_store_deleted_bytes_total`, `orbd_shared_store_evicted_total`,
-`orbd_shared_store_damaged_total` and
-`orbd_shared_store_errors_total`; of an agent, `orbd_shared_store_fetches_total{result}` for its
-project snapshots (`ok`, `refused`, `failed`, `too_slow`).
+Metrics of the coordinator: `orbd_shared_store_up` (0: off, or nothing can be written),
+`orbd_shared_store_bytes` of `orbd_shared_store_max_bytes`, and
+`orbd_shared_store_tasks_total{task,result}` (what was stored: `put`, `stored`; fetched: `get`,
+`fetched`). Of an agent: `orbd_shared_store_fetches_total{result}` (`ok`, `refused`, `failed`,
+and `too_slow` for each orb that did not wait any longer).
 
 ### Host firewalls
 

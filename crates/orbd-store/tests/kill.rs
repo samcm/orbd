@@ -25,7 +25,7 @@ async fn child() {
                 ..Default::default()
             };
             let disk = Path::new("disk");
-            s.put(&b, "o", disk, None, false, o).await.unwrap();
+            s.put(&b, "o", disk, false, o).await.unwrap();
         }
         "get" => {
             let v = s.current("o");

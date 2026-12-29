@@ -11,7 +11,7 @@ use crate::{CHUNK, Cancel, Damage, Object, Store, disk};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +19,9 @@ const MAGIC: &[u8; 8] = b"ORBDMAN1";
 const ROOT: u32 = 2;
 const PAGE: u32 = 256;
 /// Largest root accepted, unpacked (a full 200 GB disk's has about 1 MB).
-const MAX_BODY: usize = 16 << 20;
+const MAX_BODY: usize = 4 << 20;
+/// Most packs of one version: four times what the largest disk stored needs (256 GiB).
+const MAX_PACKS: u32 = 1 << 16;
 /// Sealed size of a chunk stored as it is: a codec byte, the data and the tag.
 pub const MAX_SEALED: usize = CHUNK + 1 + TAG;
 
@@ -34,8 +36,6 @@ pub struct VersionRef {
     pub bytes: u64,
     pub disk_size: u64,
     pub created_ms: u64,
-    /// The base version its chunks refer to.
-    pub base: Option<Box<VersionRef>>,
 }
 impl VersionRef {
     pub fn id16(&self) -> Result<[u8; 16]> {
@@ -62,18 +62,10 @@ pub struct Loc {
     pub len: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Src {
-    Own {
-        id: [u8; 32],
-        loc: Loc,
-    },
-    /// The base manifest's entry at this position (not chunk index).
-    Base(u32),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub index: u32,
-    pub src: Src,
+    pub id: [u8; 32],
+    pub loc: Loc,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pack {
@@ -92,8 +84,6 @@ pub struct Page {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Manifest {
     pub disk_size: u64,
-    /// `id` of the base version, repeated from the [`VersionRef`].
-    pub base: Option<[u8; 16]>,
     pub packs: Vec<Pack>,
     pub entries: Vec<Entry>,
     pub pages: Vec<Page>,
@@ -172,21 +162,15 @@ fn put_locs(o: &mut Vec<u8>, l: &[Loc]) {
 /// One page, column by column. It names its packs itself, so its bytes, and with them its
 /// id, stay the same as long as its chunks do.
 fn encode_page(entries: &[Entry], packs: &[Pack]) -> Vec<u8> {
-    let mut own: Vec<([u8; 32], Loc)> = entries
-        .iter()
-        .filter_map(|e| match e.src {
-            Src::Own { id, loc } => Some((id, loc)),
-            _ => None,
-        })
-        .collect();
+    let mut locs: Vec<Loc> = entries.iter().map(|e| e.loc).collect();
     let mut used: Vec<u32> = Vec::new();
-    for (_, l) in &mut own {
+    for l in &mut locs {
         l.pack = used.iter().position(|p| *p == l.pack).unwrap_or_else(|| {
             used.push(l.pack);
             used.len() - 1
         }) as u32;
     }
-    let mut o = Vec::with_capacity(entries.len() * 54 + 64);
+    let mut o = Vec::with_capacity(entries.len() * 53 + 64);
     put_u32s(
         &mut o,
         [used.len() as u32, entries.len() as u32].into_iter(),
@@ -195,18 +179,8 @@ fn encode_page(entries: &[Entry], packs: &[Pack]) -> Vec<u8> {
         o.extend_from_slice(&packs[*p as usize].id);
     }
     put_u32s(&mut o, deltas(entries.iter().map(|e| e.index)));
-    o.extend(
-        entries
-            .iter()
-            .map(|e| matches!(e.src, Src::Own { .. }) as u8),
-    );
-    let bases = entries.iter().filter_map(|e| match e.src {
-        Src::Base(p) => Some(p),
-        _ => None,
-    });
-    put_u32s(&mut o, deltas(bases));
-    put_locs(&mut o, &own.iter().map(|x| x.1).collect::<Vec<_>>());
-    own.iter().for_each(|(id, _)| o.extend_from_slice(id));
+    put_locs(&mut o, &locs);
+    entries.iter().for_each(|e| o.extend_from_slice(&e.id));
     o
 }
 
@@ -225,28 +199,20 @@ fn decode_page(b: &[u8], no: u32, packs: &HashMap<[u8; 16], u32>) -> Result<Vec<
         index.iter().all(|i| i / PAGE == no),
         "entry on the wrong page"
     );
-    let kinds = r.take(n)?;
-    ensure!(kinds.iter().all(|k| *k <= 1), "bad entry");
-    let owns = kinds.iter().filter(|k| **k == 1).count();
-    let mut bases = r.col(n - owns)?;
-    undo(&mut bases);
-    let locs = r.locs(owns)?;
-    let ids = r.take(owns * 32)?;
+    let mut locs = r.locs(n)?;
+    for l in &mut locs {
+        l.pack = *used.get(l.pack as usize).context("bad pack in page")?;
+    }
+    let ids = r.take(n * 32)?;
     ensure!(r.0.is_empty(), "trailing bytes");
-    let mut own = ids.as_chunks::<32>().0.iter().zip(locs);
-    let mut bases = bases.into_iter();
-    std::iter::zip(index, kinds)
-        .map(|(index, k)| {
-            let src = if *k == 1 {
-                let (id, mut loc) = own.next().context("bad page")?;
-                loc.pack = *used.get(loc.pack as usize).context("bad pack in page")?;
-                Src::Own { id: *id, loc }
-            } else {
-                Src::Base(bases.next().context("bad page")?)
-            };
-            Ok(Entry { index, src })
+    let at = std::iter::zip(index, locs).zip(ids.as_chunks::<32>().0);
+    Ok(at
+        .map(|((index, loc), id)| Entry {
+            index,
+            id: *id,
+            loc,
         })
-        .collect()
+        .collect())
 }
 
 impl Manifest {
@@ -262,8 +228,6 @@ impl Manifest {
         let mut o = Vec::with_capacity(64 + self.packs.len() * 24 + self.pages.len() * 52);
         put_u32s(&mut o, [ROOT, CHUNK as u32].into_iter());
         o.extend_from_slice(&self.disk_size.to_le_bytes());
-        o.push(self.base.is_some() as u8);
-        o.extend_from_slice(&self.base.unwrap_or_default());
         let sizes = [self.packs.len(), self.pages.len(), self.entries.len()];
         put_u32s(&mut o, sizes.into_iter().map(|n| n as u32));
         for p in &self.packs {
@@ -287,20 +251,18 @@ impl Manifest {
         ensure!(r.u32()? == CHUNK as u32, "another chunk size");
         let disk_size = r.u64()?;
         ensure!(disk_size == size, "another disk size");
-        let has_base = r.take(1)?[0];
-        let base: [u8; 16] = r.take(16)?.try_into()?;
         let (np, n, entries) = (r.u32()?, r.u32()? as usize, r.u32()? as usize);
         let chunks = disk_size.div_ceil(CHUNK as u64);
         let most = chunks.div_ceil(PAGE as u64);
         ensure!(n as u64 <= most, "more pages than the disk has");
         ensure!(entries as u64 <= chunks, "more entries than the disk has");
         ensure!(np as usize <= entries + n, "packs of nothing");
-        let mut packs = Vec::new();
+        ensure!(np <= MAX_PACKS, "too many packs");
+        let (mut packs, mut seen) = (Vec::new(), HashSet::new());
         for _ in 0..np {
-            packs.push(Pack {
-                id: r.take(16)?.try_into()?,
-                len: r.u64()?,
-            });
+            let id: [u8; 16] = r.take(16)?.try_into()?;
+            ensure!(seen.insert(id), "a pack is listed twice");
+            packs.push(Pack { id, len: r.u64()? });
         }
         let mut no = r.col(n)?;
         undo(&mut no);
@@ -323,7 +285,6 @@ impl Manifest {
         }
         let m = Self {
             disk_size,
-            base: (has_base == 1).then_some(base),
             packs,
             pages,
             entries: Vec::new(),
@@ -340,10 +301,7 @@ impl Manifest {
                 disk::chunk_len(self.disk_size, e.index) > 0,
                 "entry beyond the disk"
             );
-            match e.src {
-                Src::Base(_) => ensure!(self.base.is_some(), "entry of a base without one"),
-                Src::Own { loc, .. } => check_loc(&self.packs, &loc)?,
-            }
+            check_loc(&self.packs, &e.loc)?;
         }
         self.check_slots()
     }
@@ -351,21 +309,18 @@ impl Manifest {
     /// Everything at one place is the same chunk. Otherwise one entry's check would pass
     /// for another's.
     fn check_slots(&self) -> Result<()> {
-        let at = |i: u32| -> Option<(Loc, &[u8; 32])> {
+        let at = |i: u32| {
             let i = i as usize;
             match self.entries.get(i) {
-                Some(e) => match &e.src {
-                    Src::Own { id, loc } => Some((*loc, id)),
-                    Src::Base(_) => None,
-                },
+                Some(e) => (e.loc, &e.id),
                 None => {
-                    let p = self.pages.get(i - self.entries.len())?;
-                    Some((p.loc, &p.id))
+                    let p = &self.pages[i - self.entries.len()];
+                    (p.loc, &p.id)
                 }
             }
         };
         let mut all: Vec<(u32, u32, u32)> = (0..(self.entries.len() + self.pages.len()) as u32)
-            .filter_map(|i| at(i).map(|(l, _)| (l.pack, l.slot, i)))
+            .map(|i| (at(i).0.pack, at(i).0.slot, i))
             .collect();
         all.sort_unstable();
         for two in all.windows(2) {
@@ -374,23 +329,6 @@ impl Manifest {
                 (p, s) != (q, t) || at(a) == at(b),
                 "two chunks in one place"
             );
-        }
-        Ok(())
-    }
-
-    /// Everything it refers to in `base` is there, and as long as it must be.
-    pub fn check_base(&self, base: &Manifest) -> Result<()> {
-        let len = disk::chunk_len;
-        for e in &self.entries {
-            let Src::Base(p) = e.src else { continue };
-            let b = base.entries.get(p as usize);
-            let fits = b.is_some_and(|b| {
-                matches!(b.src, Src::Own { .. })
-                    && len(base.disk_size, b.index) == len(self.disk_size, e.index)
-            });
-            if !fits {
-                return Err(anyhow::anyhow!("no such chunk in the base").context(Damage));
-            }
         }
         Ok(())
     }
@@ -448,12 +386,14 @@ impl Manifest {
         m.entries
             .reserve_exact(pages.iter().map(|p| p.1.len()).sum());
         pages.into_iter().for_each(|p| m.entries.extend(p.1));
-        let check = || {
+        let check = move || {
             ensure!(m.entries.len() == n, "entries are missing");
-            m.check()
+            m.check()?;
+            Ok(m)
         };
-        check().context(Damage).with_context(what)?;
-        Ok(m)
+        crate::blocking(move || check().context(Damage))
+            .await
+            .with_context(what)
     }
 
     /// The same without the entries: enough to know its packs.
@@ -470,8 +410,9 @@ impl Manifest {
         let obj = store
             .get(&fits().context(Damage).with_context(what)?, v.bytes)
             .await?;
-        Self::open_root(keys, v, &obj)
-            .context(Damage)
+        let (keys, v) = (keys.clone(), v.clone());
+        crate::blocking(move || Self::open_root(&keys, &v, &obj).context(Damage))
+            .await
             .with_context(what)
     }
 
@@ -489,11 +430,7 @@ impl Manifest {
         let body = keys
             .manifest(&id)
             .open(0, &keys.manifest_aad(v.seq, &id), &mut body)?;
-        let (m, n) =
-            Self::decode_root(&zstd::bulk::decompress(body, body_len(body)?)?, v.disk_size)?;
-        let base = v.base.as_ref().map(|b| b.id16()).transpose()?;
-        ensure!(m.base == base, "another base");
-        Ok((m, n))
+        Self::decode_root(&zstd::bulk::decompress(body, body_len(body)?)?, v.disk_size)
     }
 }
 
@@ -513,7 +450,8 @@ mod tests {
     use super::*;
 
     fn sample() -> Manifest {
-        let own = |pack, off, len| Src::Own {
+        let e = |index, pack, off, len| Entry {
+            index,
             id: [off as u8; 32],
             loc: Loc {
                 pack,
@@ -522,10 +460,8 @@ mod tests {
                 len,
             },
         };
-        let e = |index, src| Entry { index, src };
         Manifest {
             disk_size: 600 * CHUNK as u64 + 5,
-            base: Some([9; 16]),
             packs: vec![
                 Pack {
                     id: [1; 16],
@@ -537,12 +473,11 @@ mod tests {
                 },
             ],
             entries: vec![
-                e(0, Src::Base(4)),
-                e(3, own(1, 24, 100)),
-                e(4, Src::Base(2)),
-                e(255, own(0, 124, 376)),
-                e(256, own(1, 200, 90)),
-                e(600, own(1, 24, 100)),
+                e(0, 0, 300, 80),
+                e(3, 1, 24, 100),
+                e(255, 0, 124, 176),
+                e(256, 1, 200, 90),
+                e(600, 1, 24, 100),
             ],
             pages: vec![Page {
                 no: 0,
@@ -595,10 +530,9 @@ mod tests {
             assert!(reread(&x, &x.encode_pages()).is_err());
         };
         bad(&|m| m.entries[1].index = 0);
-        bad(&|m| m.entries[5].index = 601);
+        bad(&|m| m.entries[4].index = 601);
         bad(&|m| m.packs[1].len = 123);
         bad(&|m| m.pages[0].loc.pack = 2);
-        bad(&|m| m.base = None);
     }
 
     /// One place cannot hold two chunks: checking one would pass for the other.
@@ -606,11 +540,8 @@ mod tests {
     fn refuses_two_chunks_in_one_place() {
         let bad = |f: &dyn Fn(&mut Loc, &mut [u8; 32])| {
             let mut m = sample();
-            let Src::Own { mut id, mut loc } = m.entries[5].src else {
-                unreachable!()
-            };
-            f(&mut loc, &mut id);
-            m.entries[5].src = Src::Own { id, loc };
+            let e = &mut m.entries[4];
+            f(&mut e.loc, &mut e.id);
             let e = reread(&m, &m.encode_pages()).unwrap_err();
             assert!(e.to_string().contains("two chunks"), "{e:#}");
         };
@@ -648,6 +579,8 @@ mod tests {
         assert!(root(&pages).unwrap_err().contains("more pages"));
         let e = root(&|m| m.packs = vec![m.packs[0].clone(); 8]).unwrap_err();
         assert!(e.contains("packs of nothing"), "{e}");
+        let e = root(&|m| m.packs[1].id = m.packs[0].id).unwrap_err();
+        assert!(e.contains("listed twice"), "{e}");
         assert!(root(&|m| m.disk_size *= 2).unwrap_err().contains("size"));
     }
 
@@ -665,9 +598,7 @@ mod tests {
             a.packs[0].clone(),
         ];
         for e in &mut b.entries {
-            if let Src::Own { loc, .. } = &mut e.src {
-                loc.pack = if loc.pack == 1 { 1 } else { 2 };
-            }
+            e.loc.pack = if e.loc.pack == 1 { 1 } else { 2 };
         }
         assert_eq!(a.encode_pages(), b.encode_pages());
     }

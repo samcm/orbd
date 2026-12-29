@@ -1,12 +1,12 @@
-//! Rebuilds a disk: from a base image and older copies on this host as far as their
+//! Rebuilds a disk: from older copies on this host as far as their
 //! content matches, the rest from the store.
 
 use crate::crypto::ScopeKeys;
 use crate::disk::{Buf, Disk, Sink};
-use crate::manifest::{Manifest, Src, VersionRef};
-use crate::read::{self, OnChunk, Want};
+use crate::manifest::{Manifest, VersionRef};
+use crate::read::{self, OnChunk};
 use crate::{CHUNK, Cancel, RateLimit, Store, blocking};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex};
 pub type Room = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 
 pub struct GetOptions {
-    /// The raw base image the base version was made from, or one like it.
-    pub base_image: Option<PathBuf>,
     /// Older copies of this disk, or images it was made from, the likeliest first.
     pub old_copies: Vec<PathBuf>,
     pub threads: usize,
@@ -31,7 +29,6 @@ pub struct GetOptions {
 impl Default for GetOptions {
     fn default() -> Self {
         Self {
-            base_image: None,
             old_copies: Vec::new(),
             threads: 4,
             downloads: 8,
@@ -60,24 +57,22 @@ impl Progress {
 #[derive(Debug, Default)]
 pub struct GetReport {
     pub chunks: u64,
-    pub from_base_image: u64,
     pub from_old_copy: u64,
     pub downloaded: u64,
     pub download_bytes: u64,
 }
 
 /// Writes version `v` to `dest`, a new file: complete, checked and on disk, or an error and
-/// no file. `base`: the keys of the base's scope, if it has one.
+/// no file.
 pub async fn get(
     store: &Store,
     v: &VersionRef,
     keys: &ScopeKeys,
-    base: Option<&ScopeKeys>,
     dest: &Path,
     o: GetOptions,
 ) -> Result<GetReport> {
     let created = AtomicBool::new(false);
-    let r = run(store, v, keys, base, dest, &o, &created).await;
+    let r = run(store, v, keys, dest, &o, &created).await;
     if r.is_err() {
         // Not another's file: creating it fails if it exists.
         if created.into_inner() {
@@ -92,23 +87,11 @@ async fn run(
     store: &Store,
     v: &VersionRef,
     keys: &ScopeKeys,
-    base: Option<&ScopeKeys>,
     dest: &Path,
     o: &GetOptions,
     created: &AtomicBool,
 ) -> Result<GetReport> {
     let m = Arc::new(Manifest::load(store, keys, v).await?);
-    let base = match &v.base {
-        None => None,
-        Some(b) => {
-            let k = base.context("no keys for the base")?;
-            let bm = Manifest::load(store, k, b).await?;
-            Some((k.clone(), Arc::new(bm), b.scope.clone()))
-        }
-    };
-    if let Some((_, b, _)) = &base {
-        m.check_base(b)?;
-    }
     let total = m.entries.len() as u64 * CHUNK as u64;
     (o.room)(total)?;
     let sink = {
@@ -125,14 +108,12 @@ async fn run(
 
     // One flag per entry: each is written exactly once, whatever it comes from.
     let done: Arc<Vec<AtomicBool>> = Arc::new(m.entries.iter().map(|_| false.into()).collect());
-    if o.base_image.is_some() || !o.old_copies.is_empty() {
+    if !o.old_copies.is_empty() {
         // Copies that vanished meanwhile, or cannot be read, are done without.
         let open = |p: &PathBuf| Disk::open(p).ok();
         let l = Local {
             m: m.clone(),
             keys: keys.clone(),
-            base: base.as_ref().map(|(k, b, _)| (k.clone(), b.clone())),
-            image: o.base_image.as_ref().and_then(open),
             old: o.old_copies.iter().filter_map(open).collect(),
             sink: sink.clone(),
             done: done.clone(),
@@ -141,7 +122,7 @@ async fn run(
             progress: o.progress.clone(),
         };
         let threads = o.threads;
-        (rep.from_base_image, rep.from_old_copy) = blocking(move || l.copy(threads)).await?;
+        rep.from_old_copy = blocking(move || l.copy(threads)).await?;
     }
     crash_point!("get::after_local");
 
@@ -190,27 +171,9 @@ async fn run(
         own,
         o.downloads,
         &o.cancel,
-        write.clone(),
+        write,
     )
     .await?;
-    if let Some((k, b, scope)) = &base {
-        // The same for chunks of the base, by the base's own places and ids.
-        let mut by = std::collections::BTreeMap::<u32, Vec<u32>>::new();
-        for e in m.entries.iter().filter(|e| missing(e.index)) {
-            if let Src::Base(p) = e.src {
-                by.entry(p).or_default().push(e.index);
-            }
-        }
-        let mut w = Vec::new();
-        for (p, indexes) in by {
-            let Src::Own { id, loc } = b.entries[p as usize].src else {
-                anyhow::bail!("a base has no base");
-            };
-            w.push(Want { loc, id, indexes });
-        }
-        rep.download_bytes +=
-            read::fetch(store, scope, k, &b.packs, w, o.downloads, &o.cancel, write).await?;
-    }
     rep.downloaded = count.load(Ordering::Relaxed);
     ensure!(
         done.iter().all(|d| d.load(Ordering::SeqCst)),
@@ -225,8 +188,6 @@ async fn run(
 struct Local {
     m: Arc<Manifest>,
     keys: ScopeKeys,
-    base: Option<(ScopeKeys, Arc<Manifest>)>,
-    image: Option<Disk>,
     old: Vec<Disk>,
     sink: Arc<Sink>,
     done: Arc<Vec<AtomicBool>>,
@@ -236,9 +197,9 @@ struct Local {
 }
 impl Local {
     /// Copies what matches. Local files are only ever a hint: content decides.
-    fn copy(self, threads: usize) -> Result<(u64, u64)> {
+    fn copy(self, threads: usize) -> Result<u64> {
         let next = AtomicUsize::new(0);
-        let (image, old) = (AtomicU64::new(0), AtomicU64::new(0));
+        let copied = AtomicU64::new(0);
         let work = || -> Result<()> {
             let mut buf = Buf::new(CHUNK);
             loop {
@@ -248,22 +209,8 @@ impl Local {
                 };
                 let len = crate::disk::chunk_len(self.m.disk_size, e.index);
                 self.cancel.check()?;
-                let (id, keys, in_image) = match e.src {
-                    Src::Own { id, .. } => (id, &self.keys, None),
-                    Src::Base(p) => {
-                        let (k, b) = self.base.as_ref().context("no base")?;
-                        let b = b.entries[p as usize];
-                        let Src::Own { id, .. } = b.src else {
-                            anyhow::bail!("a base has no base");
-                        };
-                        (id, k, Some(b.index))
-                    }
-                };
-                let in_image = self.image.as_ref().zip(in_image);
-                let tries = in_image.map(|(d, at)| (d, at, &image)).into_iter();
-                let tries = tries.chain(self.old.iter().map(|d| (d, e.index, &old)));
-                for (d, at, n) in tries {
-                    let off = at as u64 * CHUNK as u64;
+                let off = e.index as u64 * CHUNK as u64;
+                for d in &self.old {
                     let b = &mut buf.get_mut()[..len];
                     if off + len as u64 > d.size {
                         continue;
@@ -272,10 +219,10 @@ impl Local {
                     if d.read(b, off).is_err() {
                         continue;
                     }
-                    if keys.chunk_id(b) == id {
+                    if self.keys.chunk_id(b) == e.id {
                         self.sink.write_chunk(e.index, b)?;
                         self.done[i].store(true, Ordering::SeqCst);
-                        n.fetch_add(1, Ordering::Relaxed);
+                        copied.fetch_add(1, Ordering::Relaxed);
                         self.progress
                             .done
                             .fetch_add(CHUNK as u64, Ordering::Relaxed);
@@ -289,6 +236,6 @@ impl Local {
             ts.into_iter()
                 .try_for_each(|t| t.join().expect("a copy thread panicked"))
         })?;
-        Ok((image.into_inner(), old.into_inner()))
+        Ok(copied.into_inner())
     }
 }

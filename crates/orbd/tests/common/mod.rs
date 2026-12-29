@@ -450,6 +450,18 @@ offerings:
         }
     }
 
+    /// SIGTERM; whether it stopped by itself within this long.
+    pub fn terminate_coordinator(&mut self, within: Duration) -> bool {
+        let mut child = self.coordinator.take().unwrap();
+        let pid = child.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(sent.unwrap().success());
+        let stopped = wait_exit(&mut child, within).is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        stopped
+    }
+
     /// Whether the coordinator, and agent `id`, were started and have not ended since.
     pub fn coordinator_runs(&mut self) -> bool {
         let c = self.coordinator.as_mut();

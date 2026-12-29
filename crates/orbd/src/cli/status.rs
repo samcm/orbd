@@ -103,13 +103,17 @@ pub struct StoreJson {
     pub url: String,
     /// Why it is not used now.
     pub problem: Option<String>,
+    /// Why it is only read now.
+    pub cannot_store: Option<String>,
     /// None until it was counted, soon after the coordinator started.
     pub used_bytes: Option<u64>,
     pub max_bytes: u64,
     pub project_snapshots: u32,
-    pub images: u32,
     pub last_gc_unix_ms: Option<u64>,
     pub last_stored_unix_ms: Option<u64>,
+    /// Fetches that ended since the coordinator started: with the snapshot, and without.
+    pub fetched: u64,
+    pub fetches_given_up: u64,
 }
 
 impl StoreJson {
@@ -117,10 +121,12 @@ impl StoreJson {
         let at = |ms: u64| Some(ms).filter(|ms| *ms > 0);
         Self {
             problem: Some(s.problem).filter(|p| !p.is_empty()),
+            cannot_store: Some(s.cannot_store).filter(|p| !p.is_empty()),
             used_bytes: at(s.last_gc_unix_ms).map(|_| s.used_bytes),
             max_bytes: s.max_bytes,
             project_snapshots: s.snapshots,
-            images: s.images,
+            fetched: s.fetched,
+            fetches_given_up: s.given_up,
             last_gc_unix_ms: at(s.last_gc_unix_ms),
             last_stored_unix_ms: at(s.last_stored_unix_ms),
             url: s.url,
@@ -131,19 +137,21 @@ impl StoreJson {
         let used = self.used_bytes.map_or("not counted yet".into(), gib);
         let stored = match self.last_stored_unix_ms {
             Some(ms) => format!("last stored {} ago", age(now.saturating_sub(ms))),
-            None => "nothing stored since the coordinator started".into(),
+            None => "nothing stored".into(),
         };
         format!(
-            "shared store {}: {}, {used} of {}, {} project snapshots, {} images, {stored}",
+            "shared store {}: {}, {used} of {}, {} project snapshots; since the coordinator \
+             started: {} fetched, {} fetches given up, {stored}",
             self.url,
-            if self.problem.is_some() {
-                "off"
-            } else {
-                "in use"
+            match (&self.problem, &self.cannot_store) {
+                (Some(_), _) => "off",
+                (None, Some(_)) => "only read",
+                _ => "in use",
             },
             gib(self.max_bytes),
             self.project_snapshots,
-            self.images,
+            self.fetched,
+            self.fetches_given_up,
         )
     }
 
@@ -156,6 +164,10 @@ impl StoreJson {
                  snapshot's start from their image: {why}"
             );
             out.push(p("store_off", message).hint("tried again every minute".into()));
+        }
+        if let (None, Some(why)) = (&self.problem, &self.cannot_store) {
+            let message = format!("nothing more is stored in the shared store: {why}");
+            out.push(p("store_only_read", message).hint("tried again every minute".into()));
         }
         // It runs hourly.
         let old = |ms: u64| now.saturating_sub(ms) > 3 * 3_600_000;
@@ -296,6 +308,7 @@ Problem kinds (stable; `kind` in --json), worst first:
                       not connected since. A backup from the coordinator's last run is not
                       noticed: after putting any back, connect all agents first
   store_off           the shared store does not work, or is not the right one
+  store_only_read     nothing can be written to the shared store; it is still fetched from
   store_not_cleaned   nothing was deleted from the shared store for hours, nor anything counted
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
   agent_disk_low      asleep orbs active lately would be refused disk on wake
@@ -1080,6 +1093,10 @@ mod tests {
             s
         };
         assert_eq!(kinds(&with(|s| s.problem = "gone".into())), ["store_off"]);
+        let read = with(|s| s.cannot_store = "read-only".into());
+        assert_eq!(kinds(&read), ["store_only_read"]);
+        let line = StoreJson::from_pb(with(|s| (s.fetched, s.given_up) = (7, 2))).line(NOW);
+        assert!(line.contains("7 fetched, 2 fetches given up"), "{line}");
         assert_eq!(kinds(&with(|s| s.used_bytes = 10 * G)), ["store_full"]);
         let late = with(|s| s.last_gc_unix_ms -= DAY);
         assert_eq!(kinds(&late), ["store_not_cleaned"]);

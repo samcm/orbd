@@ -166,7 +166,6 @@ impl State {
         b: &Bucket,
         scope: &str,
         disk: &Path,
-        base: Option<&str>,
         full: bool,
         o: PutOptions,
     ) -> anyhow::Result<PutReport> {
@@ -181,24 +180,13 @@ impl State {
         });
         let run = async {
             let last = row.versions.last().filter(|_| !full).cloned();
-            // The base the last version uses, else the one asked for.
-            let base = match last.as_ref().and_then(|v| v.base.clone()) {
-                Some(b) => Some(*b),
-                None => base.map(|b| self.current(b)),
-            };
-            let base_packs = match &base {
-                Some(v) => b.packs(&v.scope).await?,
-                None => Default::default(),
-            };
             let t = Task {
                 scope: scope.into(),
                 keys: ScopeKeys::new(scope, &row.key),
                 seq: row.next_seq,
                 id: orbd_store::crypto::random().unwrap(),
                 last,
-                base: base.map(|v| (v.clone(), self.keys(&v.scope))),
                 packs: b.packs(scope).await?,
-                base_packs,
             };
             let store: orbd_store::Store = std::sync::Arc::new(b.clone());
             orbd_store::put::put(&store, &t, disk.into(), o).await
@@ -224,33 +212,22 @@ impl State {
         o: GetOptions,
     ) -> anyhow::Result<GetReport> {
         let keys = self.keys(&v.scope);
-        let base = v.base.as_ref().map(|b| self.keys(&b.scope));
         let store: orbd_store::Store = std::sync::Arc::new(b.clone());
-        orbd_store::get::get(&store, v, &keys, base.as_ref(), to, o).await
+        orbd_store::get::get(&store, v, &keys, to, o).await
     }
 
-    /// Keeps the newest `keep` versions of each scope, and bases in use.
+    /// Keeps the newest `keep` versions of each scope.
     pub async fn gc(&self, b: &Bucket, keep: usize) -> anyhow::Result<GcReport> {
         let mut sum = GcReport::default();
         for scope in self.load().scopes.into_keys() {
             let live = async {
                 Ok(self.edit(|b| {
-                    let used: Vec<String> = b
-                        .scopes
-                        .values()
-                        .flat_map(|r| &r.versions)
-                        .filter_map(|v| v.base.as_ref().map(|b| b.id.clone()))
-                        .collect();
                     let r = b.scopes.get_mut(&scope).unwrap();
                     if r.putting {
                         return None;
                     }
                     let from = r.versions.len().saturating_sub(keep);
-                    let mut i = 0;
-                    r.versions.retain(|v| {
-                        i += 1;
-                        i > from || used.contains(&v.id)
-                    });
+                    r.versions.drain(..from);
                     Some((ScopeKeys::new(&scope, &r.key), r.versions.clone()))
                 }))
             };

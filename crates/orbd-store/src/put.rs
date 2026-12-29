@@ -2,7 +2,7 @@
 
 use crate::crypto::{ScopeKeys, TAG};
 use crate::disk::{Buf, Disk, is_zero};
-use crate::manifest::{Entry, Loc, Manifest, Pack, Page, Src, VersionRef};
+use crate::manifest::{Entry, Loc, Manifest, Pack, Page, VersionRef};
 use crate::{CHUNK, Cancel, Object, PACK, RateLimit, Store, blocking, crypto};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
@@ -57,11 +57,8 @@ pub struct Task {
     pub id: [u8; 16],
     /// The version whose chunks are used again, of the same scope.
     pub last: Option<VersionRef>,
-    /// A version of another scope, itself without a base, whose chunks may be referred to.
-    pub base: Option<(VersionRef, ScopeKeys)>,
-    /// Sizes of the packs there are, of the scope and of the base's.
+    /// Sizes of the packs there are.
     pub packs: HashMap<[u8; 16], u64>,
-    pub base_packs: HashMap<[u8; 16], u64>,
 }
 
 #[derive(Debug, Default)]
@@ -72,7 +69,6 @@ pub struct PutReport {
     pub read_bytes: u64,
     pub zero_chunks: u64,
     pub kept_chunks: u64,
-    pub base_chunks: u64,
     pub new_chunks: u64,
     pub new_bytes: u64,
     pub packs: usize,
@@ -87,46 +83,24 @@ pub struct PutReport {
     pub manifest_bytes: u64,
 }
 
-/// What a scan compares with.
+/// What a scan compares with: the last version's chunks.
 struct Known {
     keys: ScopeKeys,
-    /// The last version by chunk index.
-    last: HashMap<u32, Src>,
     own: HashMap<[u8; 32], Loc>,
-    base_keys: Option<ScopeKeys>,
-    /// Base chunk ids by position, and back. A position whose pack is gone has no id.
-    base: Vec<Option<[u8; 32]>>,
-    base_pos: HashMap<[u8; 32], u32>,
 }
 
 enum Found {
-    Kept(Src),
-    New { id: [u8; 32], body: Vec<u8> },
+    Kept([u8; 32], Loc),
+    New([u8; 32], Vec<u8>),
 }
 
 impl Known {
-    fn find(&self, index: u32, data: &[u8], level: i32) -> Result<Found> {
-        let base_at = |p: u32| self.base.get(p as usize).copied().flatten();
-        let base_id = || self.base_keys.as_ref().map(|k| k.chunk_id(data));
-        let mut tried_base = None;
-        let last = self.last.get(&index);
-        if let Some(Src::Base(p)) = last {
-            tried_base = base_id();
-            if tried_base.is_some() && base_at(*p) == tried_base {
-                return Ok(Found::Kept(Src::Base(*p)));
-            }
-        }
+    fn find(&self, data: &[u8], level: i32) -> Result<Found> {
         let id = self.keys.chunk_id(data);
-        if let Some(loc) = self.own.get(&id) {
-            return Ok(Found::Kept(Src::Own { id, loc: *loc }));
-        }
-        if let Some(b) = tried_base.or_else(base_id)
-            && let Some(p) = self.base_pos.get(&b)
-        {
-            return Ok(Found::Kept(Src::Base(*p)));
-        }
-        let body = pack_body(data, level)?;
-        Ok(Found::New { id, body })
+        Ok(match self.own.get(&id) {
+            Some(loc) => Found::Kept(id, *loc),
+            None => Found::New(id, pack_body(data, level)?),
+        })
     }
 }
 
@@ -170,37 +144,16 @@ pub async fn put(
             }
         },
     };
-    let (mut base, mut base_keys) = (None, None);
-    if let Some((v, k)) = &t.base {
-        ensure!(v.base.is_none(), "a base has no base");
-        match Manifest::load(store, k, v).await {
-            Ok(m) => (base, base_keys) = (Some(m), Some(k.clone())),
-            Err(e) => tracing::warn!(scope, error = format!("{e:#}"), "storing without the base"),
-        }
-    }
-    // A last version on another base is not built on either.
-    let last = last.filter(|m| {
-        m.base.is_none()
-            || t.base.as_ref().and_then(|(v, _)| v.id16().ok()) == m.base && base.is_some()
-    });
-
-    // Packs that are gone or cut short cannot be built on.
-    let present = |stored: &HashMap<[u8; 16], u64>, m: &Manifest| -> Vec<bool> {
-        let ok = |p: &Pack| stored.get(&p.id) == Some(&p.len);
-        m.packs.iter().map(ok).collect()
-    };
     let mut known = Known {
         keys: keys.clone(),
-        last: HashMap::new(),
         own: HashMap::new(),
-        base_keys,
-        base: Vec::new(),
-        base_pos: HashMap::new(),
     };
     let mut pages: HashMap<[u8; 32], Loc> = HashMap::new();
     let mut intact = true;
     if let Some(m) = &last {
-        let mut ok = present(&t.packs, m);
+        // Packs that are gone or cut short cannot be built on.
+        let there = |p: &Pack| t.packs.get(&p.id) == Some(&p.len);
+        let mut ok: Vec<bool> = m.packs.iter().map(there).collect();
         let mut live = vec![0u64; ok.len()];
         for w in crate::read::wants(m, |_| true) {
             live[w.loc.pack as usize] += w.loc.len as u64;
@@ -221,31 +174,8 @@ pub async fn put(
                 .filter(|p| ok[p.loc.pack as usize])
                 .map(|p| (p.id, p.loc)),
         );
-        for e in &m.entries {
-            match e.src {
-                Src::Own { id, loc } if ok[loc.pack as usize] => {
-                    known.own.insert(id, loc);
-                    known.last.insert(e.index, e.src);
-                }
-                Src::Own { .. } => {}
-                Src::Base(_) => {
-                    known.last.insert(e.index, e.src);
-                }
-            }
-        }
-    }
-    if let Some(m) = &base {
-        let ok = present(&t.base_packs, m);
-        for (i, e) in m.entries.iter().enumerate() {
-            let id = match e.src {
-                Src::Own { id, loc } if ok[loc.pack as usize] => Some(id),
-                _ => None,
-            };
-            known.base.push(id);
-            if let Some(id) = id {
-                known.base_pos.entry(id).or_insert(i as u32);
-            }
-        }
+        let own = m.entries.iter().filter(|e| ok[e.loc.pack as usize]);
+        known.own.extend(own.map(|e| (e.id, e.loc)));
     }
 
     let disk = {
@@ -295,7 +225,7 @@ pub async fn put(
                                 zeros.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
-                            let f = known.find(*i, data, level)?;
+                            let f = known.find(data, level)?;
                             if tx.blocking_send((*i, f)).is_err() {
                                 bail!("the upload stopped");
                             }
@@ -323,29 +253,22 @@ pub async fn put(
     let mut kept_packs: HashMap<u32, u32> = HashMap::new();
     let uploaded = async {
         while let Some((index, f)) = rx.recv().await {
-            let src = match f {
-                Found::Kept(Src::Base(p)) => {
-                    rep.base_chunks += 1;
-                    Src::Base(p)
-                }
-                Found::Kept(Src::Own { id, mut loc }) => {
+            let (id, loc) = match f {
+                Found::Kept(id, mut loc) => {
                     rep.kept_chunks += 1;
                     let old = &last.as_ref().expect("a last version").packs;
                     loc.pack = *kept_packs
                         .entry(loc.pack)
                         .or_insert_with(|| packer.keep(old[loc.pack as usize].clone()));
-                    Src::Own { id, loc }
+                    (id, loc)
                 }
-                Found::New { id, body } => {
+                Found::New(id, body) => {
                     rep.new_chunks += 1;
                     rep.new_bytes += disk.chunk_len(index) as u64;
-                    Src::Own {
-                        id,
-                        loc: packer.add(id, body).await?,
-                    }
+                    (id, packer.add(id, body).await?)
                 }
             };
-            entries.push(Entry { index, src });
+            entries.push(Entry { index, id, loc });
         }
         anyhow::Ok(())
     }
@@ -364,10 +287,6 @@ pub async fn put(
     entries.sort_unstable_by_key(|e| e.index);
     let mut m = Manifest {
         disk_size: disk.size,
-        base: match (&base, &t.base) {
-            (Some(_), Some((v, _))) => Some(v.id16()?),
-            _ => None,
-        },
         packs: packer.packs.clone(),
         entries,
         pages: Vec::new(),
@@ -417,10 +336,6 @@ pub async fn put(
         bytes: obj.len() as u64,
         disk_size: disk.size,
         created_ms: crate::now_ms(),
-        base: match (&base, &t.base) {
-            (Some(_), Some((v, _))) => Some(Box::new(v.clone())),
-            _ => None,
-        },
     };
     rep.manifest_bytes = v.bytes;
     store.put(&v.object()?, obj).await?;
@@ -431,20 +346,13 @@ pub async fn put(
 
 /// The same content in the same places (packs may be listed in another order).
 fn same(a: &Manifest, b: &Manifest) -> bool {
-    let at = |m: &Manifest, s: &Src| match s {
-        Src::Own { id, loc } => Some((*id, m.packs[loc.pack as usize].id, loc.slot)),
-        Src::Base(_) => None,
-    };
+    let at = |m: &Manifest, e: &Entry| (e.index, e.id, m.packs[e.loc.pack as usize].id, e.loc.slot);
     a.disk_size == b.disk_size
-        && a.base == b.base
         && a.entries.len() == b.entries.len()
-        && a.entries.iter().zip(&b.entries).all(|(x, y)| {
-            x.index == y.index
-                && match (&x.src, &y.src) {
-                    (Src::Base(p), Src::Base(q)) => p == q,
-                    (x, y) => at(a, x).is_some() && at(a, x) == at(b, y),
-                }
-        })
+        && a.entries
+            .iter()
+            .zip(&b.entries)
+            .all(|(x, y)| at(a, x) == at(b, y))
 }
 
 struct Open {

@@ -673,10 +673,14 @@ fn main() -> anyhow::Result<()> {
         Command::Coordinator(args) => {
             orbd::telemetry::init_logging(cli.log_json);
             let config = orbd::config::coordinator::CoordinatorConfig::load(&args.config)?;
-            rt.block_on(async {
+            let ran = rt.block_on(async {
                 let shutdown = shutdown_on_signal();
                 orbd::coordinator::run(config, shutdown).await
-            })
+            });
+            // For what still runs on threads. One that waits for the shared store's disk may
+            // never end.
+            rt.shutdown_timeout(std::time::Duration::from_secs(10));
+            ran
         }
         Command::Agent {
             manage: None,

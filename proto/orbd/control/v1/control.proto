@@ -395,7 +395,7 @@ service AgentControl {
   rpc FetchOrb(FetchOrbRequest) returns (stream OrbPart);
 
   // The shared store (`store` in the coordinator's configuration; crate orbd-store): a
-  // cache of project snapshots and prepared images, which agents reach only through these
+  // cache of project snapshots, which agents reach only through these
   // calls. StoreBegin says whether the calling agent may store or fetch one thing, by what
   // the coordinator itself knows; the other calls take the token of what it granted. An
   // agent calls none of them unless Welcome said that there is a store.
@@ -411,14 +411,11 @@ service AgentControl {
 }
 
 message StoreBeginRequest {
-  oneof what {
-    string snapshot = 1;  // a project snapshot's key
-    string image = 2;     // a prepared image's key
-  }
+  string snapshot = 1;  // the project snapshot's key
   // Store it; otherwise fetch it.
-  bool put = 3;
+  bool put = 2;
   // With `put`: the agent's own description, given back to who fetches it.
-  string meta = 4;
+  string meta = 3;
 }
 
 message StoreBeginReply {
@@ -450,21 +447,15 @@ message StoreTask {
   // To fetch: the version. To store: the last one of the scope, if there is one. As JSON
   // (orbd_store::manifest::VersionRef).
   string version = 4;
-  // The version of another scope that `version`, or the new one, refers to, and its key.
-  string base = 5;
-  bytes base_key = 6;
-  string meta = 7;
-  // To store: number of the new version, and the packs of `version` and `base` that are
-  // still whole.
-  uint64 seq = 8;
-  repeated StorePack packs = 9;
+  string meta = 5;
+  // To store: number of the new version, and the packs of `version` that are still whole.
+  uint64 seq = 6;
+  repeated StorePack packs = 7;
   // How long the task lasts without being used.
-  uint32 lease_secs = 10;
-  // To fetch: key of the image that `base` is; an agent that has it copies from it.
-  string base_image = 11;
+  uint32 lease_secs = 8;
   // To store: the new version's id (hex), and the largest disk that is taken.
-  string id = 12;
-  uint64 max_disk_bytes = 13;
+  string id = 9;
+  uint64 max_disk_bytes = 10;
 }
 
 message StorePack {
@@ -835,13 +826,8 @@ message Welcome {
   uint64 controller_epoch = 2;
   uint32 protocol_version = 3;
   uint64 heartbeat_interval_ms = 4;
-  // Set if there is a shared store.
-  SharedStore shared_store = 5;
-}
-
-message SharedStore {
-  // The agent's prepared images are for the others too (`store.images_from`).
-  bool put_images = 1;
+  // There is a shared store.
+  bool shared_store = 5;
 }
 
 message CommandDelivery {
@@ -972,11 +958,15 @@ message SharedStoreState {
   uint64 used_bytes = 3;
   uint64 max_bytes = 4;
   uint32 snapshots = 5;
-  uint32 images = 6;
+  // Why nothing is stored now though it can be read; empty if it is.
+  string cannot_store = 6;
   // When it was last cleaned up and counted, and something last stored; 0: not since the
   // coordinator started.
   uint64 last_gc_unix_ms = 7;
   uint64 last_stored_unix_ms = 8;
+  // Fetches that ended since the coordinator started: with the snapshot, and without it.
+  uint64 fetched = 9;
+  uint64 given_up = 10;
 }
 
 message TakeOverRequest {}

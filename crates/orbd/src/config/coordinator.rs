@@ -101,7 +101,7 @@ pub struct CoordinatorConfig {
     pub boat: Option<BoatConfig>,
     /// Commands that start and stop the agents' hosts.
     pub wake: Option<WakeConfig>,
-    /// A cache of project snapshots and prepared images that all agents share.
+    /// A cache of project snapshots that all agents share.
     pub store: Option<StoreConfig>,
     /// v1: each offering is one runtime and size. v2: generated from `orb_types`.
     #[serde(default)]
@@ -266,11 +266,6 @@ pub struct StoreConfig {
     /// Once it holds this much, the snapshots go that were not fetched for longest.
     #[serde(default = "default_store_max_gib")]
     pub max_gib: u64,
-    /// Agents whose prepared images the others use instead of preparing their own. All
-    /// new orbs then run what these agents prepared, so list only agents you would trust
-    /// with every orb. Default none.
-    #[serde(default)]
-    pub images_from: Vec<String>,
 }
 
 impl StoreConfig {
@@ -874,9 +869,9 @@ mod tests {
             Ok::<_, ()>(c.store.unwrap())
         };
         let s = load("url: /mnt/store").unwrap();
-        assert_eq!((s.max_gib, s.images_from.len()), (500, 0));
+        assert_eq!(s.max_gib, 500);
         assert_eq!(s.key_file(Path::new("/s/c")), Path::new("/s/c/store.key"));
-        load("url: 's3://bucket', key_file: /k, max_gib: 5, images_from: [a]").unwrap();
+        load("url: 's3://bucket', key_file: /k, max_gib: 5").unwrap();
         for bad in [
             "url: relative",
             "url: 's3://'",

@@ -5,7 +5,7 @@
 
 use crate::folder::{Folder, Put};
 use crate::{Damage, Object, Objects};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -34,6 +34,13 @@ impl Default for Threads {
     }
 }
 
+impl Threads {
+    /// How many more may wait.
+    pub fn free(&self) -> usize {
+        self.0.available_permits()
+    }
+}
+
 #[derive(Clone)]
 pub struct Bucket {
     at: At,
@@ -51,6 +58,11 @@ enum At {
 #[derive(Debug, thiserror::Error)]
 #[error("the store does not answer")]
 pub struct NoAnswer;
+
+/// Objects never change.
+#[derive(Debug, thiserror::Error)]
+#[error("it exists with other content")]
+pub struct OtherContent;
 
 /// An object as listed.
 #[derive(Clone, Debug)]
@@ -136,7 +148,11 @@ impl Bucket {
                     ensure!(r.meta.size <= max, "{name} has {} bytes", r.meta.size);
                     Ok(Some(r.bytes().await?))
                 };
-                within(self.answer, read).await
+                let read = within(self.answer, read).await;
+                read.map_err(|e| match unset() {
+                    Some(names) => e.context(format!("{names} not set")),
+                    None => e,
+                })
             }
         }
     }
@@ -273,7 +289,7 @@ impl Bucket {
                 return match put.with_context(|| format!("storing {o}"))? {
                     Put::New => Ok(true),
                     Put::Same => Ok(false),
-                    Put::Other => bail!("{o} exists with other content"),
+                    Put::Other => Err(OtherContent).with_context(|| format!("storing {o}")),
                 };
             }
             At::Remote(s) => s,
@@ -286,7 +302,7 @@ impl Bucket {
                 Err(object_store::Error::AlreadyExists { .. }) => {
                     let there = s.get(&path(o)).await?;
                     let same = there.meta.size == data.len() as u64 && there.bytes().await? == data;
-                    ensure!(same, "{o} exists with other content");
+                    ensure!(same, OtherContent);
                     Ok(false)
                 }
                 Err(e) => Err(e.into()),
@@ -296,6 +312,15 @@ impl Bucket {
             .await
             .with_context(|| format!("storing {o}"))
     }
+}
+
+/// Those of a bucket's usual credentials that are missing. Not an error by itself: a machine
+/// may have a role instead.
+fn unset() -> Option<String> {
+    let names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
+    let unset = names.into_iter().filter(|n| std::env::var_os(n).is_none());
+    let unset = unset.collect::<Vec<_>>().join(" and ");
+    (!unset.is_empty()).then_some(unset)
 }
 
 fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>> {

@@ -663,9 +663,7 @@ pub async fn run(
                 crate::runtime::vm::images::StaticImages(i.static_images.clone()),
             ),
             Some(i) => {
-                let cache =
-                    Some(Arc::new(shared_store.clone()) as Arc<dyn crate::image::ImageCache>);
-                let store = crate::image::ImageStore::open_with(i, &config.agent.state_dir, cache)
+                let store = crate::image::ImageStore::open(i, &config.agent.state_dir)
                     .map_err(|e| anyhow::anyhow!("image store: {e}"))?;
                 store.check_sandbox().await.map_err(anyhow::Error::msg)?;
                 image_store = Some(store.clone());

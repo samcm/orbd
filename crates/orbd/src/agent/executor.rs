@@ -628,6 +628,27 @@ fn release(sh: &Shared, orb: OrbId) {
         .retain(|(_, _, o)| *o != orb);
 }
 
+/// Runs `work`, before which `orb` was admitted: until it starts, the host does not show the
+/// memory it will take.
+async fn still_admitted(
+    recent: &std::sync::Mutex<Vec<(Instant, u64, OrbId)>>,
+    orb: OrbId,
+    every: Duration,
+    work: impl Future<Output = ()>,
+) {
+    let mut work = std::pin::pin!(work);
+    loop {
+        let done = tokio::time::timeout(every, &mut work).await;
+        let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
+        for a in r.iter_mut().filter(|a| a.2 == orb) {
+            a.0 = Instant::now();
+        }
+        if done.is_ok() {
+            return;
+        }
+    }
+}
+
 /// Commits the terminal receipt, then announces it.
 async fn finalize(
     sh: &Arc<Shared>,
@@ -1011,21 +1032,13 @@ impl Run {
             &self.ctx,
             |line| self.log(line),
         );
-        let mut fetch = std::pin::pin!(fetch);
-        // Until it starts, the host does not show the memory it will take.
-        loop {
-            let done = tokio::time::timeout(RECENT_ADMIT / 4, &mut fetch).await;
-            {
-                let r = self.sh.recent_admits.lock();
-                let mut r = r.unwrap_or_else(|e| e.into_inner());
-                for a in r.iter_mut().filter(|a| a.2 == self.orb().id) {
-                    a.0 = Instant::now();
-                }
-            }
-            if done.is_ok() {
-                return;
-            }
-        }
+        still_admitted(
+            &self.sh.recent_admits,
+            self.orb().id,
+            RECENT_ADMIT / 4,
+            fetch,
+        )
+        .await;
     }
 
     /// Whether this pause may hold the orb's sleep in RAM: holds are on, the agent is
@@ -1533,5 +1546,24 @@ impl Run {
         let mut f = Finished::ok(ActionResult::Deleted, ProcessDisposition::NotApplicable);
         f.observed = Some(OrbState::known(StableOrbState::Deleted));
         Ok(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An orb that waits for its snapshot longer than an admission counts is still counted.
+    #[tokio::test]
+    async fn an_orb_that_waits_keeps_its_place() {
+        let (orb, other) = (OrbId(uuid::Uuid::now_v7()), OrbId(uuid::Uuid::now_v7()));
+        let start = Instant::now();
+        let recent = std::sync::Mutex::new(vec![(start, 1, orb), (start, 1, other)]);
+        let seen = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let at: Vec<_> = recent.lock().unwrap().iter().map(|a| a.0).collect();
+            assert!(at[0] > start && at[1] == start);
+        };
+        still_admitted(&recent, orb, Duration::from_millis(20), seen).await;
     }
 }

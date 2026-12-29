@@ -1,8 +1,8 @@
-//! The shared store (`store:`): project snapshots and prepared images that one agent
-//! stores and others fetch. The data is in a folder or bucket only the coordinator can
-//! reach, in the format of the crate `orbd-store`; agents send and receive sealed objects
-//! through the `Store*` calls. Which versions there are, their keys (sealed with a master
-//! key from a file) and running tasks are in the coordinator's database.
+//! The shared store (`store:`): project snapshots that one agent stores and others fetch.
+//! The data is in a folder or bucket only the coordinator can reach, in the format of the
+//! crate `orbd-store`; agents send and receive sealed objects through the `Store*` calls.
+//! Which versions there are, their keys (sealed with a master key from a file) and running
+//! tasks are in the coordinator's database.
 //!
 //! It is a cache. Whatever is wrong with it, agents are told that something is not there,
 //! and orbs start and pause as they do without it.
@@ -11,8 +11,7 @@
 //!
 //! * store a project snapshot: the agent whose pause of an orb published it, for
 //!   [`OFFERED_MS`] after that pause;
-//! * fetch one: an agent that has an orb which was placed to start from it;
-//! * store an image: the agents in `store.images_from`; fetch one: every agent.
+//! * fetch one: an agent that has an orb which was placed to start from it.
 //!
 //! A granted task names the objects the agent may read, the scope it may add objects to,
 //! and the number and id of the version it may add. Objects are never replaced, and what
@@ -21,12 +20,12 @@
 //!
 //! What can go wrong with a version costs that version: it is forgotten, and stored again
 //! by who has it. The store as a whole is left alone for a while only if it does not
-//! answer, is not the one that was opened, or fails again and again.
+//! answer, is not the one that was opened, or fails again and again. If only writing to it
+//! fails, only storing stops.
 //!
 //! Crash points: `store::after_note`, `::before_commit`, `::after_commit`.
 //! `store::get_ms=return(<ms>)` slows every read down; `store::down_ms` is [`DOWN`].
 
-use super::Inner;
 use crate::config::coordinator::StoreConfig;
 use crate::coordinator::db::Db;
 use crate::model::{
@@ -37,11 +36,11 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use orbd_proto::control::v1 as pb;
-use orbd_store::bucket::{ANSWER, Bucket, NoAnswer, Threads};
+use orbd_store::bucket::{ANSWER, Bucket, NoAnswer, OtherContent, Threads};
 use orbd_store::crypto::{self, Key, ScopeKeys};
 use orbd_store::gc::GcReport;
 use orbd_store::manifest::{Manifest, VersionRef};
-use orbd_store::{MAX_OBJECT, Object, Objects, Store, is_damage};
+use orbd_store::{MAX_OBJECT, MIN_PACK, Object, Objects, Store, is_damage};
 use pb::store_refusal::Reason;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -81,8 +80,12 @@ const PUTS: usize = 6;
 const GETS: usize = 24;
 const AGENT_PUTS: usize = 3;
 const AGENT_GETS: usize = 8;
+/// Tasks granted to one agent at a time: each reads a manifest.
+const AGENT_BEGINS: usize = 2;
 /// Fetches one agent may have open. Beyond, its oldest ends.
 const AGENT_FETCHES: usize = 16;
+/// Objects one task may store; the largest disk needs 16,500.
+const TASK_OBJECTS: usize = 20_000;
 const PART: usize = 1 << 20;
 const MAX_META: usize = 16 << 10;
 /// Larger disks are not stored (bounds the memory a manifest takes).
@@ -94,28 +97,13 @@ const MAX_NOTE: u64 = 4 << 10;
 /// `used` before anything was counted.
 const UNCOUNTED: u64 = u64::MAX;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
-    Snapshot,
-    Image,
-}
-impl Kind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Snapshot => "snapshot",
-            Self::Image => "image",
-        }
-    }
-}
-
 /// What an agent was allowed to do.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Task {
     token: String,
     agent: String,
     put: bool,
-    kind: Kind,
+    /// The project snapshot's.
     key: String,
     arch: Arch,
     scope: String,
@@ -124,9 +112,6 @@ struct Task {
     id: String,
     /// To fetch, or the one the new one is stored relative to.
     version: Option<VersionRef>,
-    base: Option<VersionRef>,
-    /// Key of the image that `base` is.
-    base_image: String,
     meta: String,
     created_ms: i64,
     /// When what is stored was made (`used_ms` until somebody fetches it), and how large
@@ -137,15 +122,30 @@ struct Task {
 
 struct Lease {
     task: Task,
-    /// Names of the objects of `version` and `base`.
-    readable: HashSet<String>,
+    /// The packs of `version`, which it may read too.
+    readable: HashSet<[u8; 16]>,
     expires_ms: AtomicI64,
-    /// What it stored.
-    bytes: AtomicU64,
+    stored: Mutex<Stored>,
+}
+impl Lease {
+    fn may_read(&self, o: &Object) -> bool {
+        self.task.version.as_ref().is_some_and(|v| match o {
+            Object::Pack { scope, id } => *scope == v.scope && self.readable.contains(id),
+            Object::Manifest { .. } => v.object().is_ok_and(|m| m == *o),
+        })
+    }
+}
+
+/// What a task stored, each object once.
+#[derive(Default)]
+struct Stored {
+    objects: HashSet<Object>,
+    bytes: u64,
 }
 
 /// What one agent has in memory here.
 struct Slots {
+    begins: Arc<Semaphore>,
     puts: Arc<Semaphore>,
     gets: Arc<Semaphore>,
 }
@@ -162,7 +162,11 @@ pub(super) struct SharedStore {
     open: Mutex<Option<Arc<Open>>>,
     /// Why it is not used now, or not yet.
     problem: Mutex<Option<String>>,
-    failures: AtomicU32,
+    /// Why nothing is stored now, though what is there can be fetched.
+    cannot_store: Mutex<Option<String>>,
+    /// In a row.
+    failed_reads: AtomicU32,
+    failed_writes: AtomicU32,
     /// Bytes in the store: as gc last counted, and what was stored since.
     used: AtomicU64,
     /// Bytes stored since the start.
@@ -175,12 +179,16 @@ pub(super) struct SharedStore {
     evicted_ms: AtomicI64,
     last_gc_ms: AtomicI64,
     last_stored_ms: AtomicI64,
+    /// Fetches that ended since the start, with the snapshot or without it.
+    fetched: AtomicU64,
+    given_up: AtomicU64,
     leases: Mutex<HashMap<String, Arc<Lease>>>,
     puts: Arc<Semaphore>,
     gets: Arc<Semaphore>,
     slots: Mutex<HashMap<String, Arc<Slots>>>,
-    /// When each scope was last checked for damage. One check runs at a time.
-    checked: tokio::sync::Mutex<HashMap<String, i64>>,
+    /// When each scope was last to be checked for damage. One check runs at a time.
+    checked: Mutex<HashMap<String, i64>>,
+    checking: tokio::sync::Mutex<()>,
 }
 
 struct Open {
@@ -237,8 +245,8 @@ fn js<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("serializable")
 }
 
-fn count(task: &'static str, kind: Kind, result: &'static str) {
-    metrics::counter!("orbd_shared_store_tasks_total", "task" => task, "kind" => kind.as_str(), "result" => result)
+fn count(task: &'static str, result: &'static str) {
+    metrics::counter!("orbd_shared_store_tasks_total", "task" => task, "result" => result)
         .increment(1);
 }
 
@@ -259,12 +267,6 @@ impl Open {
             "{NOTE} is gone or another"
         );
         Ok(())
-    }
-
-    /// The same, and it takes what is written to it.
-    async fn probe(&self) -> Result<()> {
-        self.check().await?;
-        self.bucket.write_note(PROBE, Bytes::from("1")).await
     }
 }
 
@@ -325,7 +327,9 @@ impl SharedStore {
             db,
             open: Mutex::default(),
             problem: Mutex::new(Some("it is being opened".into())),
-            failures: 0.into(),
+            cannot_store: Mutex::default(),
+            failed_reads: 0.into(),
+            failed_writes: 0.into(),
             used: UNCOUNTED.into(),
             added: 0.into(),
             limit: max.into(),
@@ -333,31 +337,40 @@ impl SharedStore {
             evicted_ms: 0.into(),
             last_gc_ms: 0.into(),
             last_stored_ms: 0.into(),
+            fetched: 0.into(),
+            given_up: 0.into(),
             leases: Mutex::default(),
             puts: Arc::new(Semaphore::new(PUTS)),
             gets: Arc::new(Semaphore::new(GETS)),
             slots: Mutex::default(),
-            checked: tokio::sync::Mutex::default(),
+            checked: Mutex::default(),
+            checking: tokio::sync::Mutex::default(),
         }
     }
 
     /// Opens the store, or tries it again after trouble.
     async fn revive(&self) {
-        if self.ready().is_some() {
+        if let Some(open) = self.ready() {
+            if lock(&self.cannot_store).is_some() {
+                self.try_writing(&open).await;
+            }
             return;
         }
         let known = lock(&self.open).clone();
-        let try_it = async || match known {
-            Some(open) => open.probe().await,
-            None => self.open().await?.probe().await,
+        let try_it = async || {
+            let open = match known {
+                Some(open) => open,
+                None => self.open().await?,
+            };
+            open.check().await?;
+            anyhow::Ok(open)
         };
-        let tried = try_it().await;
-        match tried {
-            Ok(()) => {
+        match try_it().await {
+            Ok(open) => {
+                self.try_writing(&open).await;
                 tracing::info!(url = %self.cfg.url, "shared store ready");
-                self.failures.store(0, Ordering::Relaxed);
+                self.failed_reads.store(0, Ordering::Relaxed);
                 *lock(&self.problem) = None;
-                metrics::gauge!("orbd_shared_store_up").set(1.0);
             }
             Err(e) => {
                 // Next time from the start: its disk may be mounted anew.
@@ -367,6 +380,33 @@ impl SharedStore {
                 *lock(&self.problem) = Some(e);
             }
         }
+        self.tell_up();
+    }
+
+    /// Finds out whether anything can be stored.
+    async fn try_writing(&self, open: &Open) {
+        match open.bucket.write_note(PROBE, Bytes::from("1")).await {
+            Ok(()) => {
+                self.failed_writes.store(0, Ordering::Relaxed);
+                *lock(&self.cannot_store) = None;
+            }
+            Err(e) => self.stop_storing(&e),
+        }
+        self.tell_up();
+    }
+
+    fn stop_storing(&self, e: &anyhow::Error) {
+        let before = lock(&self.cannot_store).replace(format!("{e:#}"));
+        if before.is_none() {
+            tracing::warn!(error = %format!("{e:#}"), "cannot write to the shared store; it is only read");
+            metrics::counter!("orbd_shared_store_errors_total").increment(1);
+            self.tell_up();
+        }
+    }
+
+    fn tell_up(&self) {
+        let up = lock(&self.problem).is_none() && lock(&self.cannot_store).is_none();
+        metrics::gauge!("orbd_shared_store_up").set(if up { 1.0 } else { 0.0 });
     }
 
     /// Opens the store if it is the one the database knows, or a new one. Anything else
@@ -468,7 +508,7 @@ impl SharedStore {
         if before.is_none() {
             tracing::warn!(error = %format!("{e:#}"), "the shared store has trouble; orbs run without it");
             metrics::counter!("orbd_shared_store_errors_total").increment(1);
-            metrics::gauge!("orbd_shared_store_up").set(0.0);
+            self.tell_up();
         }
     }
 
@@ -481,10 +521,16 @@ impl SharedStore {
                 return Status::unavailable("the shared store is not working");
             }
             if write || e.is::<NoAnswer>() {
-                if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= FAILURES {
-                    self.trouble(&e);
-                } else {
+                let n = match write {
+                    true => &self.failed_writes,
+                    false => &self.failed_reads,
+                };
+                if n.fetch_add(1, Ordering::Relaxed) + 1 < FAILURES {
                     tracing::warn!(error = %format!("{e:#}"), "the shared store failed once");
+                } else if write {
+                    self.stop_storing(&e);
+                } else {
+                    self.trouble(&e);
                 }
                 return Status::unavailable("the shared store is not working");
             }
@@ -495,12 +541,7 @@ impl SharedStore {
 
     /// For `orbd status`.
     pub async fn state(&self) -> Result<pb::SharedStoreState> {
-        let count = |c: &mut Connection| {
-            let q = "SELECT count(*) FILTER (WHERE kind = 'snapshot'),
-                            count(*) FILTER (WHERE kind = 'image') FROM shared_versions";
-            Ok(c.query_row(q, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
-        };
-        let (snapshots, images) = self.db.call(count).await?;
+        let snapshots = self.db.call(|c| snapshots(c)).await?;
         let used = self.used.load(Ordering::Relaxed);
         Ok(pb::SharedStoreState {
             url: self.cfg.url.clone(),
@@ -508,14 +549,12 @@ impl SharedStore {
             used_bytes: if used == UNCOUNTED { 0 } else { used },
             max_bytes: self.limit.load(Ordering::Relaxed),
             snapshots,
-            images,
+            cannot_store: lock(&self.cannot_store).clone().unwrap_or_default(),
+            fetched: self.fetched.load(Ordering::Relaxed),
+            given_up: self.given_up.load(Ordering::Relaxed),
             last_gc_unix_ms: self.last_gc_ms.load(Ordering::Relaxed) as u64,
             last_stored_unix_ms: self.last_stored_ms.load(Ordering::Relaxed) as u64,
         })
-    }
-
-    pub fn takes_images_of(&self, agent: &str) -> bool {
-        self.cfg.images_from.iter().any(|a| a == agent)
     }
 
     /// The architecture of the project snapshot `key`, if the store has it.
@@ -523,7 +562,7 @@ impl SharedStore {
         self.ready()?;
         let key = key.to_owned();
         let found = self.db.call(move |c| {
-            let q = "SELECT arch FROM shared_versions WHERE kind = 'snapshot' AND key = ?1";
+            let q = "SELECT arch FROM shared_versions WHERE key = ?1";
             let a: Option<String> = c.query_row(q, [key], |r| r.get(0)).optional()?;
             Ok(a.map(|a| de::<Arch>(&a)).transpose()?)
         });
@@ -533,42 +572,33 @@ impl SharedStore {
         })
     }
 
-    /// `at`, `arch`: of the agent, as the coordinator knows them.
+    /// `at`: where the agent is, as the coordinator knows it.
     pub async fn begin(
         self: &Arc<Self>,
         agent: &str,
         at: &Location,
-        arch: Option<Arch>,
         r: pb::StoreBeginRequest,
     ) -> Result<pb::StoreBeginReply, Status> {
-        use pb::store_begin_request::What;
-        let (kind, key) = match r.what {
-            Some(What::Snapshot(k)) => (Kind::Snapshot, k),
-            Some(What::Image(k)) => (Kind::Image, k),
-            None => return Err(Status::invalid_argument("nothing named")),
-        };
-        if key.len() > 128 || r.meta.len() > MAX_META {
+        if r.snapshot.len() > 128 || r.meta.len() > MAX_META {
             return Err(Status::invalid_argument("too long"));
         }
+        let _one = slot(&self.slots(agent).begins).await;
         let what = if r.put { "put" } else { "get" };
         let ask = Ask {
             agent: agent.to_owned(),
             at: js(at),
-            agent_arch: arch,
             put: r.put,
-            kind,
-            key,
+            key: r.snapshot,
             meta: r.meta,
-            images_from: self.cfg.images_from.clone(),
             made_after: 0,
         };
         let reply = match self.grant(ask).await {
             Ok(Ok(task)) => {
-                count(what, kind, "granted");
+                count(what, "granted");
                 pb::store_begin_reply::Reply::Granted(task)
             }
             Ok(Err(why)) => {
-                count(what, kind, label(why));
+                count(what, label(why));
                 let reason = why as i32;
                 pb::store_begin_reply::Reply::Refused(pb::StoreRefusal { reason })
             }
@@ -583,6 +613,9 @@ impl SharedStore {
         };
         let mut ask = ask;
         if ask.put {
+            if lock(&self.cannot_store).is_some() {
+                return Ok(Err(Reason::Unavailable));
+            }
             // Not a day of uploads to a store that was emptied or replaced.
             let room = async {
                 open.check().await?;
@@ -642,27 +675,16 @@ impl SharedStore {
     ) -> Result<pb::StoreTask> {
         let (readable, packs) = self.contents(open, &mut task).await?;
         let (key, _) = open.keys(&task.scope, &self.sealed_key(&task.scope).await?)?;
-        let base_key = match &task.base {
-            Some(b) => open
-                .keys(&b.scope, &self.sealed_key(&b.scope).await?)?
-                .0
-                .to_vec(),
-            None => Vec::new(),
-        };
-        let json = |v: &Option<VersionRef>| v.as_ref().map(js).unwrap_or_default();
         let reply = pb::StoreTask {
             token: task.token.clone(),
             scope: task.scope.clone(),
             key: key.to_vec(),
-            version: json(&task.version),
-            base: json(&task.base),
-            base_key,
+            version: task.version.as_ref().map(js).unwrap_or_default(),
             meta: task.meta.clone(),
             seq: task.seq as u64,
             id: task.id.clone(),
             max_disk_bytes: task.max_disk,
-            base_image: task.base_image.clone(),
-            packs: if task.put { packs } else { Vec::new() },
+            packs,
             lease_secs: (LEASE_MS / 1000) as u32,
         };
         self.keep(task, readable, expires_ms);
@@ -670,10 +692,10 @@ impl SharedStore {
     }
 
     /// `expires_ms`: not later than the database has it, which gc goes by.
-    fn keep(&self, task: Task, readable: HashSet<String>, expires_ms: i64) -> Arc<Lease> {
+    fn keep(&self, task: Task, readable: HashSet<[u8; 16]>, expires_ms: i64) -> Arc<Lease> {
         let lease = Arc::new(Lease {
             expires_ms: expires_ms.into(),
-            bytes: 0.into(),
+            stored: Mutex::default(),
             readable,
             task,
         });
@@ -681,55 +703,36 @@ impl SharedStore {
         lease
     }
 
-    /// The objects a task may read, and the whole packs among them. To store, a last
-    /// version or base that cannot be read is done without.
+    /// The packs a task may read and, to store, which of them are whole. A last version that
+    /// cannot be read is then done without.
     async fn contents(
         &self,
         open: &Open,
         task: &mut Task,
-    ) -> Result<(HashSet<String>, Vec<pb::StorePack>)> {
-        let (mut names, mut packs) = (HashSet::new(), Vec::new());
-        let mut kept = [None, None];
-        for (i, v) in [task.version.take(), task.base.take()]
-            .into_iter()
-            .enumerate()
-        {
-            let Some(v) = v else { continue };
-            let (_, keys) = open.keys(&v.scope, &self.sealed_key(&v.scope).await?)?;
-            let m = match Manifest::root(&open.store, &keys, &v).await {
-                Ok(m) => m,
-                Err(e) if task.put && (is_damage(&e) || open.check().await.is_ok()) => {
-                    tracing::warn!(error = %format!("{e:#}"), "storing without an earlier version");
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            names.insert(v.object()?.to_string());
-            let there = match task.put {
-                true => open.bucket.packs(&v.scope).await?,
-                false => HashMap::new(),
-            };
-            for p in m.packs {
-                let (scope, id) = (v.scope.clone(), p.id);
-                names.insert(Object::Pack { scope, id }.to_string());
-                if there.get(&p.id) == Some(&p.len) {
-                    packs.push(pb::StorePack {
-                        id: p.id.to_vec(),
-                        bytes: p.len,
-                    });
-                }
+    ) -> Result<(HashSet<[u8; 16]>, Vec<pb::StorePack>)> {
+        let Some(v) = &task.version else {
+            return Ok(Default::default());
+        };
+        let (_, keys) = open.keys(&v.scope, &self.sealed_key(&v.scope).await?)?;
+        let m = match Manifest::root(&open.store, &keys, v).await {
+            Ok(m) => m,
+            Err(e) if task.put && (is_damage(&e) || open.check().await.is_ok()) => {
+                tracing::warn!(error = %format!("{e:#}"), "storing without the last version");
+                task.version = None;
+                return Ok(Default::default());
             }
-            kept[i] = Some(v);
-        }
-        [task.version, task.base] = kept;
-        // Chunks of a last version may be in its base: not used without it.
-        if task.put
-            && task.base.is_none()
-            && task.version.as_ref().is_some_and(|v| v.base.is_some())
-        {
-            task.version = None;
-        }
-        Ok((names, packs))
+            Err(e) => return Err(e),
+        };
+        let there = match task.put {
+            true => open.bucket.packs(&v.scope).await?,
+            false => HashMap::new(),
+        };
+        let whole = m.packs.iter().filter(|p| there.get(&p.id) == Some(&p.len));
+        let whole = whole.map(|p| pb::StorePack {
+            id: p.id.to_vec(),
+            bytes: p.len,
+        });
+        Ok((m.packs.iter().map(|p| p.id).collect(), whole.collect()))
     }
 
     async fn sealed_key(&self, scope: &str) -> Result<Vec<u8>> {
@@ -820,6 +823,7 @@ impl SharedStore {
     fn slots(&self, agent: &str) -> Arc<Slots> {
         let new = || {
             Arc::new(Slots {
+                begins: Arc::new(Semaphore::new(AGENT_BEGINS)),
                 puts: Arc::new(Semaphore::new(AGENT_PUTS)),
                 gets: Arc::new(Semaphore::new(AGENT_GETS)),
             })
@@ -847,11 +851,11 @@ impl SharedStore {
     }
 
     pub async fn put(
-        &self,
+        self: &Arc<Self>,
         agent: &str,
         mut from: impl futures::Stream<Item = Result<pb::StorePart, Status>> + Unpin,
     ) -> Result<(), Status> {
-        let _mine = slot(&self.slots(agent).puts).await;
+        let mine = slot(&self.slots(agent).puts).await;
         let slow = |_| Status::deadline_exceeded("the object took too long to arrive");
         // Per object, not per part: an agent that dawdles holds memory and a place.
         let first = tokio::time::timeout(self.net_timeout, from.try_next());
@@ -869,7 +873,10 @@ impl SharedStore {
         if !t.put || o.scope() != t.scope || !new {
             return Err(not_yours());
         }
-        let _one = slot(&self.puts).await;
+        if lock(&self.cannot_store).is_some() {
+            return Err(Status::unavailable("nothing can be stored now"));
+        }
+        let one = slot(&self.puts).await;
         let mut data = BytesMut::from(&first.data[..]);
         let rest = async {
             while let Some(p) = from.try_next().await? {
@@ -889,23 +896,50 @@ impl SharedStore {
             Err(e) => return Err(self.failed(&open, e, true).await),
         }
         let len = data.len() as u64;
-        // One disk does not take the place of all others.
-        let most = self.limit.load(Ordering::Relaxed) / 2;
-        if lease.bytes.load(Ordering::Relaxed) + len > most {
-            // Which the agent does not try again.
-            return Err(Status::out_of_range("too much for one task"));
+        if matches!(o, Object::Pack { .. }) && len < MIN_PACK as u64 {
+            return Err(Status::invalid_argument("too small"));
         }
-        match open.bucket.put_new(&o, data.freeze()).await {
-            Err(e) => return Err(self.failed(&open, e, true).await),
-            // The agent did not get the first answer.
-            Ok(false) => return Ok(()),
-            Ok(true) => self.failures.store(0, Ordering::Relaxed),
+        {
+            // One disk does not take the place of all others.
+            let most = self.limit.load(Ordering::Relaxed) / 2;
+            let s = lock(&lease.stored);
+            let more = s.objects.len() >= TASK_OBJECTS || s.bytes + len > most;
+            if more && !s.objects.contains(&o) {
+                // Which the agent does not try again.
+                return Err(Status::out_of_range("too much for one task"));
+            }
         }
-        lease.bytes.fetch_add(len, Ordering::Relaxed);
-        self.used.fetch_add(len, Ordering::Relaxed);
+        // To its end also if the agent goes away: what is there is counted, and what is in
+        // memory has a place.
+        let store = self.clone();
+        let write = tokio::spawn(async move {
+            let _places = (mine, one);
+            match open.bucket.put_new(&o, data.freeze()).await {
+                // There already: the agent did not get the first answer.
+                Ok(_new) => store.failed_writes.store(0, Ordering::Relaxed),
+                Err(e) if e.is::<OtherContent>() => {
+                    return Err(Status::already_exists("there with other content"));
+                }
+                Err(e) => return Err(store.failed(&open, e, true).await),
+            }
+            store.count_object(&lease, o, len);
+            Ok(())
+        });
+        write.await.map_err(|e| self.internal(e.into()))?
+    }
+
+    fn count_object(&self, lease: &Lease, o: Object, len: u64) {
+        {
+            let mut s = lock(&lease.stored);
+            if !s.objects.insert(o) {
+                return;
+            }
+            s.bytes += len;
+        }
+        let used = self.used.fetch_add(len, Ordering::Relaxed) + len;
         self.added.fetch_add(len, Ordering::Relaxed);
+        metrics::gauge!("orbd_shared_store_bytes").set(used as f64);
         metrics::counter!("orbd_shared_store_bytes_total", "direction" => "in").increment(len);
-        Ok(())
     }
 
     pub async fn get(
@@ -916,7 +950,7 @@ impl SharedStore {
     {
         let (open, lease) = self.lease(agent, &r.token).await?;
         let o: Object = r.object.parse().map_err(|_| not_yours())?;
-        if !lease.readable.contains(&r.object) {
+        if !lease.may_read(&o) {
             return Err(not_yours());
         }
         if r.length == 0 || r.length > MAX_OBJECT as u64 {
@@ -935,7 +969,7 @@ impl SharedStore {
             Ok(d) => d,
             Err(e) => return Err(self.failed(&open, e, false).await),
         };
-        self.failures.store(0, Ordering::Relaxed);
+        self.failed_reads.store(0, Ordering::Relaxed);
         metrics::counter!("orbd_shared_store_bytes_total", "direction" => "out")
             .increment(data.len() as u64);
         // On a task of its own: nobody asks for the next part of what an agent does not
@@ -992,11 +1026,18 @@ impl SharedStore {
         } else {
             "failed"
         };
-        count(what, t.kind, result);
+        if !t.put {
+            let n = match r.fetched {
+                true => &self.fetched,
+                false => &self.given_up,
+            };
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+        count(what, result);
         self.release(&r.token).await;
         match result {
             "refused" => Err(Status::failed_precondition("not a version of this task")),
-            "fetched" if t.kind == Kind::Snapshot => Ok(Some(t.key.clone())),
+            "fetched" => Ok(Some(t.key.clone())),
             _ => Ok(None),
         }
     }
@@ -1013,10 +1054,6 @@ impl SharedStore {
                 "another task's"
             );
             ensure!(v.disk_size <= t.max_disk, "the disk is too large");
-            ensure!(
-                v.base.is_none() || v.base.as_deref() == t.base.as_ref(),
-                "another base"
-            );
             let (_, keys) = open.keys(&t.scope, &self.sealed_key(&t.scope).await?)?;
             let m = match Manifest::root(&open.store, &keys, &v).await {
                 Err(e) if !is_damage(&e) => return Err(e.context(Unread)),
@@ -1030,13 +1067,13 @@ impl SharedStore {
         }
         crate::crash_point!("store::before_commit");
         let t = t.clone();
-        self.db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                record(&tx, &t, &v, now_ms())?;
-                Ok(tx.commit()?)
-            })
-            .await?;
+        let n = self.db.call(move |c| {
+            let tx = c.transaction()?;
+            record(&tx, &t, &v, now_ms())?;
+            tx.commit()?;
+            snapshots(c)
+        });
+        metrics::gauge!("orbd_shared_store_versions").set(n.await?);
         crate::crash_point!("store::after_commit");
         self.last_stored_ms.store(now_ms(), Ordering::Relaxed);
         metrics::gauge!("orbd_shared_store_last_stored_timestamp_seconds")
@@ -1044,32 +1081,30 @@ impl SharedStore {
         Ok(())
     }
 
+    /// An agent could not use what it fetched: whatever is damaged in that scope is forgotten,
+    /// and stored again by who still has it.
     fn look_for_damage(self: &Arc<Self>, open: Arc<Open>, t: Task) {
-        let s = self.clone();
-        tokio::spawn(async move { s.check_damage(&open, &t).await });
-    }
-
-    /// An agent could not use what it fetched: whatever is damaged in those scopes is
-    /// forgotten, and stored again by who still has it.
-    async fn check_damage(&self, open: &Open, t: &Task) {
-        let mut checked = self.checked.lock().await;
-        let scopes = std::iter::once(&t.scope).chain(t.base.as_ref().map(|b| &b.scope));
-        for scope in scopes {
-            let now = now_ms();
+        {
+            let (mut checked, now) = (lock(&self.checked), now_ms());
             checked.retain(|_, at| *at > now - HOUR_MS);
             // Whoever said so may be wrong: not again for a while.
-            if checked.insert(scope.clone(), now).is_some() {
-                continue;
+            if checked.insert(t.scope.clone(), now).is_some() {
+                return;
             }
-            match self.forget_damaged(open, scope).await {
+        }
+        let s = self.clone();
+        tokio::spawn(async move {
+            let _one = s.checking.lock().await;
+            let scope = &t.scope;
+            match s.forget_damaged(&open, scope).await {
                 Ok(0) => tracing::info!(%scope, "nothing in the shared store is damaged there"),
                 Ok(_) => {}
                 Err(e) => {
-                    checked.remove(scope);
-                    self.trouble(&e);
+                    lock(&s.checked).remove(scope);
+                    s.trouble(&e);
                 }
             }
-        }
+        });
     }
 
     /// Reads all of the scope, each chunk once, and forgets the versions that are damaged.
@@ -1077,34 +1112,31 @@ impl SharedStore {
     async fn forget_damaged(&self, open: &Open, scope: &str) -> Result<u64> {
         open.check().await?;
         let s = scope.to_owned();
-        let versions = self.db.call(move |c| versions_of(c, &s)).await?;
-        let (_, keys) = open.keys(scope, &self.sealed_key(scope).await?)?;
+        let known = self.db.call(move |c| {
+            let q = "SELECT sealed_key FROM shared_scopes WHERE name = ?1";
+            let key: Option<Vec<u8>> = c.query_row(q, [&s], |r| r.get(0)).optional()?;
+            key.map(|k| Ok((k, versions_of(c, &s)?))).transpose()
+        });
+        let Some((sealed, versions)) = known.await? else {
+            return Ok(0);
+        };
+        let (_, keys) = open.keys(scope, &sealed)?;
         let packs = open.bucket.packs(scope).await?;
         let checked = orbd_store::read::Checked::default();
-        let mut bases: HashMap<String, Manifest> = HashMap::new();
         let mut bad = Vec::new();
         for v in versions {
-            let whole = async |bases: &mut HashMap<String, Manifest>| {
+            let whole = async || {
                 // Cheapest first.
                 let m = Manifest::root(&open.store, &keys, &v).await?;
                 let there = m.packs.iter().all(|p| packs.get(&p.id) == Some(&p.len));
                 ensure!(there, orbd_store::Damage);
                 let m = Manifest::load(&open.store, &keys, &v).await?;
-                if let Some(b) = &v.base {
-                    if !bases.contains_key(&b.id) {
-                        let sealed = self.sealed_key(&b.scope).await?;
-                        let k = open.keys(&b.scope, &sealed)?.1;
-                        let base = Manifest::load(&open.store, &k, b).await?;
-                        bases.insert(b.id.clone(), base);
-                    }
-                    m.check_base(&bases[&b.id])?;
-                }
                 orbd_store::read::verify(&open.store, scope, &keys, &m, 2, &checked).await
             };
-            let mut r = whole(&mut bases).await;
+            let mut r = whole().await;
             if r.as_ref().is_err_and(|e| !is_damage(e)) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                r = whole(&mut bases).await;
+                r = whole().await;
             }
             let Err(e) = r else { continue };
             // Not because the disk went away meanwhile.
@@ -1244,10 +1276,8 @@ impl SharedStore {
         metrics::gauge!("orbd_shared_store_last_gc_timestamp_seconds")
             .set((now_ms() / 1000) as f64);
         metrics::gauge!("orbd_shared_store_bytes").set(used as f64);
-        let s = self.state().await?;
-        for (kind, n) in [("snapshot", s.snapshots), ("image", s.images)] {
-            metrics::gauge!("orbd_shared_store_versions", "kind" => kind).set(n as f64);
-        }
+        let n = self.db.call(|c| snapshots(c)).await?;
+        metrics::gauge!("orbd_shared_store_versions").set(n);
         Ok(())
     }
 }
@@ -1277,12 +1307,9 @@ struct Ask {
     agent: String,
     /// The agent's location, as in `orbs`.
     at: String,
-    agent_arch: Option<Arch>,
     put: bool,
-    kind: Kind,
     key: String,
     meta: String,
-    images_from: Vec<String>,
     /// A snapshot is taken only if it was made later.
     made_after: i64,
 }
@@ -1341,48 +1368,29 @@ struct Row {
     scope: String,
     version: VersionRef,
     meta: String,
-    agent: String,
 }
 
-fn find(c: &Connection, kind: Kind, key: &str, arch: Arch) -> Result<Option<Row>> {
-    let q = "SELECT scope, version_json, meta, agent_id FROM shared_versions
-             WHERE kind = ?1 AND key = ?2 AND arch = ?3";
+fn find(c: &Connection, key: &str, arch: Arch) -> Result<Option<Row>> {
+    let q = "SELECT scope, version_json, meta FROM shared_versions WHERE key = ?1 AND arch = ?2";
     let row = c
-        .query_row(q, params![kind.as_str(), key, js(&arch)], |r| {
-            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+        .query_row(q, params![key, js(&arch)], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
         })
         .optional()?;
     Ok(match row {
         None => None,
-        Some((scope, v, meta, agent)) => Some(Row {
+        Some((scope, v, meta)) => Some(Row {
             scope,
             version: de(&v)?,
             meta,
-            agent,
         }),
     })
 }
 
-/// Of those the agents `from` stored.
-fn newest_image(c: &Connection, arch: Arch, from: &[String]) -> Result<Option<VersionRef>> {
-    let mut q = c.prepare(
-        "SELECT version_json, agent_id FROM shared_versions WHERE kind = 'image' AND arch = ?1
-         ORDER BY created_ms DESC, seq DESC",
-    )?;
-    let mut rows = q.query([js(&arch)])?;
-    while let Some(r) = rows.next()? {
-        if from.contains(&r.get(1)?) {
-            return Ok(Some(de(&r.get::<_, String>(0)?)?));
-        }
-    }
-    Ok(None)
-}
-
-/// An agent has it and offers it.
-fn offered(c: &Connection, kind: Kind, key: &str, now: i64) -> Result<()> {
-    let q = "UPDATE shared_versions SET offered_ms = ?3 WHERE kind = ?1 AND key = ?2";
-    c.execute(q, params![kind.as_str(), key, now])?;
-    Ok(())
+/// How many there are.
+fn snapshots(c: &Connection) -> Result<u32> {
+    let q = "SELECT count(*) FROM shared_versions";
+    Ok(c.query_row(q, [], |r| r.get(0))?)
 }
 
 /// Decides on what an agent asks, and records the task. Also returns the tokens of the
@@ -1394,52 +1402,32 @@ fn plan(
     now: i64,
 ) -> Result<Result<(Task, Vec<String>), Reason>> {
     let mut made_ms = now;
-    let spec = match (a.kind, a.put) {
-        (Kind::Snapshot, true) => published_by(c, &a.at, &a.key, now)?.map(|(spec, at)| {
+    let spec = match a.put {
+        true => published_by(c, &a.at, &a.key, now)?.map(|(spec, at)| {
             made_ms = at;
             spec
         }),
-        (Kind::Snapshot, false) => starts_from(c, &a.at, &a.key)?,
-        (Kind::Image, _) => None,
+        false => starts_from(c, &a.at, &a.key)?,
     };
-    let arch = match (a.kind, &spec) {
-        (Kind::Snapshot, Some(s)) => s.template.requirements.arch,
-        (Kind::Snapshot, None) => {
-            // Its own, which it still has: kept, though too old to be stored again.
-            if a.put && offered_own(c, &a, now)? {
-                return Ok(Err(Reason::Stored));
-            }
-            return Ok(Err(Reason::NotAllowed));
+    let Some(spec) = spec else {
+        // Its own, which it still has: kept, though too old to be stored again.
+        if a.put && offered_own(c, &a, now)? {
+            return Ok(Err(Reason::Stored));
         }
-        (Kind::Image, _) if a.put && !a.images_from.contains(&a.agent) => {
-            return Ok(Err(Reason::NotAllowed));
-        }
-        (Kind::Image, _) => match a.agent_arch {
-            Some(arch) => arch,
-            None => return Ok(Err(Reason::NotAllowed)),
-        },
+        return Ok(Err(Reason::NotAllowed));
     };
-    let mut found = find(c, a.kind, &a.key, arch)?;
-    if a.kind == Kind::Image
-        && let Some(by) = found.take_if(|r| !a.images_from.contains(&r.agent))
-    {
-        // Stored by an agent no longer listed: only what refers to it still uses it.
-        let q = "UPDATE shared_versions SET key = id WHERE scope = ?1 AND seq = ?2";
-        c.execute(q, params![by.scope, by.version.seq as i64])?;
-    }
+    let arch = spec.template.requirements.arch;
+    let found = find(c, &a.key, arch)?;
     let mut task = Task {
         token: hex::encode(crypto::random::<16>()?),
         agent: a.agent,
         put: a.put,
-        kind: a.kind,
         key: a.key,
         arch,
         scope: String::new(),
         seq: 0,
         id: String::new(),
         version: None,
-        base: None,
-        base_image: String::new(),
         meta: a.meta,
         created_ms: now,
         made_ms,
@@ -1449,15 +1437,9 @@ fn plan(
         let Some(row) = found else {
             return Ok(Err(Reason::Absent));
         };
-        let q = "UPDATE shared_versions SET used_ms = ?3 WHERE kind = ?1 AND key = ?2";
-        c.execute(q, params![a.kind.as_str(), task.key, now])?;
+        let q = "UPDATE shared_versions SET used_ms = ?2 WHERE key = ?1";
+        c.execute(q, params![task.key, now])?;
         task.scope = row.scope;
-        task.base = row.version.base.as_deref().cloned();
-        if let Some(b) = &task.base {
-            let q = "SELECT key FROM shared_versions WHERE id = ?1 AND kind = 'image'";
-            let key = c.query_row(q, [&b.id], |r| r.get(0)).optional()?;
-            task.base_image = key.unwrap_or_default();
-        }
         task.version = Some(row.version);
         task.meta = row.meta;
         let ended = end_tasks(c, &task.agent, false, AGENT_FETCHES - 1)?;
@@ -1465,33 +1447,26 @@ fn plan(
         return Ok(Ok((task, ended)));
     }
     if found.is_some() {
-        offered(c, a.kind, &task.key, now)?;
+        let q = "UPDATE shared_versions SET offered_ms = ?2 WHERE key = ?1";
+        c.execute(q, params![task.key, now])?;
         return Ok(Err(Reason::Stored));
     }
-    if a.kind == Kind::Snapshot && made_ms <= a.made_after {
+    if made_ms <= a.made_after {
         return Ok(Err(Reason::Unavailable));
     }
 
-    // Relative to what it shares most with: the snapshot its orb started from, which its
-    // agent could read anyway, or the last image. Not to others beside it: they are none
-    // of the agent's business.
-    let newest = newest_image(c, arch, &a.images_from)?;
-    let from = match (a.kind, spec.as_ref().map(|s| &s.initial_disk)) {
-        (Kind::Snapshot, Some(InitialDiskSource::ProjectSnapshot { snapshot, .. })) => {
-            find(c, Kind::Snapshot, snapshot.key.as_str(), arch)?.map(|r| r.version)
+    // Relative to the snapshot its orb started from, which its agent could read anyway. Not
+    // to others beside it: they are none of the agent's business.
+    let from = match &spec.initial_disk {
+        InitialDiskSource::ProjectSnapshot { snapshot, .. } => {
+            find(c, snapshot.key.as_str(), arch)?.map(|r| r.version)
         }
-        (Kind::Snapshot, _) => None,
-        (Kind::Image, _) => newest.clone(),
+        _ => None,
     };
-    task.max_disk = match &spec {
-        None => MAX_DISK,
-        // A disk keeps the size of what it was made from if that is larger.
-        Some(s) => {
-            let made_from = [&from, &newest].into_iter().flatten().map(|v| v.disk_size);
-            let own = s.template.resources.disk_bytes;
-            made_from.fold(own, u64::max).min(MAX_DISK)
-        }
-    };
+    // A disk keeps the size of what it was made from if that is larger.
+    let made_from = from.as_ref().map_or(0, |v| v.disk_size);
+    let own = spec.template.resources.disk_bytes;
+    task.max_disk = own.max(made_from).min(MAX_DISK);
     // An agent stores one disk at a time: what it stored when it or its connection died
     // is over.
     let ended = end_tasks(c, &task.agent, true, 0)?;
@@ -1511,13 +1486,6 @@ fn plan(
         }
     }
     task.version = from;
-    if a.kind == Kind::Snapshot {
-        task.base = match task.version.as_ref().and_then(|v| v.base.as_deref()) {
-            Some(b) => Some(b.clone()),
-            // Maybe not the image its orb was made from, but most of it is the same.
-            None => newest,
-        };
-    }
     let q = "UPDATE shared_scopes SET next_seq = next_seq + 1 WHERE name = ?1
              RETURNING next_seq - 1";
     task.seq = c.query_row(q, [&task.scope], |r| r.get(0))?;
@@ -1539,16 +1507,15 @@ fn end_tasks(c: &Connection, agent: &str, put: bool, keep: usize) -> Result<Vec<
 }
 
 fn offered_own(c: &Connection, a: &Ask, now: i64) -> Result<bool> {
-    let q = "UPDATE shared_versions SET offered_ms = ?4
-             WHERE kind = ?1 AND key = ?2 AND agent_id = ?3";
-    Ok(c.execute(q, params![a.kind.as_str(), a.key, a.agent, now])? > 0)
+    let q = "UPDATE shared_versions SET offered_ms = ?3
+             WHERE key = ?1 AND agent_id = ?2";
+    Ok(c.execute(q, params![a.key, a.agent, now])? > 0)
 }
 
-/// Forgets a version under all its keys, and those that cannot be read without it.
+/// Forgets a version under all its keys.
 fn forget(c: &Connection, v: &VersionRef) -> Result<()> {
     let q = "DELETE FROM shared_versions WHERE scope = ?1 AND seq = ?2";
     c.execute(q, params![v.scope, v.seq as i64])?;
-    c.execute("DELETE FROM shared_versions WHERE base_id = ?1", [&v.id])?;
     Ok(())
 }
 
@@ -1570,7 +1537,7 @@ pub(super) fn forget_agent(c: &Connection, agent: &str) -> Result<()> {
 fn evict(c: &mut Connection) -> Result<Option<(String, i64)>> {
     let q = "DELETE FROM shared_versions WHERE rowid = (
                  SELECT v.rowid FROM shared_versions v
-                 WHERE v.kind = 'snapshot' AND NOT EXISTS (
+                 WHERE NOT EXISTS (
                      SELECT 1 FROM shared_leases l WHERE l.scope = v.scope
                      AND (l.put = 1 OR json_extract(l.task_json, '$.version.id') = v.id))
                  ORDER BY v.used_ms, v.seq LIMIT 1)
@@ -1601,16 +1568,10 @@ fn versions_of(c: &Connection, scope: &str) -> Result<Vec<VersionRef>> {
 fn record(c: &Connection, t: &Task, v: &VersionRef, now: i64) -> Result<()> {
     let q = "SELECT 1 FROM shared_leases WHERE token = ?1 AND expires_ms > ?2";
     ensure!(c.prepare(q)?.exists(params![t.token, now])?, "too late");
-    // What it refers to may have been found damaged meanwhile.
-    let known = |v: &VersionRef| -> Result<bool> {
-        let q = "SELECT 1 FROM shared_versions WHERE id = ?1";
-        Ok(c.prepare(q)?.exists([&v.id])?)
-    };
     if Some(v) == t.version.as_ref() {
-        ensure!(known(v)?, "the version is gone");
-    }
-    if let Some(b) = &v.base {
-        ensure!(known(b)?, "the base is gone");
+        // It may have been found damaged meanwhile.
+        let q = "SELECT 1 FROM shared_versions WHERE id = ?1";
+        ensure!(c.prepare(q)?.exists([&v.id])?, "the version is gone");
     }
     // Ids are chosen here; what goes by them must be sure of one version.
     let q = "SELECT 1 FROM shared_versions WHERE id = ?1 AND (scope <> ?2 OR seq <> ?3)";
@@ -1618,20 +1579,18 @@ fn record(c: &Connection, t: &Task, v: &VersionRef, now: i64) -> Result<()> {
     ensure!(!twice, "another version has this id");
     // Once more if the agent did not get the answer.
     let n = c.execute(
-        "INSERT INTO shared_versions (kind, key, arch, scope, seq, version_json, id, base_id,
-                                      meta, agent_id, created_ms, used_ms, offered_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?11)
-         ON CONFLICT (kind, key, arch) DO UPDATE SET offered_ms = excluded.offered_ms
+        "INSERT INTO shared_versions (key, arch, scope, seq, version_json, id, meta, agent_id,
+                                      created_ms, used_ms, offered_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?9)
+         ON CONFLICT (key, arch) DO UPDATE SET offered_ms = excluded.offered_ms
          WHERE id = excluded.id",
         params![
-            t.kind.as_str(),
             t.key,
             js(&t.arch),
             t.scope,
             v.seq as i64,
             js(v),
             v.id,
-            v.base.as_ref().map(|b| &b.id),
             t.meta,
             t.agent,
             now,
@@ -1642,21 +1601,12 @@ fn record(c: &Connection, t: &Task, v: &VersionRef, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Forgets versions nobody uses or offers, except bases of others, and scopes without any.
+/// Forgets versions nobody uses or offers, and scopes without any.
 fn expire(c: &Connection, now: i64) -> Result<()> {
     c.execute("DELETE FROM shared_leases WHERE expires_ms <= ?1", [now])?;
     let before = now - UNUSED_MS;
-    c.execute(
-        "DELETE FROM shared_versions AS v WHERE max(used_ms, offered_ms) < ?1 AND kind = 'snapshot'",
-        [before],
-    )?;
-    c.execute(
-        "DELETE FROM shared_versions AS v WHERE max(used_ms, offered_ms) < ?1
-           AND NOT EXISTS (SELECT 1 FROM shared_versions o WHERE o.base_id = v.id)
-           AND NOT EXISTS (SELECT 1 FROM shared_leases l
-                           WHERE json_extract(l.task_json, '$.base.id') = v.id)",
-        [before],
-    )?;
+    let q = "DELETE FROM shared_versions WHERE max(used_ms, offered_ms) < ?1";
+    c.execute(q, [before])?;
     c.execute(
         "DELETE FROM shared_scopes AS s
          WHERE NOT EXISTS (SELECT 1 FROM shared_versions v WHERE v.scope = s.name)
@@ -1683,16 +1633,6 @@ fn live(c: &mut Connection, scope: &str, now: i64) -> Result<Live> {
         None => Live::Unknown,
         Some(key) => Live::Versions(key, versions_of(&tx, scope)?),
     })
-}
-
-impl Inner {
-    /// Whether `agent` runs orbs of an architecture this coordinator knows, and which.
-    pub(super) fn arch_of(&self, agent: &crate::model::AgentId) -> Option<Arch> {
-        let st = self.lock();
-        let hello = st.agents.get(agent)?.hello.as_ref()?;
-        let info = hello.runtimes.first()?;
-        crate::model::wire::arch(info.arch).ok()
-    }
 }
 
 #[cfg(test)]

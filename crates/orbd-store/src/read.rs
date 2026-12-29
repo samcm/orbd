@@ -2,7 +2,7 @@
 //! its id before anyone sees it.
 
 use crate::crypto::ScopeKeys;
-use crate::manifest::{Loc, Manifest, Pack, Src};
+use crate::manifest::{Loc, Manifest, Pack};
 use crate::{CHUNK, Cancel, Damage, Object, Store, blocking};
 use anyhow::{Context, Result, bail, ensure};
 use futures::TryStreamExt;
@@ -30,21 +30,19 @@ struct Span {
     chunks: Vec<Want>,
 }
 
-/// Resolves entries of `m` to the scope that holds them, one [`Want`] per stored chunk.
+/// The stored chunks that hold these parts of the disk, each once.
 pub fn wants(m: &Manifest, indexes: impl Fn(u32) -> bool) -> Vec<Want> {
     // By the id too: each reader gets what its entry names, or an error.
     let mut by: BTreeMap<(u32, u32, [u8; 32]), Want> = BTreeMap::new();
     for e in m.entries.iter().filter(|e| indexes(e.index)) {
-        if let Src::Own { id, loc } = e.src {
-            by.entry((loc.pack, loc.slot, id))
-                .or_insert(Want {
-                    loc,
-                    id,
-                    indexes: vec![],
-                })
-                .indexes
-                .push(e.index);
-        }
+        by.entry((e.loc.pack, e.loc.slot, e.id))
+            .or_insert(Want {
+                loc: e.loc,
+                id: e.id,
+                indexes: vec![],
+            })
+            .indexes
+            .push(e.index);
     }
     by.into_values().collect()
 }
@@ -219,7 +217,8 @@ mod tests {
         };
         let e = |index, id| Entry {
             index,
-            src: Src::Own { id: [id; 32], loc },
+            id: [id; 32],
+            loc,
         };
         let m = Manifest {
             entries: vec![e(0, 1), e(1, 2), e(2, 1)],

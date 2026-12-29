@@ -35,24 +35,16 @@ impl Env {
     fn p(&self, n: &str) -> PathBuf {
         self.dir.path().join(n)
     }
-    async fn put_with(
-        &self,
-        orb: &str,
-        disk: &Path,
-        base: Option<&str>,
-        o: PutOptions,
-    ) -> anyhow::Result<PutReport> {
-        self.state
-            .put(&self.bucket, orb, disk, base, false, o)
-            .await
+    async fn put_with(&self, orb: &str, disk: &Path, o: PutOptions) -> anyhow::Result<PutReport> {
+        self.state.put(&self.bucket, orb, disk, false, o).await
     }
-    async fn put(&self, orb: &str, disk: &Path, base: Option<&str>) -> anyhow::Result<PutReport> {
+    async fn put(&self, orb: &str, disk: &Path) -> anyhow::Result<PutReport> {
         let o = PutOptions {
             pack: 1 << 20,
             threads: 3,
             ..Default::default()
         };
-        self.put_with(orb, disk, base, o).await
+        self.put_with(orb, disk, o).await
     }
     async fn get(&self, orb: &str, to: &str, o: GetOptions) -> anyhow::Result<GetReport> {
         let v = self.state.current(orb);
@@ -111,7 +103,6 @@ fn full(e: &Env, name: &str, chunks: u64) -> (PathBuf, Model) {
 async fn cycles(seed: u64, rounds: usize) {
     let e = Env::new().await;
     let (base, _) = disk(&e, "base", 30, seed ^ 0xba5e);
-    e.put("base", &base, None).await.unwrap();
     let orb = e.p("orb");
     std::fs::copy(&base, &orb).unwrap();
     let file = std::fs::OpenOptions::new()
@@ -128,7 +119,7 @@ async fn cycles(seed: u64, rounds: usize) {
         for _ in 0..m.rng.random_range(0..5) {
             m.change();
         }
-        let r = e.put("orb", &orb, Some("base")).await.unwrap();
+        let r = e.put("orb", &orb).await.unwrap();
         if !r.unchanged {
             let v = e.state.current("orb");
             let copy = e.p(&format!("v{}", v.seq));
@@ -137,15 +128,18 @@ async fn cycles(seed: u64, rounds: usize) {
         }
         let old = &kept[m.rng.random_range(0..kept.len())].1;
         let o = GetOptions {
-            base_image: m.rng.random_bool(0.5).then(|| base.clone()),
-            old_copies: Vec::from_iter(m.rng.random_bool(0.5).then(|| old.clone())),
+            old_copies: [&base, old]
+                .into_iter()
+                .filter(|_| m.rng.random_bool(0.5))
+                .cloned()
+                .collect(),
             ..Default::default()
         };
         let g = e
             .get("orb", "out", o)
             .await
             .unwrap_or_else(|x| panic!("seed {seed} round {round}: {x:#}"));
-        assert_eq!(g.from_base_image + g.from_old_copy + g.downloaded, g.chunks);
+        assert_eq!(g.from_old_copy + g.downloaded, g.chunks);
         assert_same(&orb, &e.p("out"));
         if m.rng.random_bool(0.3) {
             let keep = m.rng.random_range(1..4);
@@ -189,18 +183,16 @@ async fn random_cycles_return_every_byte() {
 #[tokio::test]
 async fn only_changes_are_stored() {
     let e = Env::new().await;
-    let base = e.p("base");
-    let mut m = Model::new(&base, 40 * CHUNK as u64, 1);
+    let a = e.p("a");
+    let mut m = Model::new(&a, 40 * CHUNK as u64, 1);
     for i in 0..30 {
         let mut d = vec![0; CHUNK];
         rand::Rng::fill_bytes(&mut m.rng, &mut d);
         m.file.write_all_at(&d, i * CHUNK as u64).unwrap();
     }
-    e.put("base", &base, None).await.unwrap();
-    let r = e.put("a", &base, Some("base")).await.unwrap();
-    assert_eq!((r.new_chunks, r.base_chunks), (0, 30));
-    assert!(r.pack_bytes < 400, "only a page");
-    let r = e.put("a", &base, Some("base")).await.unwrap();
+    let r = e.put("a", &a).await.unwrap();
+    assert_eq!((r.new_chunks, r.kept_chunks), (30, 0));
+    let r = e.put("a", &a).await.unwrap();
     assert!(r.unchanged);
     assert_eq!(e.files("manifests/a").len(), 1);
     // One byte; a hole; the same new chunk twice.
@@ -211,11 +203,11 @@ async fn only_changes_are_stored() {
             .write_all_at(&vec![3; CHUNK], i * CHUNK as u64)
             .unwrap();
     }
-    let r = e.put("a", &base, None).await.unwrap();
-    assert_eq!((r.new_chunks, r.base_chunks, r.packs), (3, 28, 1));
-    let r = e.put("a", &base, None).await.unwrap();
+    let r = e.put("a", &a).await.unwrap();
+    assert_eq!((r.new_chunks, r.kept_chunks, r.packs), (3, 28, 1));
+    let r = e.put("a", &a).await.unwrap();
     assert!(r.unchanged, "{r:?}");
-    e.check("a", &base).await;
+    e.check("a", &a).await;
 }
 
 /// Packs left mostly unused are given up, so the store does not keep growing.
@@ -223,7 +215,7 @@ async fn only_changes_are_stored() {
 async fn space_is_reclaimed() {
     let e = Env::new().await;
     let (a, mut m) = full(&e, "a", 40);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let mut most = 0;
     for _ in 0..80 {
         for _ in 0..4 {
@@ -232,7 +224,7 @@ async fn space_is_reclaimed() {
             let i = m.rng.random_range(0..40u64);
             m.file.write_all_at(&d, i * CHUNK as u64).unwrap();
         }
-        e.put("a", &a, None).await.unwrap();
+        e.put("a", &a).await.unwrap();
         e.gc(1).await;
         let size = |p: &PathBuf| std::fs::metadata(p).unwrap().len();
         most = most.max(e.files("packs/a").iter().map(size).sum());
@@ -253,11 +245,11 @@ async fn empty_and_tiny_disks() {
         let p = e.p(&format!("d{i}"));
         let f = std::fs::File::create(&p).unwrap();
         f.set_len(size).unwrap();
-        e.put(&format!("o{i}"), &p, None).await.unwrap();
+        e.put(&format!("o{i}"), &p).await.unwrap();
         e.check(&format!("o{i}"), &p).await;
         if size > 0 {
             f.write_all_at(b"z", size - 1).unwrap();
-            e.put(&format!("o{i}"), &p, None).await.unwrap();
+            e.put(&format!("o{i}"), &p).await.unwrap();
             e.check(&format!("o{i}"), &p).await;
         }
     }
@@ -268,25 +260,16 @@ async fn empty_and_tiny_disks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_store_is_noticed() {
     let e = Env::new().await;
-    let (base, _) = disk(&e, "base", 12, 5);
-    e.put("base", &base, None).await.unwrap();
     let (a, mut m) = disk(&e, "a", 16, 6);
-    e.put("a", &a, Some("base")).await.unwrap();
+    e.put("a", &a).await.unwrap();
     m.change();
     m.file.write_all_at(b"second", 99).unwrap();
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let (b, _) = disk(&e, "b", 16, 7);
-    e.put("b", &b, Some("base")).await.unwrap();
+    e.put("b", &b).await.unwrap();
 
     let mut all = Vec::new();
-    for d in [
-        "manifests/a",
-        "packs/a",
-        "manifests/base",
-        "packs/base",
-        "packs/b",
-        "manifests/b",
-    ] {
+    for d in ["manifests/a", "packs/a", "packs/b", "manifests/b"] {
         all.extend(e.files(d));
     }
     let good: Vec<Vec<u8>> = all.iter().map(|p| std::fs::read(p).unwrap()).collect();
@@ -338,9 +321,9 @@ async fn a_hostile_store_is_noticed() {
 async fn an_older_version_is_not_the_current_one() {
     let e = Env::new().await;
     let (a, m) = disk(&e, "a", 8, 1);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     m.file.write_all_at(b"newer", 0).unwrap();
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let f = e.files("manifests/a");
     std::fs::copy(&f[0], &f[1]).unwrap();
     let err = e.get("a", "out", GetOptions::default()).await.unwrap_err();
@@ -351,14 +334,14 @@ async fn an_older_version_is_not_the_current_one() {
 async fn damage_is_repaired_by_the_next_put() {
     let e = Env::new().await;
     let (a, _) = full(&e, "a", 16);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     // A pack lost, one cut short: the scan finds the content missing and stores it again.
     let f = e.files("packs/a");
     assert!(f.len() >= 2);
     std::fs::remove_file(&f[0]).unwrap();
     std::fs::write(&f[1], b"short").unwrap();
     assert!(e.get("a", "out", GetOptions::default()).await.is_err());
-    let r = e.put("a", &a, None).await.unwrap();
+    let r = e.put("a", &a).await.unwrap();
     assert!(r.new_chunks > 0 && !r.unchanged);
     e.check("a", &a).await;
     // Damage a listing does not show: verify finds it, a full put repairs it.
@@ -370,7 +353,7 @@ async fn damage_is_repaired_by_the_next_put() {
     }
     assert!(e.verify().await.is_err());
     e.state
-        .put(&e.bucket, "a", &a, None, true, PutOptions::default())
+        .put(&e.bucket, "a", &a, true, PutOptions::default())
         .await
         .unwrap();
     e.gc(1).await;
@@ -380,56 +363,24 @@ async fn damage_is_repaired_by_the_next_put() {
     for f in e.files("manifests/a") {
         std::fs::remove_file(f).unwrap();
     }
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     e.check("a", &a).await;
 }
 
+/// Two scopes with the same data share nothing, and deleting one leaves the other whole.
 #[tokio::test]
-async fn a_lost_base_is_stored_with_the_orb() {
+async fn scopes_share_nothing() {
     let e = Env::new().await;
-    let (base, _) = disk(&e, "base", 12, 3);
-    e.put("base", &base, None).await.unwrap();
-    let orb = e.p("orb");
-    std::fs::copy(&base, &orb).unwrap();
-    let r = e.put("orb", &orb, Some("base")).await.unwrap();
-    assert_eq!(r.new_chunks, 0);
-    for f in e.files("packs/base") {
-        std::fs::remove_file(f).unwrap();
-    }
-    assert!(e.get("orb", "out", GetOptions::default()).await.is_err());
-    let r = e.put("orb", &orb, None).await.unwrap();
-    assert!(r.new_chunks > 0);
-    e.check("orb", &orb).await;
-}
-
-/// Two orbs with the same data share the base's chunks and nothing else, and deleting one
-/// leaves the other whole.
-#[tokio::test]
-async fn orbs_share_the_base_only() {
-    let e = Env::new().await;
-    let (base, _) = disk(&e, "base", 12, 8);
-    e.put("base", &base, None).await.unwrap();
-    let (a, b) = (e.p("a"), e.p("b"));
-    std::fs::copy(&base, &a).unwrap();
-    let f = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
-    f.write_all_at(&vec![42; CHUNK], 3 * CHUNK as u64).unwrap();
-    std::fs::copy(&a, &b).unwrap();
-    let (x, y) = (
-        e.put("a", &a, Some("base")).await.unwrap(),
-        e.put("b", &b, Some("base")).await.unwrap(),
-    );
-    assert_eq!(
-        (x.new_chunks, y.new_chunks),
-        (1, 1),
-        "not taken from each other"
-    );
+    let (a, _) = disk(&e, "a", 12, 8);
+    let (x, y) = (e.put("a", &a).await.unwrap(), e.put("b", &a).await.unwrap());
+    assert!(x.new_chunks > 0 && x.new_chunks == y.new_chunks);
     let load = async |s: &str| {
         let v = e.state.current(s);
         Manifest::load(&e.store(), &e.state.keys(s), &v).await
     };
     let (ma, mb) = (load("a").await.unwrap(), load("b").await.unwrap());
     assert!(ma.packs.iter().all(|p| !mb.packs.contains(p)));
-    // One orb's key does not open the other's manifest.
+    // One's key does not open the other's manifest.
     let v = e.state.current("a");
     assert!(
         Manifest::load(&e.store(), &e.state.keys("b"), &v)
@@ -440,34 +391,7 @@ async fn orbs_share_the_base_only() {
         .edit(|b| b.scopes.get_mut("a").unwrap().versions.clear());
     assert!(e.gc(1).await.deleted >= 2);
     assert!(e.files("packs/a").is_empty());
-    e.check("b", &b).await;
-}
-
-/// A base replaced by a newer one stays while an orb uses it.
-#[tokio::test]
-async fn gc_keeps_a_base_in_use() {
-    let e = Env::new().await;
-    let (base, m) = disk(&e, "base", 12, 9);
-    e.put("base", &base, None).await.unwrap();
-    let orb = e.p("orb");
-    std::fs::copy(&base, &orb).unwrap();
-    e.put("orb", &orb, Some("base")).await.unwrap();
-    for i in 0..12 {
-        m.file
-            .write_all_at(&vec![i as u8 + 1; CHUNK], i * CHUNK as u64)
-            .unwrap();
-    }
-    e.put("base", &base, None).await.unwrap();
-    e.gc(1).await;
-    e.check("orb", &orb).await;
-    e.verify().await.unwrap();
-    e.state
-        .edit(|b| b.scopes.get_mut("orb").unwrap().versions.clear());
-    e.gc(1).await;
-    e.gc(1).await;
-    assert_eq!(e.state.row("base").versions.len(), 1);
-    assert_eq!(e.files("manifests/base").len(), 1);
-    e.check("base", &base).await;
+    e.check("b", &a).await;
 }
 
 /// gc in a loop, without grace, against puts.
@@ -475,7 +399,7 @@ async fn gc_keeps_a_base_in_use() {
 async fn gc_races_with_puts() {
     let e = Arc::new(Env::new().await);
     let (a, mut m) = disk(&e, "a", 60, 10);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let stop = Cancel::default();
     let bg = {
         let (e, stop) = (e.clone(), stop.clone());
@@ -491,7 +415,7 @@ async fn gc_races_with_puts() {
     };
     for _ in 0..60 {
         m.change();
-        e.put("a", &a, None).await.unwrap();
+        e.put("a", &a).await.unwrap();
         // A gc that had already asked may still be deleting; what is current stays.
         e.check("a", &a).await;
     }
@@ -505,9 +429,9 @@ async fn gc_races_with_puts() {
 async fn gc_deletes_nothing_when_a_version_cannot_be_read() {
     let e = Env::new().await;
     let (a, m) = disk(&e, "a", 8, 12);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     m.file.write_all_at(b"more", 0).unwrap();
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let f = e.files("manifests/a");
     let good = std::fs::read(&f[1]).unwrap();
     std::fs::write(&f[1], b"?").unwrap();
@@ -545,7 +469,7 @@ async fn objects_are_never_replaced() {
 async fn a_disk_too_large_for_the_host_is_refused() {
     let e = Env::new().await;
     let (a, _) = full(&e, "a", 16);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     let o = GetOptions {
         room: std::sync::Arc::new(|n| {
             assert_eq!(n, 16 * CHUNK as u64);
@@ -572,7 +496,7 @@ async fn a_disk_too_large_for_the_host_is_refused() {
 async fn cancelling_stops_quickly_and_changes_nothing() {
     let e = Env::new().await;
     let (a, m) = disk(&e, "a", 60, 13);
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     for i in 0..60 {
         m.file
             .write_all_at(&vec![i as u8 + 1; CHUNK], i * CHUNK as u64)
@@ -590,12 +514,12 @@ async fn cancelling_stops_quickly_and_changes_nothing() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         cancel.cancel();
     };
-    let (r, ()) = tokio::join!(e.put_with("a", &a, None, o), c);
+    let (r, ()) = tokio::join!(e.put_with("a", &a, o), c);
     assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     assert_eq!(e.state.row("a").versions, before);
     // The next one is not held up.
-    e.put("a", &a, None).await.unwrap();
+    e.put("a", &a).await.unwrap();
     e.check("a", &a).await;
 }
 
@@ -616,7 +540,7 @@ async fn a_disk_in_use_is_refused() {
         rate: Arc::new(RateLimit::new(5 << 20)),
         ..Default::default()
     };
-    let r = e.put_with("a", &a, None, o).await;
+    let r = e.put_with("a", &a, o).await;
     over.store(true, std::sync::atomic::Ordering::Relaxed);
     w.join().unwrap();
     assert!(format!("{:#}", r.unwrap_err()).contains("written to"));
@@ -636,7 +560,7 @@ async fn the_store_sees_only_ciphertext() {
     rand::Rng::fill_bytes(&mut rand::rng(), &mut d);
     d[1000..1000 + secret.len()].copy_from_slice(secret);
     f.write_all_at(&d, 0).unwrap();
-    e.put("a", &p, None).await.unwrap();
+    e.put("a", &p).await.unwrap();
     let objs = [e.files("packs/a"), e.files("manifests/a")].concat();
     assert_eq!(objs.len(), 2);
     for o in objs {
@@ -687,7 +611,7 @@ async fn shared_chunks_are_checked_once() {
     let once = Default::default();
     for n in 1..4u8 {
         m.file.write_all_at(&[n; 100], 5 * CHUNK as u64).unwrap();
-        e.put("orb", &p, None).await.unwrap();
+        e.put("orb", &p).await.unwrap();
         let (v, k) = (e.state.current("orb"), e.state.keys("orb"));
         let m = Manifest::load(&e.store(), &k, &v).await.unwrap();
         let read = orbd_store::read::verify(&e.store(), "orb", &k, &m, 2, &once).await;
