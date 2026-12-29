@@ -17,8 +17,8 @@
 //!   a graceful stop.
 //! * [`archive`]: compresses the disks of orbs stopped and unused for
 //!   `ORBD_ARCHIVE_AFTER_HOURS`.
-//! * [`moves`]: hands stopped orbs to other agents and takes theirs, as the coordinator
-//!   orders.
+//! * [`backup`] sends orbs at rest to the store, and [`copies`] fetches them from there, as
+//!   the coordinator orders.
 //! * The egress flow log (`ORBD_FLOW_LOG`, [`crate::runtime::vm::flowlog`]) runs on a
 //!   thread of its own, naming orbs from the network index and this agent's records.
 //! * On a Linux VM agent, the DNS proxy of orbs with restricted egress
@@ -35,9 +35,10 @@
 //! `agent::pause::after_stop`, `agent::pause::after_snapshot`, `agent::delete::after_stop`,
 //! `agent::delete::after_delete` (each after a runtime side effect, before the terminal
 //! commit) and `agent::terminal_committed` (result durable, Completed not yet sent).
-//! The fake runtime adds `fake::<method>::after_effect`. [`moves`] lists its own.
+//! The fake runtime adds `fake::<method>::after_effect`. [`copies`] has `agent::copy::…`.
 
 mod archive;
+mod arrivals;
 pub(crate) mod backup;
 mod checkpoint_age;
 mod copies;
@@ -49,7 +50,6 @@ mod hold;
 mod identity;
 mod logs;
 mod maintenance;
-mod moves;
 mod objects;
 mod session;
 
@@ -133,8 +133,8 @@ pub(crate) struct Shared {
     pub tasks: TaskTracker,
     /// The image pipeline, when VM runtimes use it (for garbage collection).
     pub images: Option<crate::image::ImageStore>,
-    /// Orbs being sent to or fetched from other agents.
-    pub transfers: moves::Transfers,
+    /// What is being fetched from the store writes.
+    pub arrivals: arrivals::Arrivals,
     /// Copies being fetched.
     pub fetching: copies::Fetching,
     /// Signalled after an orb was deleted: its base may now be unused.
@@ -245,7 +245,7 @@ impl Shared {
         let in_flight: u64 = self.runtimes.values().map(|r| r.disk_in_flight()).sum();
         self.holds_committed()
             .saturating_add(in_flight)
-            .saturating_add(self.transfers.disk_in_flight())
+            .saturating_add(self.arrivals.disk_in_flight())
             .saturating_add(self.archive_restore_max.load(Ordering::Relaxed))
     }
 
@@ -544,8 +544,8 @@ fn acquire_lock(path: &std::path::Path) -> anyhow::Result<nix::fcntl::Flock<std:
 }
 
 /// Removes what a crash or power cut in the middle of a write left behind: unfinished files
-/// of `write_atomic` in uids/ and net/, and the empty directories by which moves check that
-/// orbs/ takes a rename. Nothing refers to any of them.
+/// of `write_atomic` in uids/ and net/, and the empty directories by which fetches check
+/// that orbs/ takes a rename. Nothing refers to any of them.
 fn remove_leftovers(state_dir: &std::path::Path) {
     let named = |dir: &str, is: fn(&str) -> bool| {
         let all = std::fs::read_dir(state_dir.join(dir)).into_iter().flatten();
@@ -743,7 +743,7 @@ pub async fn run(
         logs: Arc::new(logs::LogQueue::new(256)),
         tasks: TaskTracker::new(),
         images: image_store,
-        transfers: Default::default(),
+        arrivals: Default::default(),
         fetching: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
@@ -755,7 +755,6 @@ pub async fn run(
     }
 
     empty_trash(shared.config.agent.state_dir.join("trash"));
-    moves::recover(&shared).await?;
     copies::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued.
     executor::recover(&shared).await?;

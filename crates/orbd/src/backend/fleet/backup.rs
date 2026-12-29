@@ -367,7 +367,7 @@ struct Now {
     /// Records that cannot be read.
     unreadable: Vec<String>,
     /// Requests signed for each trip under way.
-    restores: HashMap<MoveId, u64>,
+    restores: HashMap<FetchId, u64>,
     checks: HashMap<String, check::Check>,
     /// Of these orbs the store says where they will be ([`Told`]): how often.
     settling: HashMap<OrbId, usize>,
@@ -386,7 +386,7 @@ struct Now {
     /// Orbs that are stored before any other, as soon as they are at rest.
     hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
-    trips: HashMap<MoveId, Arc<HashSet<String>>>,
+    trips: HashMap<FetchId, Arc<HashSet<String>>>,
 }
 
 pub struct Backups {
@@ -2001,7 +2001,7 @@ impl Inner {
         let signer = &b.remote.signer;
         let its = match b.checking(agent, &r.id) {
             Some(scope) => Some(object(&r.name, &scope?).is_some()),
-            // Tasks have no dashes in their ids, moves do.
+            // Tasks have no dashes in their ids, fetches do.
             None if r.id.contains('-') => Some(self.may_read(b, agent, &r.id, &r.name).await?),
             None => None,
         };
@@ -2063,9 +2063,13 @@ impl Inner {
     }
 
     /// The trip `id` of `agent`: which orb it fetches, and as which version.
-    async fn trip(&self, agent: &AgentId, id: &str) -> Result<(MoveId, OrbId, OrbVersion), Status> {
+    async fn trip(
+        &self,
+        agent: &AgentId,
+        id: &str,
+    ) -> Result<(FetchId, OrbId, OrbVersion), Status> {
         let over = || Status::failed_precondition("the agent is not to fetch this now");
-        let id = MoveId::parse(id).map_err(|_| over())?;
+        let id = FetchId::parse(id).map_err(|_| over())?;
         let a = agent.to_string();
         let t = self
             .db
@@ -2082,7 +2086,7 @@ impl Inner {
     async fn of_trip(
         &self,
         b: &Backups,
-        id: MoveId,
+        id: FetchId,
         orb: OrbId,
         version: &OrbVersion,
         name: &str,
@@ -2447,7 +2451,7 @@ impl Handle {
     /// What a host needs to fetch it; `orb` as it is now, and the room it needs to wake.
     pub fn fetch(
         &self,
-        id: MoveId,
+        id: FetchId,
         s: &Stored,
         memory: bool,
         orb: &OrbRecord,
@@ -2466,35 +2470,32 @@ impl Handle {
         let generation = orb.last_issued_generation;
         Fetch {
             id,
-            import: Import {
-                generation,
-                next_checkpoint: checkpoint
-                    .as_ref()
-                    .map_or(0, |c| c.generation)
-                    .max(generation)
-                    + 1,
-                bytes: s.bytes(memory.is_some()),
-                checkpoint,
-                spare,
-                from: "the store".into(),
-                restore: Some(Box::new(RestoreSource {
-                    store: s.access.clone(),
-                    manifest: s.record.disk().manifest.clone(),
-                    memory,
-                })),
-            },
+            generation,
+            next_checkpoint: checkpoint
+                .as_ref()
+                .map_or(0, |c| c.generation)
+                .max(generation)
+                + 1,
+            bytes: s.bytes(memory.is_some()),
+            checkpoint,
+            spare,
+            from: Box::new(RestoreSource {
+                store: s.access.clone(),
+                manifest: s.record.disk().manifest.clone(),
+                memory,
+            }),
         }
     }
 
     /// How many objects the host of a trip has asked for.
-    pub fn progress(&self, id: MoveId) -> u64 {
+    pub fn progress(&self, id: FetchId) -> u64 {
         self.get()
             .and_then(|b| b.now().restores.get(&id).copied())
             .unwrap_or_default()
     }
 
     /// The trip is over.
-    pub fn fetched(&self, id: MoveId) {
+    pub fn fetched(&self, id: FetchId) {
         if let Some(b) = self.get() {
             let mut now = b.now();
             now.trips.remove(&id);

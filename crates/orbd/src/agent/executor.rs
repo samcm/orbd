@@ -73,8 +73,6 @@ pub(crate) enum Work {
         super::maintenance::Task,
         tokio::sync::oneshot::Sender<super::maintenance::Outcome>,
     ),
-    /// A step of a move of the orb between agents (see `moves`).
-    Move(Box<crate::model::MoveOrder>),
     /// About this host's copy of an orb (see `copies`).
     Copy(Box<super::copies::Order>),
     /// Liveness check of an orb holding a reservation (see [`watch`]).
@@ -338,8 +336,8 @@ pub(crate) fn enqueue(sh: &Arc<Shared>, orb: OrbId, op: OperationId) {
 }
 
 pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
-    // A command, or a move, goes ahead of an archive of the orb's disk (see `archive`).
-    if matches!(work, Work::Op(_) | Work::Move(_) | Work::Copy(_))
+    // A command, or an order about a copy, goes ahead of an archive of the orb's disk (see `archive`).
+    if matches!(work, Work::Op(_) | Work::Copy(_))
         && let Some(t) = sh
             .archiving
             .lock()
@@ -349,7 +347,7 @@ pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
         t.cancel();
     }
     // The same for a backup of it, which only reads.
-    if matches!(work, Work::Op(_) | Work::Move(_) | Work::Copy(_))
+    if matches!(work, Work::Op(_) | Work::Copy(_))
         && let Some(b) = sh
             .backing_up
             .lock()
@@ -384,10 +382,6 @@ async fn actor(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Work>) {
             Work::Op(op) => op,
             Work::Maintenance(orb, task, done) => {
                 let _ = done.send(super::maintenance::run(&sh, &orb, task).await);
-                continue;
-            }
-            Work::Move(order) => {
-                super::moves::run(&sh, &order).await;
                 continue;
             }
             Work::Copy(order) => {

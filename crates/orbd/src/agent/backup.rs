@@ -15,9 +15,8 @@
 
 use super::objects::{self, PATIENCE, within};
 use super::{Shared, copies, db, executor};
-use crate::bundle;
 use crate::model::*;
-use crate::runtime::{Export, Runtime, RuntimeError};
+use crate::runtime::{Export, FileEntry, Header, Runtime, RuntimeError};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use orbd_proto::control::v1 as pb;
@@ -187,16 +186,16 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
 /// Whether the orb is as the order says, with nothing under way for it.
 async fn unused(sh: &Shared, o: &Order) -> Result<Option<OrbState>> {
     let (id, generation) = (o.orb.id, o.generation);
-    let (row, moving, copy) = sh
+    let (row, copy) = sh
         .db
         .call(move |c| {
             let copy = !db::copies(c, Some(id))?.is_empty();
-            Ok((db::get_orb_claimed(c, id)?, db::open_move_of(c, id)?, copy))
+            Ok((db::get_orb_claimed(c, id)?, copy))
         })
         .await?;
     // A copy is claimed as one, and by nothing else: it may be stored again.
     let free = |(r, claimed): &(db::OrbRow, bool)| {
-        (!claimed || copy) && moving.is_none() && r.highest_generation <= generation
+        (!claimed || copy) && r.highest_generation <= generation
     };
     Ok(row.filter(free).and_then(|(r, _)| r.last_state))
 }
@@ -415,26 +414,24 @@ async fn report_check(sh: &Shared, said: pb::CheckReport) {
     }
 }
 
-/// Fetches a backup into `files`, a new directory, as [`bundle::read`] does an orb from
-/// another agent. If something of it is damaged, the coordinator hears of it.
+/// Fetches a backup into `files`, a new directory. If something of it is damaged, the
+/// coordinator hears of it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch(
     sh: &Shared,
     rt: &Arc<dyn Runtime>,
-    id: MoveId,
     orb: &OrbDefinition,
-    import: &Import,
-    from: &RestoreSource,
+    f: &Fetch,
     files: &Path,
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
-) -> Result<bundle::Header> {
-    let r = fetch_all(sh, rt, id, orb, import, from, files, written, token).await;
+) -> Result<Header> {
+    let r = fetch_all(sh, rt, orb, f, files, written, token).await;
     if let Err(e) = &r
         && let Some(bad) = e.downcast_ref::<Bad>()
     {
         let said = pb::CheckReport {
-            id: id.to_string(),
+            id: f.id.to_string(),
             damaged: vec![bad.0.clone()],
             ..Default::default()
         };
@@ -447,15 +444,13 @@ pub(super) async fn fetch(
 async fn fetch_all(
     sh: &Shared,
     rt: &Arc<dyn crate::runtime::Runtime>,
-    id: MoveId,
     orb: &OrbDefinition,
-    import: &Import,
-    from: &RestoreSource,
+    f: &Fetch,
     files: &Path,
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
-) -> Result<bundle::Header> {
-    let id = id.to_string();
+) -> Result<Header> {
+    let (id, from) = (f.id.to_string(), &f.from);
     let mut parts = vec![(DISK, from.store.clone(), &from.manifest)];
     if let Some((memory, key)) = &from.memory {
         let store = StoreAccess {
@@ -478,7 +473,7 @@ async fn fetch_all(
         for (n, data) in meta.files {
             ensure!(n != DISK && n != MEMORY, "two of {n}");
             let data = base64::engine::general_purpose::STANDARD.decode(data)?;
-            entries.push(bundle::FileEntry {
+            entries.push(FileEntry {
                 name: n.clone(),
                 size: data.len() as u64,
             });
@@ -490,25 +485,25 @@ async fn fetch_all(
     }
     // What this host made room for. No chunk is written twice.
     ensure!(
-        holds <= import.bytes,
+        holds <= f.bytes,
         "it holds {holds} bytes, and {} were announced",
-        import.bytes
+        f.bytes
     );
     let size: usize = small.iter().map(|(_, d)| d.len()).sum();
     ensure!(size as u64 <= MAX_SMALL, "its small files are too large");
-    entries.extend(large.iter().map(|(name, v)| bundle::FileEntry {
+    entries.extend(large.iter().map(|(name, v)| FileEntry {
         name: name.to_string(),
         size: v.manifest.disk_size,
     }));
     let (runtime, meta) = about.expect("at least a disk");
-    let header = bundle::Header {
+    let header = Header {
         orb: orb.id,
         runtime,
         meta,
         files: entries,
     };
     // It allows only names it knows, so all of them are files in `files`.
-    rt.check_import(orb, import.checkpoint.as_ref(), &header)
+    rt.check_import(orb, f.checkpoint.as_ref(), &header)
         .map_err(|e| anyhow!(e))?;
     for (name, data) in small {
         let path = files.join(name);

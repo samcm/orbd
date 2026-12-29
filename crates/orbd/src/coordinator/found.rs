@@ -425,7 +425,7 @@ impl Core {
                 };
                 // Two would run it.
                 let runs = *orb.observation.state.last_known() == StableOrbState::Running;
-                if runs && self.move_host(&orb.location, &orb).connected {
+                if runs && self.orb_host(&orb.location, &orb).connected {
                     let on = name(&orb.location);
                     let why = format!("{amp} runs on {on}: `orbd orb pause {amp}` it there first");
                     return no(reply, why);

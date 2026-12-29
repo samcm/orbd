@@ -420,16 +420,12 @@ struct AgentArgs {
     /// archives [default: 24].
     #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
     archive_after_hours: Option<u64>,
-    /// MiB/s that moves of orbs to and from this agent take of its network, together. 0: no
-    /// limit [default: 80, two thirds of a 1 Gb/s link].
-    #[arg(long, env = "ORBD_MOVE_MIB_S")]
-    move_mib_s: Option<u32>,
     /// Whether this agent's orbs use the coordinator's store, if it has one: `on` or `off`.
     /// Off, they sleep and wake here only, and none is sent to the store or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
     store: orbd::config::agent::StoreUse,
-    /// Memory of orbs moved here asleep: `accept` or `refuse` it. An orb whose memory is
-    /// refused moves only with --lose-processes.
+    /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
+    /// such an orb can only boot here from its disk, without its programs.
     #[arg(long, env = "ORBD_MOVE_MEMORY", value_enum, default_value_t)]
     move_memory: orbd::config::agent::MoveMemory,
     /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
@@ -867,7 +863,6 @@ fn main() -> anyhow::Result<()> {
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
             s.archive_after =
                 orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
-            s.move_rate = orbd::config::agent::AgentSection::move_rate_mib(a.move_mib_s);
             s.store = a.store;
             s.move_memory = a.move_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(

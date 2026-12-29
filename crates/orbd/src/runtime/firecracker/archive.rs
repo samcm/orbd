@@ -14,8 +14,7 @@
 //! restore the same way round. With both present the disk wins (the archive, written
 //! from it, is removed). Leftover `.tmp` files are removed when the runtime starts,
 //! before anything can be writing them. `zstd` compresses as the agent, at idle CPU and I/O
-//! priority; an archive may come from another agent (`moves`), so it is unpacked in the
-//! orb's jail, through a pipe that takes no more than the disk's size.
+//! priority; an archive holds what an orb wrote, so it is unpacked in the orb's jail, through a pipe that takes no more than the disk's size.
 //!
 //! Neither takes the filesystem below the agent's disk reserve: an archive is stopped
 //! (the disk left as it was) when the free space would go below it or when it would not

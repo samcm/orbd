@@ -8,7 +8,7 @@
 //! names the same and the files are as they were then, by their sizes and times. So whatever a
 //! host missed while it was away, or a crash left behind, never starts as something it is not.
 
-use super::moves::{dir, failed, remove_dir, runtime_failure, track, would_take};
+use super::arrivals::{failed, make_dir, remove_dir, runtime_failure, track, would_take};
 use super::{Shared, db, executor, maintenance};
 use crate::model::{
     CommandFailure, FailureCode, Fetch, OrbDefinition, OrbId, OrbState, StableOrbState, wire,
@@ -207,8 +207,7 @@ async fn have(
     if !give_up(sh, o).await.map_err(|e| failed(format!("{e:#}")))? {
         return Err(failed("this agent used the orb since"));
     }
-    let i = &f.import;
-    let rt = would_take(sh, orb, i.bytes, i.spare).await?;
+    let rt = would_take(sh, orb, f.bytes, f.spare).await?;
     let d = orb.clone();
     sh.db
         .call(move |c| db::begin_fetch(c, &d))
@@ -219,7 +218,7 @@ async fn have(
         clear(sh, orb).await.map_err(|e| failed(format!("{e:#}")))?;
     }
     // Empty, or of no use.
-    let _ = remove_dir(dir(sh, f.id)).await;
+    let _ = remove_dir(sh, Some(f.id)).await;
     super::remeasure(sh);
     r
 }
@@ -231,22 +230,18 @@ async fn fetch(
     f: &Fetch,
     cancel: &CancellationToken,
 ) -> Result<(), CommandFailure> {
-    let (orb, i) = (&o.orb, &f.import);
-    let from = i.restore.as_ref().ok_or_else(|| failed("from nowhere"))?;
+    let orb = &o.orb;
     // The room to wake it is held with the rest while it arrives.
-    let bytes = i.bytes.saturating_add(i.spare);
-    let Some((_, written, _end)) = track(sh, f.id, bytes) else {
+    let bytes = f.bytes.saturating_add(f.spare);
+    let Some((written, _end)) = track(sh, f.id, bytes) else {
         return Err(failed("it is being fetched"));
     };
-    let dir = dir(sh, f.id);
+    let dir = make_dir(sh, f.id).map_err(failed)?;
     let files = dir.join("files");
-    for d in [&sh.config.agent.state_dir.join("moves"), &dir] {
-        orbd_vm::fsutil::create_private_dir_durable(d).map_err(failed)?;
-    }
     orbd_vm::fsutil::create_private_dir(&files).map_err(failed)?;
     let started = Instant::now();
-    let cp = i.checkpoint.as_ref();
-    let header = super::backup::fetch(sh, rt, f.id, orb, i, from, &files, &written, cancel)
+    let cp = f.checkpoint.as_ref();
+    let header = super::backup::fetch(sh, rt, orb, f, &files, &written, cancel)
         .await
         .map_err(|e| failed(format!("{e:#}")))?;
     crate::crash_point!("agent::copy::fetched");
@@ -264,9 +259,10 @@ async fn fetch(
         .await
         .map_err(runtime_failure)?;
     crate::crash_point!("agent::copy::published");
-    let (d, import, now) = (orb.clone(), i.clone(), crate::model::unix_ms_now());
+    let (d, now) = (orb.clone(), crate::model::unix_ms_now());
+    let (generation, checkpoint, next) = (f.generation, f.checkpoint.clone(), f.next_checkpoint);
     sh.db
-        .call(move |c| db::put_fetched(c, &d, &import, now))
+        .call(move |c| db::put_fetched(c, &d, generation, checkpoint.as_ref(), next, now))
         .await
         .map_err(failed)?;
     let version = o.keep.clone();
@@ -293,11 +289,10 @@ async fn fetch(
     Ok(())
 }
 
-/// Removes all that a fetch left of the orb.
+/// Removes all that is left of a copy that was being fetched, or given up.
 async fn clear(sh: &Arc<Shared>, orb: &OrbDefinition) -> Result<()> {
     let id = orb.id;
     let rt = executor::runtime_for(sh, orb).context("no such runtime here")?;
-    rt.discard_import(id, true).await?;
     let until = Instant::now() + DELETE_BUDGET;
     rt.delete(id, &maintenance::context(id, 0, until, until))
         .await?;
@@ -306,33 +301,30 @@ async fn clear(sh: &Arc<Shared>, orb: &OrbDefinition) -> Result<()> {
     Ok(())
 }
 
-/// At startup, before any order: nothing stays of what was being fetched. The coordinator says
-/// it again if it still wants it.
+/// At startup, before any order: nothing stays of what was being fetched or deleted. The
+/// coordinator says it again if it still wants it.
 pub(super) async fn recover(sh: &Arc<Shared>) -> Result<()> {
     for orb in sh.db.call(|c| db::fetches(c)).await? {
         if let Err(e) = clear(sh, &orb).await {
             tracing::warn!(orb = %orb.id, error = %format!("{e:#}"), "removing part of a copy");
         }
     }
+    let _ = remove_dir(sh, None).await;
     Ok(())
 }
 
 /// Deletes all this host has of the orb, unless it may be more than a copy.
 async fn give_up(sh: &Arc<Shared>, o: &Order) -> Result<bool> {
-    let (id, generation, keep) = (o.orb.id, o.generation, o.keep.clone());
+    let (orb, generation, keep) = (o.orb.clone(), o.generation, o.keep.clone());
     // First, so that what a crash leaves half deleted is known as no copy.
-    if !sh
+    let gives = sh
         .db
-        .call(move |c| db::give_up_copy(c, id, generation, &keep))
-        .await?
-    {
+        .call(move |c| db::give_up_copy(c, &orb, generation, &keep));
+    if !gives.await? {
         return Ok(false);
     }
     crate::crash_point!("agent::copy::given_up");
-    let rt = executor::runtime_for(sh, &o.orb).context("no such runtime here")?;
-    let until = Instant::now() + DELETE_BUDGET;
-    rt.delete(id, &maintenance::context(id, 0, until, until))
-        .await?;
+    clear(sh, &o.orb).await?;
     sh.orb_deleted.notify_one();
     super::remeasure(sh);
     Ok(true)

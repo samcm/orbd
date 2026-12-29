@@ -12,17 +12,16 @@
 //! * `fake::<method>::after_effect=return` aborts the process right after the effect was
 //!   persisted (crash point).
 //!
-//! An orb may have a payload, `<orb id>.disk`, which only tests write: it moves with the
+//! An orb may have a payload, `<orb id>.disk`, which only tests write: it goes with the
 //! orb to another agent, as a VM's disk does.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
 //! `clone_disk`, `delete`, `bootstrap`, `resync`.
 
 use super::{
-    BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, OpContext, Runtime,
-    RuntimeCapabilities, RuntimeError, RuntimeObservation, StartSource,
+    BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, Header, OpContext, Runtime,
+    RuntimeCapabilities, RuntimeError, RuntimeObservation, Source, StartSource,
 };
-use crate::bundle::{Header, Source};
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
     OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
@@ -143,8 +142,8 @@ pub struct FakeRuntime {
     arch: crate::model::Arch,
     egress_policy: bool,
     restore_keeps_checkpoint: bool,
-    /// What [`Runtime::moves`] says.
-    moves: Option<String>,
+    /// Its [`StoreSupport::memory`]; None: it does not use the store.
+    memory: Option<String>,
     /// Serializes read-modify-write of state files (held only for sync file IO).
     lock: Mutex<()>,
 }
@@ -158,7 +157,7 @@ impl FakeRuntime {
             arch: config.arch,
             egress_policy: config.egress_policy,
             restore_keeps_checkpoint: config.restore_keeps_checkpoint,
-            moves: (!config.no_moves).then(|| match config.restore_identity.as_str() {
+            memory: (!config.no_store).then(|| match config.restore_identity.as_str() {
                 "" => "fake".into(),
                 i => i.into(),
             }),
@@ -461,10 +460,6 @@ impl Runtime for FakeRuntime {
         Ok(ProjectSnapshotRef { key: key.clone() })
     }
 
-    fn moves(&self) -> Option<String> {
-        self.moves.clone()
-    }
-
     async fn export(
         &self,
         orb: &OrbDefinition,
@@ -505,7 +500,7 @@ impl Runtime for FakeRuntime {
     }
 
     fn store(&self) -> Result<StoreSupport, String> {
-        match &self.moves {
+        match &self.memory {
             Some(memory) => Ok(StoreSupport {
                 disks: "fake/1".into(),
                 memory: memory.clone(),
@@ -590,33 +585,6 @@ impl Runtime for FakeRuntime {
             std::fs::File::open(fake_dir(&self.state_dir))?.sync_all()
         };
         publish().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
-    }
-
-    fn has_disk(&self, _orb: OrbId) -> bool {
-        fail::fail_point!("fake::has_disk", |_| false);
-        true
-    }
-
-    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        fail::fail_point!("fake::discard_import", |a| Err(RuntimeError::Other(
-            injected(a)
-        )));
-        if !placed {
-            return Ok(());
-        }
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        for f in [
-            payload_file(&self.state_dir, orb),
-            orb_file(&self.state_dir, orb),
-        ] {
-            match std::fs::remove_file(f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(RuntimeError::Other(format!("fake import: {e}")));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {

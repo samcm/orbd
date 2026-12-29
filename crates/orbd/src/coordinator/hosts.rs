@@ -2,9 +2,7 @@
 
 use super::core::{Core, current_egress, gib};
 use super::store;
-use crate::backend::{
-    Availability, ComputeBackend, MoveHost, PlacementCandidate, PlacementRequest,
-};
+use crate::backend::{Availability, ComputeBackend, OrbHost, PlacementCandidate, PlacementRequest};
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -120,10 +118,10 @@ impl Core {
         }
     }
 
-    pub(super) fn move_host(&self, at: &Location, orb: &OrbRecord) -> MoveHost {
+    pub(super) fn orb_host(&self, at: &Location, orb: &OrbRecord) -> OrbHost {
         self.backends
             .get(at.backend_id())
-            .and_then(|b| b.move_host(at, &orb.spec.template.target))
+            .and_then(|b| b.orb_host(at, &orb.spec.template.target))
             .unwrap_or_default()
     }
 

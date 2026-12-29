@@ -275,7 +275,16 @@ impl World {
             self.job("pause", orb);
         }
         for (orb, name) in ORBS.iter().enumerate() {
-            if self.spawn(orb).code != 0 {
+            let mut j = self.spawn(orb);
+            // Paused after a delete that failed: only an operator's word loses what it did since.
+            if j.stderr
+                .contains("orbd keeps the orb and starts no new one")
+            {
+                let delete = ["orb", "delete", "--force", name];
+                assert_ok(&self.c.admin(&delete), "as it says");
+                j = self.spawn(orb);
+            }
+            if j.code != 0 {
                 self.fail(&format!("{name} does not start any more"));
             }
             self.job("pause", orb);

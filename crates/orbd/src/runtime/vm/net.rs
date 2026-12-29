@@ -40,7 +40,7 @@
 //! open them); the addresses the agent's DNS proxy resolved for the orb's allowlisted
 //! names (set `resolved<i>`, each with a timeout) accept on the policy's ports;
 //! everything else is dropped, TCP packets that open no connection with a reset to the orb
-//! (`egress_reset`): it moved here with the connection, or its policy changed. All ends go
+//! (`egress_reset`): it came here with the connection, or its policy changed. All ends go
 //! through `egress_accept`, `egress_drop` and `egress_reset`, which log restricted verdicts for
 //! the flow log. The proxy listens on [`DNS_PROXY`] on
 //! the agent's loopback, reachable (port 53) only from restricted orbs (set
@@ -131,7 +131,7 @@ impl NetAttachment {
         Ok(att)
     }
 
-    /// The attachment of an orb moved here from another host: its guest keeps the
+    /// The attachment of an orb that ran on another host: its guest keeps the
     /// addresses `from` gave it (a restored guest has them configured), on an index of
     /// this host. `from` is another host's word: anything [`tap`](Self::tap) could not
     /// have made is refused.
@@ -570,7 +570,7 @@ fn restricted_rules(index: u32, policy: &EgressPolicy, mark: u32, agent: &Egress
             }
         }
     }
-    // A connection from before the orb was moved here (or its policy changed): the orb hears
+    // A connection from before the orb came here (or its policy changed): the orb hears
     // that it is gone, or it would wait for minutes. Nothing leaves the host for it.
     rules.push("tcp flags & (syn | rst) == 0x0 goto egress_reset".to_owned());
     rules.push("goto egress_drop".to_owned());

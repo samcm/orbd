@@ -24,7 +24,6 @@ pub(crate) mod backup;
 pub(crate) mod capabilities;
 mod registry;
 mod server;
-mod transfer;
 
 use super::{
     Availability, BackendError, BackendEvent, BackendHandle, CancelRequest, CapabilityError,
@@ -77,8 +76,6 @@ struct Inner {
     state: Mutex<State>,
     control_tx: mpsc::UnboundedSender<BackendEvent>,
     log_tx: mpsc::Sender<BackendEvent>,
-    /// Contents of orbs on their way between two agents.
-    transfers: transfer::Transfers,
     orb_types: Vec<OrbType>,
     /// There is a command that wakes agents for new orbs.
     wakes_agents: bool,
@@ -300,7 +297,6 @@ impl FleetBackend {
             state: Mutex::new(state),
             control_tx,
             log_tx,
-            transfers: Default::default(),
             orb_types: OrbType::all(config)?,
             wakes_agents: config.wake.is_some(),
             backups,
@@ -811,10 +807,6 @@ impl Inner {
                     _ => return Err(wire::WireError(format!("cancel status {}", c.status))),
                 }
             }
-            E::Move(r) => self.emit(BackendEvent::Move {
-                location: self.location(agent),
-                report: (&r).try_into()?,
-            }),
             E::Saved(s) => {
                 let orb = |o: &pb::SavedOrb| Ok((wire::orb_id(&o.orb_id)?, o.generation));
                 self.emit(BackendEvent::Saved {
@@ -894,7 +886,6 @@ fn event_type(ev: &pb::agent_event::Event) -> &'static str {
         E::Completed(_) => "completed",
         E::CancelResult(_) => "cancel_result",
         E::Reconcile(_) => "reconcile",
-        E::Move(_) => "move",
         E::Saved(_) => "saved",
         E::Copies(_) => "copies",
     }
@@ -1172,7 +1163,7 @@ impl ComputeBackend for FleetBackend {
         self.inner.lock().agents.get(&agent)?.pool()
     }
 
-    fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {
+    fn orb_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::OrbHost> {
         let ExecutionTarget::Fleet { runtime } = target else {
             return None;
         };
@@ -1182,7 +1173,7 @@ impl ComputeBackend for FleetBackend {
         let slot = st.agents.get(&agent)?;
         let hello = slot.hello.as_ref();
         let runtime = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
-        Some(super::MoveHost {
+        Some(super::OrbHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
             away: match (&slot.session, &slot.heartbeat) {
@@ -1194,41 +1185,19 @@ impl ComputeBackend for FleetBackend {
             refused: runtime
                 .and_then(|r| r.store.as_ref())
                 .map_or_else(String::new, |s| s.refused.clone()),
-            support: runtime
-                .and_then(|r| r.moves.as_ref())
-                .map(|m| crate::model::MoveSupport {
-                    format: m.format,
-                    restore_identity: m.restore_identity.clone(),
-                }),
             pool: slot.pool(),
         })
     }
 
-    fn move_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::MoveHost)> {
+    fn orb_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::OrbHost)> {
         let agents: Vec<AgentId> = self.inner.lock().agents.keys().cloned().collect();
         let at = |agent_id| Location::Fleet {
             backend_id: self.id().clone(),
             agent_id,
         };
         let all = agents.into_iter().map(at);
-        all.filter_map(|l| self.move_host(&l, target).map(|h| (l, h)))
+        all.filter_map(|l| self.orb_host(&l, target).map(|h| (l, h)))
             .collect()
-    }
-
-    fn move_order(
-        &self,
-        location: &Location,
-        order: crate::model::MoveOrder,
-    ) -> Result<(), BackendError> {
-        let agent = self.inner.agent_of(location)?;
-        let order =
-            wire::move_order_pb(&order, self.inner.controller_epoch).map_err(to_bytes_err)?;
-        self.inner.send_to(
-            &agent,
-            pb::CoordinatorEvent {
-                event: Some(pb::coordinator_event::Event::Move(order)),
-            },
-        )
     }
 
     fn copy_order(
@@ -1277,25 +1246,6 @@ impl ComputeBackend for FleetBackend {
                 event: Some(pb::coordinator_event::Event::Saved(answer)),
             },
         )
-    }
-
-    fn open_transfer(
-        &self,
-        id: crate::model::MoveId,
-        from: &Location,
-        to: &Location,
-    ) -> Result<(), BackendError> {
-        let (from, to) = (self.inner.agent_of(from)?, self.inner.agent_of(to)?);
-        self.inner.transfers.open(id, from, to);
-        Ok(())
-    }
-
-    fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
-        self.inner.transfers.progress(id).unwrap_or_default()
-    }
-
-    fn close_transfer(&self, id: crate::model::MoveId) {
-        self.inner.transfers.close(id);
     }
 
     fn wake_releases(

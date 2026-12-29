@@ -303,7 +303,6 @@ impl Service {
     }
 }
 
-type OrbStream = Pin<Box<dyn Stream<Item = Result<pb::OrbPart, Status>> + Send>>;
 type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::CoordinatorEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -384,32 +383,6 @@ impl AgentControl for Service {
         Ok(Response::new(Box::pin(
             UnboundedReceiverStream::new(rx).map(Ok),
         )))
-    }
-
-    async fn send_orb(
-        &self,
-        request: Request<Streaming<pb::OrbPart>>,
-    ) -> Result<Response<pb::SendOrbResponse>, Status> {
-        let agent = self.agent_of(&request)?;
-        self.inner
-            .transfers
-            .send(&agent, request.into_inner())
-            .await?;
-        Ok(Response::new(pb::SendOrbResponse {}))
-    }
-
-    type FetchOrbStream = OrbStream;
-
-    async fn fetch_orb(
-        &self,
-        request: Request<pb::FetchOrbRequest>,
-    ) -> Result<Response<Self::FetchOrbStream>, Status> {
-        let agent = self.agent_of(&request)?;
-        let parts = self
-            .inner
-            .transfers
-            .fetch(&agent, &request.into_inner().move_id)?;
-        Ok(Response::new(Box::pin(parts)))
     }
 
     async fn sign_object(

@@ -15,7 +15,7 @@ use super::core::{Core, Only, Refusal, Step, demand, plus, refuse};
 use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
-use crate::backend::MoveHost;
+use crate::backend::OrbHost;
 use crate::backend::fleet::backup::{Handle, Stored};
 use crate::model::*;
 use anyhow::Result;
@@ -61,7 +61,7 @@ struct Failed {
 }
 
 struct Trip {
-    id: MoveId,
+    id: FetchId,
     at: Location,
     version: OrbVersion,
     memory: bool,
@@ -74,7 +74,11 @@ struct Trip {
 }
 
 /// What the trip `id` of `agent` is to fetch: of which orb, and which version.
-pub(crate) fn trip(c: &Connection, id: MoveId, agent: &str) -> Result<Option<(OrbId, OrbVersion)>> {
+pub(crate) fn trip(
+    c: &Connection,
+    id: FetchId,
+    agent: &str,
+) -> Result<Option<(OrbId, OrbVersion)>> {
     let sql = "SELECT orb_id, version FROM trips WHERE id = ?1 AND agent = ?2";
     let row: Option<(String, String)> = c
         .query_row(sql, params![id.to_string(), agent], |r| {
@@ -154,7 +158,7 @@ impl Core {
         reason: &str,
     ) -> Result<()> {
         let t = Trip {
-            id: MoveId::generate(),
+            id: FetchId::generate(),
             at: to.clone(),
             version: v.clone(),
             memory,
@@ -204,7 +208,7 @@ impl Core {
             Err(_) if self.pulls.started.elapsed() < SETTLE => return Ok(Ok(())),
             Err(e) => return away(format!("{e:#}")),
         };
-        let host = self.move_host(to, orb);
+        let host = self.orb_host(to, orb);
         if !host.connected && self.pulls.started.elapsed() < SETTLE {
             return Ok(Ok(()));
         }
@@ -299,7 +303,7 @@ impl Core {
     ) -> Result<std::result::Result<Option<(Location, bool)>, Refusal>> {
         let template = &orb.spec.template;
         let backend = self.backend_of(&orb.location);
-        let all = backend.map(|b| b.move_hosts(&template.target));
+        let all = backend.map(|b| b.orb_hosts(&template.target));
         let all: Vec<_> = all.unwrap_or_default();
         self.pulls.failed.retain(|_, f| {
             f.retain(|f| f.when.elapsed() < AVOID);
@@ -312,10 +316,9 @@ impl Core {
             .filter(|f| f.version == version && (s.memory.is_some() || !f.memory))
             .collect();
         let pool = self.home_pool(orb, &version).await?;
-        let at_home = |h: &MoveHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
-        let fits = |h: &MoveHost| {
-            at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs)
-        };
+        let at_home = |h: &OrbHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
+        let fits =
+            |h: &OrbHost| at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs);
         let mut closed = Vec::new();
         let there: Vec<_> = all
             .iter()
@@ -330,7 +333,7 @@ impl Core {
                 None => true,
             })
             .collect();
-        let restores = |h: &MoveHost| match (&s.memory, &h.store) {
+        let restores = |h: &OrbHost| match (&s.memory, &h.store) {
             (Some(m), Some(h)) => m.needs == h.memory,
             _ => false,
         };
@@ -356,7 +359,7 @@ impl Core {
             }
             // A closed one that has it is better than none that keeps its programs.
             for at in self.copies_of(orb, &version).await? {
-                let h = self.move_host(&at, orb);
+                let h = self.orb_host(&at, orb);
                 if let Some(c) = self.closed(&at)
                     && h.connected
                     && fits(&h)
@@ -509,7 +512,7 @@ impl Core {
                 let mut out = Vec::new();
                 for (orb, id, agent, version, memory) in rows {
                     if let Some(o) = store::get_orb(c, OrbId::parse(&orb)?)? {
-                        out.push((o, MoveId::parse(&id)?, agent, OrbVersion(version), memory));
+                        out.push((o, FetchId::parse(&id)?, agent, OrbVersion(version), memory));
                     }
                 }
                 Ok(out)
@@ -547,7 +550,7 @@ impl Core {
                 self.end_trip(id, None).await?;
                 continue;
             };
-            let host = self.move_host(&t.at, &orb);
+            let host = self.orb_host(&t.at, &orb);
             let Some(t) = self.pulls.trips.get_mut(&id) else {
                 continue;
             };
@@ -639,7 +642,7 @@ mod tests {
             "CREATE TABLE trips (orb_id TEXT, id TEXT, agent TEXT, version TEXT, memory INTEGER)",
         )
         .unwrap();
-        let (orb, id) = (OrbId::generate(), MoveId::generate());
+        let (orb, id) = (OrbId::generate(), FetchId::generate());
         c.execute(
             "INSERT INTO trips VALUES (?1, ?2, 'a', 'v', 1)",
             params![orb.to_string(), id.to_string()],
@@ -648,7 +651,7 @@ mod tests {
         let v = OrbVersion("v".into());
         assert_eq!(trip(&c, id, "a").unwrap(), Some((orb, v)));
         assert_eq!(trip(&c, id, "b").unwrap(), None);
-        assert_eq!(trip(&c, MoveId::generate(), "a").unwrap(), None);
+        assert_eq!(trip(&c, FetchId::generate(), "a").unwrap(), None);
         c.execute("DELETE FROM trips", []).unwrap();
         assert_eq!(trip(&c, id, "a").unwrap(), None);
     }

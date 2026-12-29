@@ -737,7 +737,7 @@ fn restore_and_kill(at_agent: bool, point: &str) {
     wait_until(LONG, &format!("[{point}] a wake"), || {
         c.dispatch("spawn", "amp-1", &[]).code == 0
     });
-    let left = std::fs::read_dir(state_dir(&c, B).join("moves"));
+    let left = std::fs::read_dir(state_dir(&c, B).join("arriving"));
     assert_eq!(left.map_or(0, |d| d.count()), 0, "[{point}] left behind");
 }
 
@@ -1028,6 +1028,10 @@ fn a_copy_of_a_deleted_orb_goes() {
     });
     c.kill_agent(A);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert!(has_orb(&c, A, id));
+    // Also if the agent dies halfway: it was no copy any more by then.
+    c.start_agent(A, "agent::copy::given_up=1*return");
+    c.wait_agent_crash(A, LONG);
     assert!(has_orb(&c, A, id));
     c.start_agent(A, "");
     wait_until(LONG, "the copy to go", || !has_orb(&c, A, id));
@@ -2349,7 +2353,7 @@ fn wake_elsewhere_and_kill(at_agent: bool, point: &str) {
     let same = std::fs::read(disk(&c, B)).unwrap() == was;
     assert!(same, "[{point}] the same disk");
     assert!(has_orb(&c, B, id), "[{point}]");
-    let left = std::fs::read_dir(state_dir(&c, B).join("moves"));
+    let left = std::fs::read_dir(state_dir(&c, B).join("arriving"));
     assert_eq!(left.map_or(0, |d| d.count()), 0, "[{point}] left behind");
 }
 

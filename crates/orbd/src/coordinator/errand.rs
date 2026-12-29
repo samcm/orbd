@@ -14,7 +14,7 @@ use super::core::{Core, Refusal, gib, state_label};
 use super::hosts::{OrbReply, name, not_ours, other_pool};
 use super::store;
 use super::types::*;
-use crate::backend::MoveHost;
+use crate::backend::OrbHost;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -305,7 +305,7 @@ impl Core {
                 "orbs move only through the store: {why}"
             ))));
         }
-        let host = self.move_host(to, orb);
+        let host = self.orb_host(to, orb);
         let (needs, memory, bytes) = match (stored, &self.backups) {
             (Some(v), Some(store)) => match store.stored(orb.id, v).await {
                 Ok(s) => {
@@ -315,7 +315,7 @@ impl Core {
                 Err(e) => return Ok(Err(GrpcStatus::unavailable(format!("{e:#}")))),
             },
             _ => {
-                let (from, source) = (name(&orb.location), self.move_host(&orb.location, orb));
+                let (from, source) = (name(&orb.location), self.orb_host(&orb.location, orb));
                 if !source.connected {
                     return Ok(Err(GrpcStatus::unavailable(format!(
                         "{from} is not connected"
@@ -374,7 +374,7 @@ impl Core {
     ) -> Result<Checked> {
         let its = name(to);
         let backend = self.backend_of(to);
-        let host = backend.and_then(|b| b.move_host(to, &orb.spec.template.target));
+        let host = backend.and_then(|b| b.orb_host(to, &orb.spec.template.target));
         let Some(host) = host.filter(|h| !h.removed) else {
             return Ok(Err(GrpcStatus::not_found(format!("no agent {its}"))));
         };
@@ -397,7 +397,7 @@ impl Core {
         }
         let source = match orb.location.stored() {
             Some(v) => self.home_pool(orb, v).await?,
-            None => match self.move_host(&orb.location, orb).pool {
+            None => match self.orb_host(&orb.location, orb).pool {
                 // Of an agent that is gone, or was never known here.
                 None => self.pool_of_type(orb),
                 its => its,
@@ -442,9 +442,9 @@ impl Core {
             }));
         }
         let its = name(&e.to);
-        let MoveHost {
+        let OrbHost {
             connected, store, ..
-        } = self.move_host(&e.to, orb);
+        } = self.orb_host(&e.to, orb);
         let last = last.unwrap_or_else(|| "for a reason that is not known any more".into());
         let Some(v) = orb.location.stored() else {
             let at = name(&orb.location);
@@ -623,7 +623,7 @@ impl Core {
 
     async fn errand_pool(&self, to: &Location, id: OrbId) -> Result<Option<PoolId>> {
         let orb = self.db.call(move |c| store::get_orb(c, id)).await?;
-        Ok(orb.and_then(|o| self.move_host(to, &o).pool))
+        Ok(orb.and_then(|o| self.orb_host(to, &o).pool))
     }
 
     pub(super) async fn tick_errands(&mut self) -> Result<()> {

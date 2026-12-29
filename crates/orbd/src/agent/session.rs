@@ -132,16 +132,16 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), r.moves(), store_support(sh, &**r)))
+        .map(|r| (r.capabilities(), store_support(sh, &**r)))
         .collect();
-    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, moves, store)| pb::RuntimeInfo {
+            .map(|(c, store)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -150,10 +150,6 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                 project_snapshots: c.project_snapshots,
                 arch: pb::Arch::from(c.arch) as i32,
                 egress_policy: c.egress_policy,
-                moves: moves.map(|restore_identity| pb::MoveSupport {
-                    format: crate::bundle::VERSION,
-                    restore_identity,
-                }),
                 store: Some(match store {
                     Ok(s) => pb::StoreSupport {
                         refused: String::new(),
@@ -339,7 +335,6 @@ async fn session_loop(
             .await;
     }
     super::copies::report(sh, None).await?;
-    super::moves::reports(sh, None).await?;
     sh.send_control(heartbeat(sh));
     super::maintenance::ask(sh);
     let every = Duration::from_millis(heartbeat_ms.max(50));
@@ -370,7 +365,6 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Command(d)) => handle_delivery(sh, d).await?,
         Some(E::Cancel(c)) => handle_cancel(sh, c).await?,
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
-        Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
         Some(E::Check(o)) => super::backup::check(sh, o),
         Some(E::Copy(o)) => super::copies::handle(sh, o).await?,
@@ -558,8 +552,6 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
             // Before the refusal, for the coordinator to know where else to start it.
             super::copies::report(sh, Some(orb_id)).await?;
             sh.send_control(rejected_event(key.into(), f.code, f.message));
-            // Maybe because it is not this agent's now, which the coordinator should know.
-            super::moves::reports(sh, Some(orb_id)).await?;
         }
         Decision::Replay(r) => {
             sh.send_control(accepted_event(key.into()));
@@ -715,13 +707,6 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
                 }
                 rows.extend(listed.into_iter().take(RECONCILE_PAGE));
             }
-            // That it is deleted here says nothing of an orb that went to another agent.
-            let mut away = Vec::new();
-            for r in &rows {
-                away.push(db::moved_away(c, r.orb_id)?);
-            }
-            let mut away = away.into_iter();
-            rows.retain(|_| !away.next().expect("one each"));
             let (mut definitions, mut copies) = (Vec::new(), HashMap::new());
             if all {
                 for r in &rows {

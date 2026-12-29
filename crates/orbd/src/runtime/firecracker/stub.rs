@@ -1,7 +1,7 @@
 //! Sleeps of orbs whose Firecracker and guest are stubs: what a real one does only at its
 //! limits (a disk that is slow for minutes) or not at all (another build of itself).
 
-use super::moves::tests::{header, orb};
+use super::stored::tests::{header, orb};
 use super::*;
 use crate::runtime::vm::SAVES;
 use orbd_proto::guest::v1 as gpb;

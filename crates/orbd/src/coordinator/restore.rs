@@ -104,7 +104,7 @@ impl Core {
         let Some(backend) = self.backend_of(&orb.location) else {
             bail!("backend {} not configured", orb.location.backend_id());
         };
-        let hosts = backend.move_hosts(&orb.spec.template.target).into_iter();
+        let hosts = backend.orb_hosts(&orb.spec.template.target).into_iter();
         let there: Vec<_> = hosts.filter(|(_, h)| h.connected).collect();
         let (id, tx) = (orb.id, self.self_tx.clone());
         tokio::spawn(async move {
@@ -331,7 +331,7 @@ impl Core {
             if let Err(status) = self.may_go(&orb, &to, r.though.change_pool).await? {
                 return Ok(Err(status));
             }
-            let needs = self.move_host(&to, &orb).store.map(|s| s.needs);
+            let needs = self.orb_host(&to, &orb).store.map(|s| s.needs);
             if needs.as_ref() != Some(&r.found.record.needs) {
                 return no(format!("{} does not run such orbs", name(&to)));
             }
@@ -352,7 +352,7 @@ impl Core {
         let backend = self.backend_of(&orb.location);
         let host = |at: &Location| {
             let b = backend.as_ref()?;
-            b.move_host(at, &orb.spec.template.target)
+            b.orb_host(at, &orb.spec.template.target)
         };
         for at in had {
             let from = name(at);
@@ -377,7 +377,7 @@ impl Core {
         }
         if elsewhere && r.found.used_ms.is_some() && !r.though.old_host_off {
             let hosts = backend.iter();
-            let hosts = hosts.flat_map(|b| b.move_hosts(&orb.spec.template.target));
+            let hosts = hosts.flat_map(|b| b.orb_hosts(&orb.spec.template.target));
             let away: Vec<String> = hosts
                 .filter(|(_, h)| !h.connected && !h.removed)
                 .map(|(at, _)| name(&at))
@@ -422,7 +422,7 @@ impl Core {
             }
         }
         // One that connected, or left, since it was asked.
-        let hosts = backend.map(|b| b.move_hosts(&orb.spec.template.target));
+        let hosts = backend.map(|b| b.orb_hosts(&orb.spec.template.target));
         for (at, h) in hosts.unwrap_or_default() {
             if h.connected && !said.iter().any(|(l, _)| *l == at) {
                 return Err(format!("{} has just connected: try again", name(&at)));

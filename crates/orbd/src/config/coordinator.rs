@@ -145,8 +145,7 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit. The limit
-    /// of moves (`move_mib_s` of an agent) has no part in it.
+    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit.
     #[serde(default)]
     pub upload_mbit: u64,
     #[serde(default)]

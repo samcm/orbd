@@ -9,10 +9,13 @@
 //! commands, host paths or free-form VMM arguments from the coordinator.
 
 pub mod docker;
+mod export;
 pub mod fake;
 pub mod firecracker;
 pub mod qemu;
 pub mod vm;
+
+pub use export::{Export, FileEntry, Header, Source};
 
 use crate::model::{
     Arch, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef,
@@ -157,13 +160,6 @@ pub struct ArchiveInfo {
     /// A restore of it is running.
     #[serde(skip)]
     pub restoring: bool,
-}
-
-/// An orb as [`crate::bundle`] carries it (see [`Runtime::export`]).
-#[derive(Clone, Debug)]
-pub struct Export {
-    pub meta: serde_json::Value,
-    pub files: Vec<crate::bundle::Source>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,31 +354,16 @@ pub trait Runtime: Send + Sync {
         ctx: &OpContext,
     ) -> Result<ProjectSnapshotRef, RuntimeError>;
 
-    /// Whether the runtime can hand its orbs to other agents and take theirs
-    /// ([`export`](Self::export) and the imports below): `Some` of an identity, equal
-    /// between two hosts that can restore each other's memory checkpoints (empty: none
-    /// can).
-    fn moves(&self) -> Option<String> {
-        None
-    }
-
-    /// Whether the orb's disk itself is there, whole, and not only what is kept beside it:
-    /// another agent's copy may be deleted on that word.
-    fn has_disk(&self, _orb: OrbId) -> bool {
-        true
-    }
-
     /// The files that make up a stopped orb, with its checkpoint `checkpoint` if given
-    /// (an error if it cannot be restored), and the runtime's description of it, for
-    /// [`crate::bundle`]. The orb must stay as it is while they are read; the caller (its
-    /// fence, see `agent::moves`) sees to that. An archived disk is exported as it is.
+    /// (an error if it cannot be restored), and the runtime's description of it, for the
+    /// store. The orb must stay as it is while they are read; the caller sees to that.
     async fn export(
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
         _ctx: &OpContext,
     ) -> Result<Export, RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
     /// How its orbs are kept in the store. Err: why they are not, for operators.
@@ -391,13 +372,13 @@ pub trait Runtime: Send + Sync {
         Err(format!("{} orbs cannot be stored yet", kind.as_str()))
     }
 
-    /// Judges the header of an export received for `orb`, before any of its data is
+    /// Judges the header of what is fetched for `orb`, before any of its data is
     /// written. It comes from another host: nothing in it is trusted.
     fn check_import(
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
-        _header: &crate::bundle::Header,
+        _header: &Header,
     ) -> Result<(), String> {
         Err("this runtime takes no orbs from other hosts".into())
     }
@@ -410,10 +391,10 @@ pub trait Runtime: Send + Sync {
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
-        _header: crate::bundle::Header,
+        _header: Header,
         _dir: &std::path::Path,
     ) -> Result<(), RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
     /// Makes the orb staged in `dir` exist, atomically and durably. Safe to call again
@@ -423,18 +404,11 @@ pub trait Runtime: Send + Sync {
         _orb: OrbId,
         _dir: &std::path::Path,
     ) -> Result<(), RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
-    /// Gives up what [`stage_import`](Self::stage_import) claimed for an orb that never
-    /// became one here. What is in the orb's place is removed only if it was put there by
-    /// [`publish_import`](Self::publish_import) (`placed`). Idempotent; the caller removes
-    /// `dir`.
-    async fn discard_import(&self, _orb: OrbId, _placed: bool) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    /// Removes everything for the orb. Idempotent.
+    /// Removes everything for the orb, also what [`stage_import`](Self::stage_import) claimed
+    /// for one that never became one here. Idempotent.
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError>;
 
     /// Guest control adapter for this runtime (Docker: exec; VMs: vsock).

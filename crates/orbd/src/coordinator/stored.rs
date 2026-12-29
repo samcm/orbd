@@ -225,7 +225,7 @@ impl Core {
             if starts && errand.is_some_and(|to| *to != at) {
                 continue;
             }
-            let (host, its) = (self.move_host(&at, orb), super::hosts::name(&at));
+            let (host, its) = (self.orb_host(&at, orb), super::hosts::name(&at));
             let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
             if let (Some(p), Some(pool)) = (&host.pool, &pool)
                 && p != pool

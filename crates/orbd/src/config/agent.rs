@@ -168,12 +168,9 @@ pub struct AgentSection {
     pub archive_after: Option<std::time::Duration>,
     /// What one VM orb may take of its host.
     pub orb_limits: OrbLimits,
-    /// Bytes a second that moves of orbs to and from this agent take of its network
-    /// together (`ORBD_MOVE_MIB_S`; 0: no limit).
-    pub move_rate: u64,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
     pub store: StoreUse,
-    /// Which orbs' memory it takes from other agents (`ORBD_MOVE_MEMORY`).
+    /// Whether it takes memory that other agents stored (`ORBD_MOVE_MEMORY`).
     pub move_memory: MoveMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
     pub vmm_jail: JailMode,
@@ -650,7 +647,6 @@ impl AgentSection {
             sleep_hold: Self::sleep_hold_minutes(None),
             archive_after: Self::archive_after_hours(None),
             orb_limits: OrbLimits::default(),
-            move_rate: Self::move_rate_mib(None),
             store: StoreUse::default(),
             move_memory: MoveMemory::default(),
             vmm_jail: JailMode::On,
@@ -677,11 +673,6 @@ impl AgentSection {
             .map(|m| std::time::Duration::from_secs(m.saturating_mul(60)))
     }
 
-    /// `ORBD_MOVE_MIB_S` in bytes: unset is [`DEFAULT_MOVE_MIB_S`], 0 no limit.
-    pub fn move_rate_mib(mib_s: Option<u32>) -> u64 {
-        u64::from(mib_s.unwrap_or(DEFAULT_MOVE_MIB_S)) << 20
-    }
-
     /// `ORBD_ARCHIVE_AFTER_HOURS`: unset is [`DEFAULT_ARCHIVE_AFTER_HOURS`], 0 off.
     pub fn archive_after_hours(hours: Option<u64>) -> Option<std::time::Duration> {
         Some(hours.unwrap_or(DEFAULT_ARCHIVE_AFTER_HOURS))
@@ -689,9 +680,6 @@ impl AgentSection {
             .map(|h| std::time::Duration::from_secs(h.saturating_mul(3600)))
     }
 }
-
-/// Two thirds of a 1 Gb/s link, which a move fills otherwise: the rest is for the orbs.
-pub const DEFAULT_MOVE_MIB_S: u32 = 80;
 
 /// Whether this agent's orbs use the store: `Off` keeps all of them on it, as without a store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -914,9 +902,9 @@ pub struct FakeRuntimeConfig {
     /// default.
     #[serde(default)]
     pub restore_keeps_checkpoint: bool,
-    /// Take no part in moves of orbs between agents, like Docker and QEMU. Off by default.
+    /// Do without the store, like Docker and QEMU. Off by default.
     #[serde(default)]
-    pub no_moves: bool,
+    pub no_store: bool,
     /// Fake hosts with the same name here can restore each other's memory checkpoints
     /// after a move.
     #[serde(default)]

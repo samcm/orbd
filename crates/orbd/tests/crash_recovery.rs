@@ -882,8 +882,7 @@ fn a_saved_orb_that_is_elsewhere_stays_asleep() {
     c.kill_coordinator();
     db(&c)
         .execute_batch(
-            "DROP TRIGGER orbs_location_moves;
-             UPDATE orbs SET location_json = replace(location_json, 'agent-a', 'agent-b');",
+            "UPDATE orbs SET location_json = replace(location_json, 'agent-a', 'agent-b');",
         )
         .unwrap();
     c.start_coordinator("");

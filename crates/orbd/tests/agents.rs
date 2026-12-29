@@ -1301,11 +1301,10 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
         let channel = to.tls_config(tls).unwrap().connect_lazy();
         AgentControlClient::new(channel)
     };
-    let fetch = |with: Option<Identity>| {
+    let ask = |with: Option<Identity>| {
         rt.block_on(async {
-            let move_id = String::new();
             let mut to = client(with);
-            let got = to.fetch_orb(pb::FetchOrbRequest { move_id }).await;
+            let got = to.sign_object(pb::SignObjectRequest::default()).await;
             got.expect_err("refused").code()
         })
     };
@@ -1322,8 +1321,8 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
     };
     let identity = |cert: &str| Some(Identity::from_pem(cert, &key));
     use tonic::Code::{InvalidArgument, PermissionDenied, ResourceExhausted, Unauthenticated};
-    assert_eq!(fetch(None), Unauthenticated);
-    let refused = fetch(identity(&cert));
+    assert_eq!(ask(None), Unauthenticated);
+    let refused = ask(identity(&cert));
     assert!(
         ![InvalidArgument, Unauthenticated].contains(&refused),
         "{refused}"
@@ -1350,7 +1349,7 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
     assert_eq!(logged("no such agent"), 1);
     assert_eq!(logged("version is too old"), 1);
     let new = orbd::pki::der_to_pem("CERTIFICATE", &new[0]);
-    let taken = fetch(identity(&new));
+    let taken = ask(identity(&new));
     assert_ne!(taken, Unauthenticated, "it is let in with the new one");
     assert_ne!(taken, refused, "it is let in with the new one");
 

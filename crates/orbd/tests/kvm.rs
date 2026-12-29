@@ -3352,7 +3352,6 @@ fn a_moved_orb_keeps_its_restricted_egress() {
     assert_eq!(got["denied.orbd.test:443"], "unresolved");
     let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
     assert!(log.contains("not on the orb type's egress list"), "{log}");
-    assert!(!table(None).contains(": goto egress"), "{}", table(None));
 
     // And back, where the internet is.
     move_to("agent-a");
@@ -3363,4 +3362,10 @@ fn a_moved_orb_keeps_its_restricted_egress() {
     let t = table(None);
     assert_eq!(t.matches(": goto egress").count(), 1, "{t}");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    // An agent's rules for an orb go with its copy of it.
+    wait_until(Duration::from_secs(30), "no rules left", || {
+        [None, Some(&*second.netns)]
+            .iter()
+            .all(|n| !table(*n).contains(": goto egress"))
+    });
 }

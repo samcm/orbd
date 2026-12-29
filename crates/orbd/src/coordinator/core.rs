@@ -1952,7 +1952,7 @@ impl Core {
         }
         if available.is_empty() {
             // Which pool these are in, and what they can run, is not known.
-            let hosts = backend.move_hosts(&offering.spec.target);
+            let hosts = backend.orb_hosts(&offering.spec.target);
             seen.closed |= !closed.is_empty();
             seen.may_come |=
                 cands.iter().any(able) || hosts.iter().any(|(_, h)| !h.removed && !h.connected);
@@ -2480,8 +2480,6 @@ impl Core {
                     asking.abort();
                 }
             }
-            // Agents have no part in moves any more: the next commit takes theirs away.
-            BackendEvent::Move { .. } => {}
             BackendEvent::Saved { location, orbs } => {
                 for (orb, generation) in orbs {
                     self.saved_orb(&location, orb, generation).await?;

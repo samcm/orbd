@@ -59,7 +59,7 @@ mod api;
 mod archive;
 mod guest;
 mod hold;
-mod moves;
+mod stored;
 #[cfg(all(test, target_os = "linux"))]
 mod stub;
 
@@ -1442,7 +1442,7 @@ impl FirecrackerRuntime {
             self.kill(orb.id, &proc).await?;
             return Err(e);
         }
-        if dir.join(moves::IMPORTED).exists()
+        if dir.join(stored::IMPORTED).exists()
             && let Err(e) = self.expected_vm(orb.id, &recipe, &api).await
         {
             self.kill(orb.id, &proc).await?;
@@ -1860,10 +1860,6 @@ impl Runtime for FirecrackerRuntime {
         self
     }
 
-    fn moves(&self) -> Option<String> {
-        Some(self.restore_identity())
-    }
-
     async fn export(
         &self,
         orb: &OrbDefinition,
@@ -1885,33 +1881,24 @@ impl Runtime for FirecrackerRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
-        header: &crate::bundle::Header,
+        header: &super::Header,
     ) -> Result<(), String> {
-        moves::check(orb, checkpoint, header).map(|_| ())
+        stored::check(orb, checkpoint, header).map(|_| ())
     }
 
     async fn stage_import(
         &self,
         orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
-        header: crate::bundle::Header,
+        header: super::Header,
         dir: &Path,
     ) -> Result<(), RuntimeError> {
-        self.stage_moved(orb, checkpoint, header, dir).await
+        self.stage(orb, checkpoint, header, dir).await
     }
 
     async fn publish_import(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
         let _lock = self.locks.lock(orb).await;
-        self.publish_moved(orb, dir)
-    }
-
-    fn has_disk(&self, orb: OrbId) -> bool {
-        moves::has_disk(&self.orb_paths(orb).dir)
-    }
-
-    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        let _lock = self.locks.lock(orb).await;
-        self.discard_moved(orb, placed).await
+        self.publish_staged(orb, dir)
     }
 
     fn held(&self) -> Vec<HeldSleep> {
