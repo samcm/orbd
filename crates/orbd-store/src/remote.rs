@@ -61,6 +61,8 @@ pub struct Signed {
 pub trait Signer: Send + Sync {
     async fn put(&self, name: &str, what: &Digests) -> Result<Signed>;
     async fn get(&self, name: &str) -> Result<Signed>;
+    /// How each request ended.
+    fn tried(&self, _error: Option<&anyhow::Error>) {}
 }
 
 /// The store's answer to a request it did not do.
@@ -249,10 +251,12 @@ impl<S: Signer> Remote<S> {
             let e = match f().await {
                 Ok(t) => {
                     *self.last() = Instant::now();
+                    self.signer.tried(None);
                     return Ok(t);
                 }
                 Err(e) => e,
             };
+            self.signer.tried(Some(&e));
             if let Some(r) = e.downcast_ref::<Refused>() {
                 // Not there, or shorter than it was.
                 if matches!(r.status.as_u16(), 404 | 416) {

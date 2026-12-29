@@ -1081,7 +1081,7 @@ async fn receive(
     orbd_vm::fsutil::create_private_dir(&files).map_err(failed)?;
     let started = Instant::now();
     let header = match &import.restore {
-        Some(from) => super::backup::fetch(sh, rt, id, orb, from, &files, written, cancel)
+        Some(from) => super::backup::fetch(sh, rt, id, orb, import, from, &files, written, cancel)
             .await
             .map_err(|e| failed(format!("fetching the backup: {e:#}")))?,
         None => fetch(sh, rt, id, orb, import, files, written, cancel).await?,

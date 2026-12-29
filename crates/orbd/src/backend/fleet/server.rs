@@ -439,6 +439,17 @@ impl AgentControl for Service {
         Ok(Response::new(pb::EndBackupResponse {}))
     }
 
+    async fn report_check(
+        &self,
+        request: Request<pb::CheckReport>,
+    ) -> Result<Response<pb::CheckReportResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        self.inner
+            .report_check(&agent, request.into_inner())
+            .await?;
+        Ok(Response::new(pb::CheckReportResponse {}))
+    }
+
     async fn enroll(
         &self,
         request: Request<pb::EnrollRequest>,

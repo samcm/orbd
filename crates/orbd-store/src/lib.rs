@@ -138,3 +138,16 @@ pub struct Damage;
 pub fn is_damage(e: &anyhow::Error) -> bool {
     e.is::<Damage>()
 }
+
+/// In errors with [`Damage`]: which object it is.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("the stored object {0} is damaged")]
+pub struct Bad(pub String);
+
+/// Names the object in `e`, if it is about what is stored in it.
+fn bad(e: anyhow::Error, name: &str) -> anyhow::Error {
+    match e.is::<Damage>() {
+        true => e.context(Bad(name.to_owned())),
+        false => e,
+    }
+}

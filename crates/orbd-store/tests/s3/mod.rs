@@ -20,9 +20,11 @@ pub struct State {
     pub ignores_sha256: bool,
     /// Answers every request with this.
     pub fail: Option<u16>,
+    /// Takes no data (nothing under `data/`).
+    pub fail_data: bool,
     /// Closes connections without an answer.
     pub cut: bool,
-    /// Before the answer to each PUT.
+    /// Before the answer to each PUT, also to those that wait already.
     pub slow_put: Duration,
 }
 
@@ -105,15 +107,12 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
             .map_or(0, |l| l.parse().unwrap());
         let mut body = vec![0; len];
         c.read_exact(&mut body).await?;
-        let (cut, slow) = {
-            let s = state.lock().unwrap();
-            (s.cut, s.slow_put)
-        };
-        if cut {
+        if state.lock().unwrap().cut {
             return Ok(());
         }
-        if method == "PUT" && !slow.is_zero() {
-            tokio::time::sleep(slow).await;
+        let began = std::time::Instant::now();
+        while method == "PUT" && began.elapsed() < state.lock().unwrap().slow_put {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (status, body) = {
             let mut s = state.lock().unwrap();
@@ -153,6 +152,9 @@ fn answer(
     s.log.push(format!("{method} {name}"));
     if let Some(f) = s.fail {
         return error(f, "Broken");
+    }
+    if s.fail_data && method == "PUT" && name.starts_with("data/") {
+        return error(507, "InsufficientStorage");
     }
     let signed = query.contains_key("X-Amz-Signature") || headers.contains_key("authorization");
     if !signed {

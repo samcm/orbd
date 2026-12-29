@@ -14,6 +14,11 @@
 //!   another orb's. Whether the store enforces that is tried at the start.
 //! * An incomplete record, written now and then and when an orb is used again, only saves
 //!   sending the same twice. It is never restored.
+//! * A host builds only on what it stored itself, or has read and checked as it restored the
+//!   orb: nobody has to believe another host, which may be a hostile one, about what the
+//!   store holds. After a move the orb is stored in full once.
+//! * What is found missing or damaged is stored again by the next backup ([`check`]).
+//! * One coordinator writes to a bucket ([`owner`]).
 //! * That an orb was used after its backup, or deleted, is written to the store within
 //!   seconds, for a coordinator that has nothing else to know it by. No wake waits for it, so
 //!   that nothing of it is there does not mean that the orb was not used.
@@ -23,6 +28,7 @@
 //!
 //! ```text
 //! orbd.json                      which key the records need
+//! owners/...                     which coordinator writes here
 //! records/<scope>/<seq>-<id>-full|part
 //! records/<scope>/<seq>-<id>-used|deleted    of the orb, after that full one
 //! data/<scope>/<task>/<id>       see `orbd_store`
@@ -30,6 +36,11 @@
 //!
 //! Crash points: `coordinator::backup::ordered`, `::recorded` (in the store, not yet here),
 //! `::saved`.
+
+mod check;
+mod owner;
+
+pub use check::Checked;
 
 use super::{Inner, State};
 use crate::config::coordinator::BackupConfig;
@@ -39,16 +50,17 @@ use crate::model::*;
 use crate::secrets;
 use anyhow::{Context, Result, bail, ensure};
 use orbd_proto::control::v1 as pb;
-use orbd_store::crypto;
 use orbd_store::manifest::{Pack, Ref};
 use orbd_store::remote::{Digests, Remote, Signer};
 use orbd_store::s3::Bucket;
+use orbd_store::{Damage, crypto};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, oneshot};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -63,11 +75,15 @@ const AT_ONCE: usize = 4;
 /// again.
 const SILENT: Duration = Duration::from_secs(20 * 60);
 /// How long the coordinator's own requests are tried.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(20);
 /// The next try for an orb whose backup failed, doubling up to a limit. One that was only
 /// used meanwhile, or whose agent restarted, waits as after any use.
 const RETRY: Duration = Duration::from_secs(300);
-const RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
+const RETRY_MAX: Duration = Duration::from_secs(1800);
+/// How often what the store has is compared with what the backups need.
+const COMPARE: Duration = Duration::from_secs(24 * 3600);
+/// How often the orbs' backups are counted for the metrics.
+const COUNT: Duration = Duration::from_secs(30);
 /// More than any object an agent stores.
 const MAX_OBJECT: u64 = 1 << 30;
 
@@ -127,6 +143,8 @@ pub struct Found {
     pub access: StoreAccess,
     pub used_ms: Option<u64>,
     pub deleted_ms: Option<u64>,
+    /// There is a later record, which cannot be read.
+    pub later_unreadable: bool,
 }
 
 /// `orbd.json`, in the clear.
@@ -150,18 +168,25 @@ struct Task {
     #[serde(with = "key")]
     key: crypto::Key,
     base: Option<Ref>,
+    /// Its packs that must not be built on.
+    bad: Vec<String>,
     began_ms: u64,
     /// The session the order went to.
     #[serde(skip)]
     session: Option<Uuid>,
     #[serde(skip)]
     heard: Option<Instant>,
+    /// Why the agent's last request to the store failed.
+    #[serde(skip)]
+    trouble: Option<String>,
 }
 
 struct Backoff {
     until: Instant,
     wait: Duration,
     why: String,
+    /// Another one of the agent, and it is tried at once.
+    session: Option<Uuid>,
 }
 
 #[derive(Default)]
@@ -175,6 +200,16 @@ struct Now {
     unreadable: Vec<String>,
     /// Requests signed for each restore under way.
     restores: HashMap<MoveId, u64>,
+    checks: HashMap<String, check::Check>,
+    /// None: the store is not open, or not this coordinator's.
+    claim: Option<owner::Claim>,
+    /// With it, this coordinator has read what the store has.
+    open: bool,
+    /// The last one of this process, whatever became of it.
+    claimed: Option<owner::Claim>,
+    /// An operator says that this coordinator is to use the bucket as it is, and waits for the
+    /// answer.
+    use_bucket: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 pub struct Backups {
@@ -191,6 +226,8 @@ pub struct Backups {
     now: Mutex<Now>,
     /// One record at a time.
     saving: tokio::sync::Mutex<()>,
+    /// To open the store now.
+    wake: Notify,
 }
 
 /// What the rows here say of a record.
@@ -206,21 +243,30 @@ pub struct Row {
     /// As the store has it: see [`Found`].
     pub used_ms: Option<u64>,
     pub deleted_ms: Option<u64>,
+    /// When something of it was found missing or damaged.
+    pub damaged_ms: Option<u64>,
+    /// When all of it was last read and found right.
+    pub checked_ms: Option<u64>,
 }
 
 impl Row {
     /// Whether it is of `orb` as it is, and where it is: a record of its last agent would
-    /// have a new coordinator look for the orb there.
+    /// have a new coordinator look for the orb there. The store may know of a use that this
+    /// coordinator, on an old database, does not.
     pub fn is_current(&self, orb: &OrbRecord) -> bool {
-        self.generation == orb.last_issued_generation && self.agent == host(&orb.location)
+        self.generation == orb.last_issued_generation
+            && self.agent == host(&orb.location)
+            && self.damaged_ms.is_none()
+            && self.used_ms.is_none()
     }
 }
 
 const ROW: &str = "name, orb_id, amp_orb_id, agent, generation, rest_ms, used_bytes, used_ms, \
-     deleted_ms";
+     deleted_ms, damaged_ms, checked_ms";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
+    let when = |i: usize| r.get::<_, Option<i64>>(i).map(|n| n.map(|n| n as u64));
     let orb: String = r.get(1)?;
     Ok(Row {
         name: r.get(0)?,
@@ -232,8 +278,10 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         generation: n(4)?,
         rest_ms: n(5)?,
         used_bytes: n(6)?,
-        used_ms: r.get::<_, Option<i64>>(7)?.map(|n| n as u64),
-        deleted_ms: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+        used_ms: when(7)?,
+        deleted_ms: when(8)?,
+        damaged_ms: when(9)?,
+        checked_ms: when(10)?,
     })
 }
 
@@ -247,15 +295,61 @@ pub fn last_backups(c: &Connection) -> Result<HashMap<OrbId, Row>> {
         .collect()
 }
 
-/// The last record of `orb`; only a whole one if `complete`.
-fn last_record(c: &Connection, orb: OrbId, complete: bool) -> Result<Option<(Row, Vec<u8>)>> {
-    let sql = format!(
-        "SELECT {ROW}, sealed FROM backups WHERE orb_id = ?1 AND complete >= ?2
-         ORDER BY seq DESC LIMIT 1"
-    );
-    let get = |r: &rusqlite::Row| Ok((row(r)?, r.get(9)?));
-    Ok(c.query_row(&sql, params![orb.to_string(), complete], get)
-        .optional()?)
+/// The last record of `orb`; only a whole one if `complete`. `by`: only one that this agent
+/// may build on, as it stored it or restored the orb from it.
+fn last_record(
+    orb: OrbId,
+    complete: bool,
+    by: Option<AgentId>,
+) -> impl FnOnce(&mut Connection) -> Result<Option<(Row, Vec<u8>)>> {
+    move |c| {
+        let sql = format!(
+            "SELECT {ROW}, sealed FROM backups WHERE orb_id = ?1 AND complete >= ?2
+                AND (?3 IS NULL OR agent = ?3 OR restored_on = ?3)
+             ORDER BY seq DESC LIMIT 1"
+        );
+        let get = |r: &rusqlite::Row| Ok((row(r)?, r.get(11)?));
+        let by = by.as_ref().map(AgentId::as_str);
+        Ok(
+            c.query_row(&sql, params![orb.to_string(), complete, by], get)
+                .optional()?,
+        )
+    }
+}
+
+/// `at` has restored `orb` from the backup with this manifest (JSON), and so has checked it.
+pub(crate) fn restored(c: &Connection, orb: OrbId, manifest: &str, at: &Location) -> Result<()> {
+    let m: Ref = serde_json::from_str(manifest)?;
+    c.execute(
+        "UPDATE backups SET restored_on = ?3 WHERE orb_id = ?1 AND name LIKE '%-' || ?2 || '-full'",
+        params![orb.to_string(), hex::encode(m.id), host(at)],
+    )?;
+    Ok(())
+}
+
+/// The names and sizes of all that a backup needs.
+fn objects<'a>(
+    scope: &'a str,
+    manifest: &Ref,
+    packs: &'a [Pack],
+) -> impl Iterator<Item = (String, u64)> + 'a {
+    let first = (manifest.name(scope), manifest.bytes);
+    std::iter::once(first).chain(packs.iter().map(move |p| (p.name(scope), p.len)))
+}
+
+/// Of the name of an object in `scope`, and of nothing else: its task and id.
+fn object<'a>(name: &'a str, scope: &str) -> Option<(&'a str, &'a str)> {
+    let rest = name.strip_prefix("data/")?.strip_prefix(scope)?;
+    let (task, id) = rest.strip_prefix('/')?.split_once('/')?;
+    let hex = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(task) && hex(id)).then_some((task, id))
+}
+
+/// The names of all records known here.
+fn known_records(c: &Connection) -> Result<HashSet<String>> {
+    let mut st = c.prepare("SELECT name FROM backups")?;
+    let names = st.query_map([], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Remembers a record that is in the store, and forgets here those it replaces.
@@ -264,8 +358,8 @@ fn remember(c: &mut Connection, name: &str, seq: u64, r: &Record, sealed: &[u8])
     let orb = r.orb.id.to_string();
     tx.execute(
         "INSERT OR REPLACE INTO backups(name, orb_id, amp_orb_id, agent, seq, complete, generation,
-            rest_ms, used_bytes, sealed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rest_ms, used_bytes, sealed, orb_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             name,
             orb,
@@ -276,13 +370,20 @@ fn remember(c: &mut Connection, name: &str, seq: u64, r: &Record, sealed: &[u8])
             r.orb.last_issued_generation as i64,
             r.rest_ms as i64,
             r.used_bytes as i64,
-            sealed
+            sealed,
+            serde_json::to_string(&r.orb)?
         ],
     )?;
     tx.execute(
         "DELETE FROM backups WHERE orb_id = ?1 AND seq < ?2 AND complete <= ?3",
         params![orb, seq as i64, r.complete],
     )?;
+    // Found while it was made.
+    let bad = "UPDATE backups SET damaged_ms = b.found_ms FROM bad_objects b
+         WHERE backups.name = ?1 AND b.name = ?2";
+    for (o, _) in objects(&r.scope, &r.manifest, &r.packs) {
+        tx.prepare_cached(bad)?.execute([name, &o])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -397,6 +498,7 @@ impl Backups {
             download: c.download_mbit.saturating_mul(1_000_000 / 8),
             now: Mutex::new(now),
             saving: Default::default(),
+            wake: Notify::new(),
         })
     }
 
@@ -429,113 +531,154 @@ impl Backups {
         Ok(r)
     }
 
-    /// Tries the store out, finds the master key it needs and reads its records.
-    async fn open(&self, db: &Db) -> Result<()> {
+    /// Tries the store out, finds the master key it needs, makes this coordinator the one that
+    /// writes to it and reads its records.
+    async fn open(&self, db: &Db, use_bucket: bool) -> Result<()> {
+        self.now().open = false;
         let by = self.remote.check().await?;
-        let off = |m: String| Err(anyhow::anyhow!(m));
+        let master = self.find_key(db, use_bucket).await?;
+        let _ = self.master.set(master);
+        // Not before the key fits: one that can do nothing there leaves it to the others.
+        self.claim(db, use_bucket).await?;
+        // What there is now that nobody else adds to it.
         let listed = self.remote.list("records/").await?;
+        self.sync(db, listed).await?;
+        self.now().open = true;
+        tracing::info!(uploads_bound_by = ?by, "backup store open");
+        Ok(())
+    }
+
+    /// The key that the store's records are sealed with; a new one for a new store. A bucket
+    /// that is empty, or has none of the backups known here, is likely to be the wrong one, or
+    /// to have been emptied: only an operator's word (`use_bucket`) begins with it.
+    async fn find_key(&self, db: &Db, use_bucket: bool) -> Result<crypto::Key> {
+        let off = |m: String| Err(anyhow::anyhow!(m));
+        let mut listed = self.remote.list("records/").await?;
         let note = self.remote.list(NOTE).await?;
         let path = self.key_file.display();
-        let master = if note.iter().any(|(n, _)| n == NOTE) {
-            let b = self.remote.read(NOTE, 1 << 16).await?;
-            let note: Note = serde_json::from_slice(&b).with_context(|| format!("{NOTE} in it"))?;
-            if !self.key_file.exists() {
+        let noted = note.iter().any(|(n, _)| n == NOTE);
+        let used = noted || !listed.is_empty();
+        let known = db.call(|c| known_records(c)).await?;
+        if !use_bucket && !known.is_empty() && !listed.iter().any(|(n, _)| known.contains(n)) {
+            return off(format!(
+                "the bucket has none of the {} backups that were made: it is another bucket, or \
+                 was emptied. If it is the right one all the same, `orbd orb backups \
+                 --use-bucket` begins anew with it, and forgets them",
+                known.len()
+            ));
+        }
+        if !use_bucket && !used {
+            return off(
+                "the bucket is empty: if it is the right one, `orbd orb backups --use-bucket` \
+                 begins with it"
+                    .into(),
+            );
+        }
+        if !self.key_file.exists() {
+            if used {
                 return off(format!(
                     "the store has backups, and the key they are encrypted with is not at {path}: \
                      put it there"
                 ));
             }
-            let key = secrets::read_key(&self.key_file)?;
+            secrets::create_key(&self.key_file)?;
+            tracing::warn!(key = %path, "made the key that all backups are encrypted with: keep a copy of it elsewhere, without it they are lost");
+        }
+        let key = secrets::read_key(&self.key_file)?;
+        if noted {
+            let b = self.remote.read(NOTE, 1 << 16).await?;
+            let note: Note = serde_json::from_slice(&b).with_context(|| format!("{NOTE} in it"))?;
             if note.version != RECORD || crypto::fingerprint(&key) != note.key {
                 return off(format!(
                     "the store's backups are encrypted with another key than {path}, or by a \
                      newer orbd"
                 ));
             }
-            key
-        } else if !listed.is_empty() {
-            return off(format!(
-                "the store has records but no {NOTE}: it is not whole"
-            ));
-        } else {
-            if !self.key_file.exists() {
-                secrets::create_key(&self.key_file)?;
-                tracing::warn!(key = %path, "made the key that all backups are encrypted with: keep a copy of it elsewhere, without it they are lost");
+            return Ok(key);
+        }
+        if used {
+            // It got lost. If the key opens a record, it is the right one.
+            listed.sort_by_key(|(n, _)| std::cmp::Reverse(parse_name(n).map(|p| p.1)));
+            let mut fits = false;
+            for (name, _) in listed.iter().take(20) {
+                let sealed = self.remote.read(name, 16 << 20).await?;
+                fits = fits || crypto::open_record(&key, name, &sealed).is_ok();
             }
-            let key = secrets::read_key(&self.key_file)?;
-            let note = Note {
-                version: RECORD,
-                key: crypto::fingerprint(&key),
-            };
-            let b = serde_json::to_vec(&note)?;
-            self.remote.put(NOTE, b.into()).await?;
-            key
+            if !fits {
+                return off(format!(
+                    "the store has records but no {NOTE}, and the key at {path} opens none of \
+                     the last ones"
+                ));
+            }
+            tracing::warn!("the store has lost its {NOTE}: writing it again, as the key fits");
+        }
+        let note = Note {
+            version: RECORD,
+            key: crypto::fingerprint(&key),
         };
-        let _ = self.master.set(master);
-        self.sync(db, listed).await?;
-        tracing::info!(uploads_bound_by = ?by, "backup store open");
-        Ok(())
+        let b = serde_json::to_vec(&note)?;
+        self.remote.put(NOTE, b.into()).await?;
+        Ok(key)
     }
 
     /// Makes the rows here say what the store's records do.
     async fn sync(&self, db: &Db, listed: Vec<(String, u64)>) -> Result<()> {
-        // Of each orb the last whole one, and what is newer.
-        let mut last: HashMap<&str, u64> = HashMap::new();
-        let all: Vec<_> = listed
-            .iter()
-            .filter_map(|(n, _)| parse_name(n).map(|p| (n, p)))
-            .collect();
-        for (_, (scope, seq, _)) in all.iter().filter(|(_, p)| p.2 == Kind::Full) {
-            let l = last.entry(scope).or_default();
-            *l = (*l).max(*seq);
-        }
-        let wanted: HashSet<&String> = all
-            .iter()
-            .filter(|(_, (_, _, k))| matches!(k, Kind::Full | Kind::Part))
-            .filter(|(_, (scope, seq, _))| *seq >= last.get(scope).copied().unwrap_or(0))
-            .map(|(n, _)| *n)
-            .collect();
-        let have: Vec<String> = db
-            .call(|c| {
-                let mut st = c.prepare("SELECT name FROM backups")?;
-                let names = st.query_map([], |r| r.get(0))?;
-                Ok(names.collect::<rusqlite::Result<_>>()?)
-            })
-            .await?;
-        let gone: Vec<String> = have
-            .iter()
-            .filter(|n| !listed.iter().any(|(l, _)| l == *n))
-            .cloned()
-            .collect();
-        if !gone.is_empty() {
+        let have = db.call(|c| known_records(c)).await?;
+        for n in &have {
+            if listed.iter().any(|(l, _)| l == n) {
+                continue;
+            }
+            // A listing may leave something out.
+            match self.remote.read(n, 16 << 20).await {
+                Ok(_) => continue,
+                Err(e) if e.is::<Damage>() => {}
+                Err(e) => return Err(e),
+            }
             tracing::warn!(
-                records = gone.len(),
-                "backups recorded here are not in the store any more"
+                record = n,
+                "a backup recorded here is not in the store any more"
             );
-            db.call(move |c| {
-                for n in gone {
-                    c.execute("DELETE FROM backups WHERE name = ?1", [n])?;
-                }
-                Ok(())
-            })
-            .await?;
+            let n = n.clone();
+            db.call(move |c| Ok(c.execute("DELETE FROM backups WHERE name = ?1", [n])?))
+                .await?;
+        }
+        // Of each orb the last whole one that can be read, and what is newer.
+        let mut scopes: BTreeMap<&str, Vec<(u64, Kind, &String)>> = BTreeMap::new();
+        for (name, _) in &listed {
+            if let Some((scope, seq, kind @ (Kind::Full | Kind::Part))) = parse_name(name) {
+                scopes.entry(scope).or_default().push((seq, kind, name));
+            }
         }
         let mut unreadable = Vec::new();
-        let mut new: Vec<&String> = wanted.into_iter().filter(|n| !have.contains(n)).collect();
-        new.sort();
-        for name in new {
-            let sealed = self.remote.read(name, 16 << 20).await?;
-            let r = match self.open_record(name, &sealed) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::error!(error = %format!("{e:#}"), "a record in the store cannot be read");
-                    unreadable.push(name.clone());
-                    continue;
+        for names in scopes.values_mut() {
+            names.sort_by_key(|(seq, ..)| std::cmp::Reverse(*seq));
+            let mut new = Vec::new();
+            for (seq, kind, name) in names {
+                if !have.contains(&**name) {
+                    let read = self.remote.read(name, 16 << 20).await;
+                    let opened = match read {
+                        Err(e) if !e.is::<Damage>() => return Err(e),
+                        read => {
+                            read.and_then(|sealed| Ok((self.open_record(name, &sealed)?, sealed)))
+                        }
+                    };
+                    match opened {
+                        Ok((r, sealed)) => new.push((name.to_string(), *seq, r, sealed)),
+                        Err(e) => {
+                            tracing::error!(error = %format!("{e:#}"), "a record in the store cannot be read");
+                            unreadable.push(name.to_string());
+                            continue;
+                        }
+                    }
                 }
-            };
-            let (name, seq) = (name.clone(), parse_name(name).expect("parsed before").1);
-            db.call(move |c| remember(c, &name, seq, &r, &sealed))
-                .await?;
+                if *kind == Kind::Full {
+                    break;
+                }
+            }
+            for (name, seq, r, sealed) in new.into_iter().rev() {
+                db.call(move |c| remember(c, &name, seq, &r, &sealed))
+                    .await?;
+            }
         }
         let rows = db.call(|c| last_backups(c)).await?;
         for (orb, row) in rows {
@@ -563,6 +706,16 @@ impl Backups {
         Ok(())
     }
 
+    /// Whether the store has a later record of the orb than this one, which cannot be read.
+    fn later_unreadable(&self, record: &str) -> bool {
+        let Some((scope, seq, _)) = parse_name(record) else {
+            return false;
+        };
+        let now = self.now();
+        let mut others = now.unreadable.iter().filter_map(|n| parse_name(n));
+        others.any(|(s, n, k)| s == scope && n > seq && matches!(k, Kind::Full | Kind::Part))
+    }
+
     fn open_mark(&self, name: &str, sealed: &[u8]) -> Result<u64> {
         let plain = crypto::open_record(self.master()?, name, sealed)?;
         let m: Mark = serde_json::from_slice(&plain)?;
@@ -572,7 +725,11 @@ impl Backups {
 
     /// Writes to the store what became of orbs since their backups.
     async fn mark(&self, db: &Db) -> Result<()> {
-        for (full, deleted, at_ms) in db.call(|c| unmarked(c)).await? {
+        let todo = db.call(|c| unmarked(c)).await?;
+        if !todo.is_empty() {
+            self.owns().await?;
+        }
+        for (full, deleted, at_ms) in todo {
             let name = mark_name(&full, deleted);
             let version = RECORD;
             let plain = serde_json::to_vec(&Mark { version, at_ms })?;
@@ -584,7 +741,7 @@ impl Backups {
         Ok(())
     }
 
-    fn failed(&self, orb: OrbId, why: &str) {
+    fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
         let mut now = self.now();
         let last = now.failed.get(&orb).filter(|b| !b.why.is_empty());
         let wait = match (why.is_empty(), last) {
@@ -596,6 +753,7 @@ impl Backups {
             until: Instant::now() + wait,
             wait,
             why: why.to_owned(),
+            session,
         };
         now.failed.insert(orb, b);
     }
@@ -622,21 +780,21 @@ impl Backups {
         self.now().restores.remove(&id);
     }
 
-    /// For operators; the orb is named by its Amp id.
-    pub fn status(&self) -> pb::BackupStatus {
+    /// Without what only the caller can count.
+    fn status(&self) -> pb::BackupStatus {
         let now = self.now();
         pb::BackupStatus {
             problem: now.problem.clone().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
+            ..Default::default()
         }
     }
 
     /// The last whole backup of `orb`. All its objects were just seen in the store.
     async fn find(&self, db: &Db, orb: OrbId) -> Result<Option<Found>> {
-        self.master()?;
-        let (full, any) = db
-            .call(move |c| Ok((last_record(c, orb, true)?, last_record(c, orb, false)?)))
-            .await?;
+        self.owns().await?;
+        let full = db.call(last_record(orb, true, None)).await?;
+        let any = db.call(last_record(orb, false, None)).await?;
         let Some((row, sealed)) = full else {
             return Ok(None);
         };
@@ -646,27 +804,40 @@ impl Backups {
         let r = self.open_record(&row.name, &sealed)?;
         ensure!(r.complete, "an incomplete backup is not restored");
         let missing = self.missing(&r.scope, &r.manifest, &r.packs).await?;
-        if missing > 0 {
-            bail!("the store lacks {missing} of the backup's objects, or has them damaged");
+        if !missing.is_empty() {
+            let n = missing.len();
+            self.mark_bad(db, orb, missing).await?;
+            bail!("the store lacks {n} of the backup's objects, or has them damaged");
         }
         Ok(Some(Found {
             access: self.access(&r.scope, &r.key, self.download),
             record: r,
             used_ms,
             deleted_ms: row.deleted_ms,
+            later_unreadable: self.later_unreadable(&row.name),
         }))
     }
 
-    /// How many of these objects are not in the store as they should be.
-    async fn missing(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<usize> {
+    /// Which of these objects are not in the store, or have another size.
+    async fn missing(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<Vec<String>> {
         let there = self.remote.list(&format!("data/{scope}/")).await?;
         let there: HashMap<String, u64> = there.into_iter().collect();
-        let mut wanted = vec![(manifest.name(scope), manifest.bytes)];
-        wanted.extend(packs.iter().map(|p| (p.name(scope), p.len)));
-        Ok(wanted
-            .iter()
-            .filter(|(n, len)| there.get(n) != Some(len))
-            .count())
+        let mut missing = Vec::new();
+        for (name, len) in objects(scope, manifest, packs) {
+            match there.get(&name) {
+                Some(l) if *l == len => continue,
+                Some(_) => {}
+                // A listing may leave something out: its last byte shows that it is there.
+                None if len > 0 => match self.remote.get_range(&name, len - 1..len).await {
+                    Ok(_) => continue,
+                    Err(e) if e.is::<Damage>() => {}
+                    Err(e) => return Err(e),
+                },
+                None => {}
+            }
+            missing.push(name);
+        }
+        Ok(missing)
     }
 }
 
@@ -727,47 +898,113 @@ impl Inner {
     /// Makes backups until the coordinator stops.
     pub(super) async fn make_backups(self: Arc<Self>) {
         let Some(b) = &self.backups else { return };
+        tokio::join!(self.keep_backing_up(b), self.count_backups(b));
+    }
+
+    /// Tells the metrics how the orbs' backups are, also while the store is away.
+    async fn count_backups(&self, b: &Backups) {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(COUNT) => {}
+                _ = self.shutdown.cancelled() => return,
+            }
+            let read = self.db.call(|c| {
+                let orbs = store::live_orbs_created(c)?;
+                let orbs: Vec<OrbRecord> = orbs.into_iter().map(|(o, ..)| o).collect();
+                Ok((orbs, last_backups(c)?))
+            });
+            let Ok((orbs, rows)) = read.await else {
+                continue;
+            };
+            let (_, n) = self.backups_of(b, &orbs, &rows);
+            for (what, n) in [
+                ("current", n.current),
+                ("waiting", n.waiting),
+                ("failing", n.failing),
+                ("running", n.running),
+                ("not_covered", n.not_covered),
+            ] {
+                metrics::gauge!("orbd_backup_orbs", "state" => what).set(n as f64);
+            }
+            let waits = match n.waiting_since_unix_ms {
+                0 => 0,
+                at => unix_ms_now().saturating_sub(at) / 1000,
+            };
+            metrics::gauge!("orbd_backup_oldest_wait_seconds").set(waits as f64);
+            let up = b.is_open() && b.now().problem.is_none();
+            metrics::gauge!("orbd_backup_store_up").set(up as u8 as f64);
+        }
+    }
+
+    async fn keep_backing_up(&self, b: &Backups) {
+        while self.open_store(b).await {
+            let mut compared: Option<Instant> = None;
+            if let Err(e) = self.load_tasks(b).await {
+                tracing::warn!(error = %format!("{e:#}"), "the backups under way before are given up");
+            }
+            while b.is_open() {
+                tokio::select! {
+                    _ = tokio::time::sleep(TICK) => {}
+                    _ = self.shutdown.cancelled() => return,
+                }
+                if !b.is_open() {
+                    break; // a request found that it is another coordinator's by now
+                }
+                let tick = async {
+                    self.backup_tick(b).await?;
+                    if compared.is_none_or(|t| t.elapsed() > COMPARE) {
+                        b.compare(&self.db).await?;
+                        compared = Some(Instant::now());
+                    }
+                    anyhow::Ok(())
+                };
+                let problem = tick.await.err().map(|e| format!("{e:#}"));
+                let mut now = b.now();
+                if now.problem != problem {
+                    match &problem {
+                        Some(e) => tracing::warn!(error = %e, "backups do not go on"),
+                        None => {
+                            tracing::info!("backups go on");
+                            // It may have been the store's fault.
+                            now.failed.clear();
+                        }
+                    }
+                    now.problem = problem;
+                }
+            }
+            // They are still in the database.
+            b.now().tasks.clear();
+        }
+    }
+
+    /// Tries until the store is open. False: the coordinator stops.
+    async fn open_store(&self, b: &Backups) -> bool {
         let mut wait = Duration::from_secs(5);
         loop {
-            let e = tokio::select! {
-                r = b.open(&self.db) => match r {
-                    Ok(()) => break,
-                    Err(e) => e,
-                },
-                _ = self.shutdown.cancelled() => return,
+            let ask = b.now().use_bucket.take();
+            let r = tokio::select! {
+                r = b.open(&self.db, ask.is_some()) => r.map_err(|e| format!("{e:#}")),
+                _ = self.shutdown.cancelled() => return false,
             };
-            let why = format!("{e:#}");
-            if b.now().problem.as_ref() != Some(&why) {
+            if let Err(why) = &r
+                && b.now().problem.as_ref() != Some(why)
+            {
                 tracing::error!(error = %why, "there are no backups");
-                b.now().problem = Some(why);
+            }
+            b.now().problem = r.clone().err();
+            let open = r.is_ok();
+            if let Some(ask) = ask {
+                let _ = ask.send(r);
+            }
+            if open {
+                return true;
             }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
-                _ = self.shutdown.cancelled() => return,
+                _ = b.wake.notified() => {}
+                _ = self.shutdown.cancelled() => return false,
             }
             wait = (wait * 2).min(Duration::from_secs(300));
-        }
-        b.now().problem = None;
-        if let Err(e) = self.load_tasks(b).await {
-            tracing::warn!(error = %format!("{e:#}"), "the backups under way before the restart are given up");
-        }
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(TICK) => {}
-                _ = self.shutdown.cancelled() => return,
-            }
-            let problem = match self.backup_tick(b).await {
-                Ok(()) => None,
-                Err(e) => Some(format!("{e:#}")),
-            };
-            let mut now = b.now();
-            if now.problem != problem {
-                match &problem {
-                    Some(e) => tracing::warn!(error = %e, "backups do not go on"),
-                    None => tracing::info!("backups go on"),
-                }
-                now.problem = problem;
-            }
         }
     }
 
@@ -808,13 +1045,14 @@ impl Inner {
         }
         if let Some(why) = why {
             tracing::info!(orb = %t.orb.id, agent = %t.agent, reason = why, "backup ended without a result");
-            b.failed(t.orb.id, why);
+            b.failed(t.orb.id, why, self.session_of(&t.agent));
         }
         let id = t.id.clone();
         self.db.call(move |c| drop_task(c, &id)).await
     }
 
     async fn backup_tick(&self, b: &Backups) -> Result<()> {
+        b.still_owns().await?;
         b.mark(&self.db).await?;
         let tasks = b.now().tasks.clone();
         for t in &tasks {
@@ -871,6 +1109,7 @@ impl Inner {
                 .as_ref()
                 .map(|r| serde_json::to_string(r).expect("serializes"))
                 .unwrap_or_default(),
+            bad_packs: t.bad.clone(),
         };
         let event = Some(pb::coordinator_event::Event::Backup(order));
         let session = {
@@ -913,8 +1152,10 @@ impl Inner {
         {
             let (st, now) = (self.lock(), b.now());
             let waits = |o: &OrbRecord| {
-                let f = now.failed.get(&o.id);
-                f.is_some_and(|f| f.until > Instant::now())
+                let f = now.failed.get(&o.id).filter(|f| f.until > Instant::now());
+                let agent = st.agents.get(&AgentId::new(host(&o.location)));
+                let session = agent.and_then(|s| s.session.as_ref()).map(|s| s.id);
+                f.is_some_and(|f| f.why.is_empty() || f.session == session)
             };
             due.retain(|o| obstacle(&st, o).is_none() && !waits(o));
         }
@@ -945,22 +1186,27 @@ impl Inner {
             hello.map(|h| h.boot_id.clone()).unwrap_or_default()
         };
         let id = orb.id;
-        let last = self.db.call(move |c| last_record(c, id, false)).await?;
-        let last = match last {
-            Some((row, sealed)) => Some(b.open_record(&row.name, &sealed)?),
-            None => None,
-        };
-        let (key, base) = match last {
-            None => (crypto::Key::from(crypto::random()?), None),
-            // Built on only if all of it is there.
-            Some(r) => match b.missing(&r.scope, &r.manifest, &r.packs).await? {
-                0 => (r.key, Some(r.manifest)),
-                n => {
-                    tracing::error!(orb = %id, missing = n, "the store lost part of an orb's last backup: backing all of it up again");
-                    (r.key, None)
-                }
-            },
-        };
+        b.owns().await?;
+        let by = Some(agent_id.clone());
+        let last = self.db.call(last_record(id, false, by)).await?;
+        let (mut key, mut base, mut bad) = (crypto::Key::from(crypto::random()?), None, vec![]);
+        if let Some((row, sealed)) = last {
+            let r = b.open_record(&row.name, &sealed)?;
+            let missing = b.missing(&r.scope, &r.manifest, &r.packs).await?;
+            b.mark_bad(&self.db, id, missing).await?;
+            let known: HashSet<String> = self
+                .db
+                .call(|c| {
+                    let mut st = c.prepare("SELECT name FROM bad_objects")?;
+                    let names = st.query_map([], |r| r.get(0))?;
+                    Ok(names.collect::<rusqlite::Result<_>>()?)
+                })
+                .await?;
+            let packs = r.packs.iter().filter(|p| known.contains(&p.name(&r.scope)));
+            bad = packs.map(|p| hex::encode(p.id)).collect();
+            key = r.key;
+            base = Some(r.manifest).filter(|m| !known.contains(&m.name(&r.scope)));
+        }
         let t = Task {
             id: hex::encode(crypto::random::<16>()?),
             scope: format!("orb-{id}"),
@@ -969,9 +1215,11 @@ impl Inner {
             orb,
             key,
             base,
+            bad,
             began_ms: unix_ms_now(),
             session: None,
             heard: Some(Instant::now()),
+            trouble: None,
         };
         let sealed = crypto::seal_record(b.master()?, &t.id, &serde_json::to_vec(&t)?)?;
         let tid = t.id.clone();
@@ -985,11 +1233,26 @@ impl Inner {
 
     fn store_open(&self) -> Result<&Backups, Status> {
         let b = self.backups.as_ref();
-        b.filter(|b| b.master.get().is_some())
+        b.filter(|b| b.is_open())
             .ok_or_else(|| Status::unavailable("the backup store is not open"))
     }
 
-    /// Signs one request of `agent`, for its backup or its restore.
+    /// The orb that `agent` is restoring by the move `id`.
+    async fn restoring(&self, agent: &AgentId, id: &str) -> Result<OrbId, Status> {
+        let over = || Status::failed_precondition("no such restore is under way");
+        let (at, id) = (self.location(agent), MoveId::parse(id).map_err(|_| over())?);
+        let orb = self
+            .db
+            .call(move |c| crate::coordinator::restoring(c, id, &at))
+            .await
+            .map_err(fine)?;
+        if orb.is_some() {
+            *self.store_open()?.now().restores.entry(id).or_default() += 1;
+        }
+        orb.ok_or_else(over)
+    }
+
+    /// Signs one request of `agent`, for its backup, its restore or its check of a backup.
     pub(super) async fn sign_object(
         &self,
         agent: &AgentId,
@@ -998,30 +1261,28 @@ impl Inner {
         let b = self.store_open()?;
         let no = |m: &str| Err(Status::permission_denied(format!("{}: {m}", r.name)));
         let signer = &b.remote.signer;
-        // Tasks have no dashes in their ids, moves do.
-        let signed = if let Some(id) = MoveId::parse(&r.id).ok().filter(|_| r.id.contains('-')) {
-            let at = self.location(agent);
-            let orb = self
-                .db
-                .call(move |c| crate::coordinator::restoring(c, id, &at))
-                .await
-                .map_err(fine)?;
-            let Some(orb) = orb else {
-                return Err(Status::failed_precondition("no such restore is under way"));
-            };
-            if r.store.is_some() || !r.name.starts_with(&format!("data/orb-{orb}/")) {
+        let reads = match b.checking(agent, &r.id) {
+            Some(scope) => Some(scope?),
+            // Tasks have no dashes in their ids, moves do.
+            None if r.id.contains('-') => {
+                Some(format!("orb-{}", self.restoring(agent, &r.id).await?))
+            }
+            None => None,
+        };
+        let signed = if let Some(scope) = reads {
+            if r.store.is_some() || object(&r.name, &scope).is_none() {
                 return no("not part of the backup");
             }
-            *b.now().restores.entry(id).or_default() += 1;
             signer.get(&r.name).await
         } else {
             let t = b.task_of(agent, &r.id)?;
+            if let Some(t) = b.now().tasks.iter_mut().find(|n| n.id == t.id) {
+                let why = Some(r.trouble).filter(|w| !w.is_empty());
+                t.trouble = why.map(|w| w.chars().take(500).collect());
+            }
             match &r.store {
                 Some(d) => {
-                    let id = r
-                        .name
-                        .strip_prefix(&format!("data/{}/{}/", t.scope, t.id))
-                        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+                    let id = object(&r.name, &t.scope).filter(|(task, _)| *task == t.id);
                     let (md5, sha256) =
                         (d.md5.as_slice().try_into(), d.sha256.as_slice().try_into());
                     let (Some(_), Ok(md5), Ok(sha256)) = (id, md5, sha256) else {
@@ -1079,6 +1340,14 @@ impl Inner {
         if hex::encode(manifest.task) != t.id {
             return Err(Status::invalid_argument("another backup's manifest"));
         }
+        // What a restore of it is allowed to write.
+        let most = max_disk(t.orb.spec.template.resources).min(orbd_store::MAX_DISK);
+        let whole = r.disk_bytes.next_multiple_of(orbd_store::CHUNK as u64);
+        if r.disk_bytes > most || r.used_bytes > whole {
+            return Err(Status::invalid_argument(
+                "larger than the orb's disk may be",
+            ));
+        }
         let (orb, at, complete) = (t.orb.id, self.location(agent), r.complete);
         let generation = t.orb.last_issued_generation;
         let fits = self
@@ -1100,17 +1369,19 @@ impl Inner {
             ));
         }
         let missing = b.missing(&t.scope, &manifest, &packs).await.map_err(fine)?;
-        if missing > 0 {
-            tracing::error!(%orb, %agent, missing, "an agent says that it stored what is not in the store");
+        if !missing.is_empty() {
+            let n = missing.len();
+            tracing::error!(%orb, %agent, ?missing, "an agent says that it stored what is not in the store");
             return Err(Status::invalid_argument(format!(
-                "{missing} objects are not in the store"
+                "{n} objects are not in the store"
             )));
         }
+        b.owns().await.map_err(fine)?;
         // After every one there is, also those that nobody can read.
         let prefix = format!("records/{}/", t.scope);
         let there = b.remote.list(&prefix).await.map_err(fine)?;
         let seqs = there.iter().filter_map(|(n, _)| parse_name(n).map(|p| p.1));
-        let seq = seqs.max().unwrap_or(0) + 1;
+        let seq = b.next_seq(seqs.max().unwrap_or(0)).map_err(fine)?;
         let rest_ms = t.orb.observation.observed_at_unix_ms;
         let record = Record {
             version: RECORD,
@@ -1126,7 +1397,7 @@ impl Inner {
             used_bytes: r.used_bytes,
             orb: t.orb.clone(),
         };
-        let name = format!("{prefix}{seq:010}{ending}");
+        let name = format!("{prefix}{seq:012}{ending}");
         let save = async {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&record)?);
             let sealed = crypto::seal_record(b.master()?, &name, &plain)?;
@@ -1163,25 +1434,51 @@ impl Inner {
         Ok(())
     }
 
-    /// Why each of `orbs` that has no current backup gets none for now.
-    pub(super) fn without_backup(&self, orbs: &[OrbRecord]) -> HashMap<OrbId, String> {
-        let Some(b) = &self.backups else {
-            return HashMap::new();
-        };
+    /// Why each of `orbs` that has no current backup has none, and how many are how.
+    fn backups_of(
+        &self,
+        b: &Backups,
+        orbs: &[OrbRecord],
+        rows: &HashMap<OrbId, Row>,
+    ) -> (HashMap<OrbId, String>, pb::BackupStatus) {
+        let mut out = HashMap::new();
+        let mut n = b.status();
         let (st, now) = (self.lock(), b.now());
-        let why = |o: &OrbRecord| {
-            if let Some(w) = obstacle(&st, o) {
-                return Some(w);
+        for o in orbs {
+            if rows.get(&o.id).is_some_and(|r| r.is_current(o)) {
+                n.current += 1;
+                continue;
             }
-            if !at_rest(&o.observation.state) {
-                return Some("it is running; only orbs at rest are backed up".into());
-            }
+            let task = now.tasks.iter().find(|t| t.orb.id == o.id);
             let failed = now.failed.get(&o.id).filter(|f| !f.why.is_empty());
-            failed.map(|f| format!("the last try failed: {}", f.why))
-        };
-        orbs.iter()
-            .filter_map(|o| why(o).map(|w| (o.id, w)))
-            .collect()
+            let trouble = task.and_then(|t| t.trouble.as_ref());
+            let (count, why) = if !store::has_disk(o) {
+                continue;
+            } else if let Some(w) = obstacle(&st, o) {
+                (&mut n.not_covered, w)
+            } else if !at_rest(&o.observation.state) {
+                let w = "it is running; only orbs at rest are backed up";
+                (&mut n.running, w.into())
+            } else {
+                let at = o.observation.observed_at_unix_ms;
+                n.waiting_since_unix_ms = match n.waiting_since_unix_ms {
+                    0 => at,
+                    first => first.min(at),
+                };
+                match (trouble, failed) {
+                    (Some(w), _) => {
+                        let on = &task.expect("has trouble").agent;
+                        (&mut n.failing, format!("failing now, on {on}: {w}"))
+                    }
+                    (_, Some(f)) => (&mut n.failing, format!("the last try failed: {}", f.why)),
+                    _ if task.is_some() => (&mut n.waiting, "waiting: it is under way".into()),
+                    _ => (&mut n.waiting, "waiting for its turn".into()),
+                }
+            };
+            *count += 1;
+            out.insert(o.id, why);
+        }
+        (out, n)
     }
 }
 
@@ -1193,21 +1490,65 @@ impl Handle {
     fn get(&self) -> Option<&Backups> {
         self.0.backups.as_ref()
     }
-    pub fn status(&self) -> Option<pb::BackupStatus> {
-        self.get().map(Backups::status)
+    pub fn is_configured(&self) -> bool {
+        self.get().is_some()
     }
-    pub fn without_backup(&self, orbs: &[OrbRecord]) -> HashMap<OrbId, String> {
-        self.0.without_backup(orbs)
+    /// Why each of `orbs` that has no current backup has none, and how all backups are.
+    pub fn status(
+        &self,
+        orbs: &[OrbRecord],
+        rows: &HashMap<OrbId, Row>,
+    ) -> (HashMap<OrbId, String>, Option<pb::BackupStatus>) {
+        let Some(b) = self.get() else {
+            return Default::default();
+        };
+        let (why, mut n) = self.0.backups_of(b, orbs, rows);
+        let bad = rows.values().filter(|r| r.damaged_ms.is_some());
+        n.damaged = bad.map(|r| r.amp_orb_id.clone()).collect();
+        n.damaged.sort();
+        (why, Some(n))
     }
-    /// The last whole backup of `orb`.
-    pub async fn find(&self, orb: OrbId) -> Result<Found, Status> {
+    fn open(&self) -> Result<&Backups, Status> {
         let b = self
             .get()
             .ok_or_else(|| Status::failed_precondition("no backup store is configured"))?;
-        if b.master.get().is_none() {
+        if !b.is_open() {
             let why = b.now().problem.clone().unwrap_or_default();
             return Err(Status::unavailable(format!("the store is not open: {why}")));
         }
+        Ok(b)
+    }
+    /// Whether the store has a later record of the orb than `row`, which cannot be read.
+    pub fn later_unreadable(&self, row: &Row) -> bool {
+        self.get().is_some_and(|b| b.later_unreadable(&row.name))
+    }
+    /// Reads the last whole backup of `orb` back, on `agent`.
+    pub async fn check(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
+        self.open()?;
+        self.0.check_backup(orb, agent).await
+    }
+    /// Has this coordinator use the bucket as it is. Returns where the key is.
+    pub async fn use_bucket(&self) -> Result<String, Status> {
+        if self.open().is_ok() {
+            return Err(Status::failed_precondition(
+                "this coordinator uses the bucket already",
+            ));
+        }
+        let b = self
+            .get()
+            .ok_or_else(|| Status::failed_precondition("no backup store is configured"))?;
+        let (tx, rx) = oneshot::channel();
+        b.now().use_bucket = Some(tx);
+        b.wake.notify_one();
+        match rx.await {
+            Ok(Ok(())) => Ok(b.key_file.display().to_string()),
+            Ok(Err(why)) => Err(Status::unavailable(why)),
+            Err(_) => Err(Status::aborted("the coordinator stops")),
+        }
+    }
+    /// The last whole backup of `orb`.
+    pub async fn find(&self, orb: OrbId) -> Result<Found, Status> {
+        let b = self.open()?;
         match b.find(&self.0.db, orb).await {
             Ok(Some(r)) => Ok(r),
             Ok(None) => Err(Status::not_found("the orb has no backup")),

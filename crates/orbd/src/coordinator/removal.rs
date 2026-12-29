@@ -53,11 +53,16 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
     let backup = |orb: &OrbRecord| match backups.get(&orb.id) {
         Some(b) => {
             let at = crate::cli::utc(b.rest_ms);
-            let used = match b.generation == orb.last_issued_generation {
+            let same = b.generation == orb.last_issued_generation && b.used_ms.is_none();
+            let used = match same {
                 true => "not used since",
                 false => "used since",
             };
-            format!("; its last backup is from {at}, {used}")
+            let bad = match b.damaged_ms {
+                Some(_) => ", and damaged in the store",
+                None => "",
+            };
+            format!("; its last backup is from {at}, {used}{bad}")
         }
         None => String::new(),
     };

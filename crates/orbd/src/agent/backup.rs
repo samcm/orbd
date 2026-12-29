@@ -23,8 +23,9 @@ use orbd_store::crypto::ScopeKeys;
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutReport, Recorder, Saved};
 use orbd_store::remote::Final;
-use orbd_store::{Cancel, Cancelled};
+use orbd_store::{Bad, CHUNK, Cancel, Cancelled, Id};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -61,6 +62,12 @@ struct Order {
     generation: u64,
     store: StoreAccess,
     base: Option<Ref>,
+    bad: HashSet<Id>,
+}
+
+fn id(hex: &str) -> Result<Id> {
+    let b = hex::decode(hex)?;
+    b.try_into().map_err(|_| anyhow!("an id is 16 bytes"))
 }
 
 fn parse(o: &pb::BackupOrder) -> Result<Order> {
@@ -75,6 +82,7 @@ fn parse(o: &pb::BackupOrder) -> Result<Order> {
             true => None,
             false => Some(serde_json::from_str(&o.base)?),
         },
+        bad: o.bad_packs.iter().map(|p| id(p)).collect::<Result<_>>()?,
     })
 }
 
@@ -227,14 +235,12 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
         export: export.meta,
         files,
     };
-    let task = hex::decode(&o.task)?
-        .try_into()
-        .map_err(|_| anyhow!("a task's id is 16 bytes"))?;
     let job = Job {
         scope: o.store.scope.clone(),
         keys: ScopeKeys::new(&o.store.scope, &o.store.key),
-        task,
+        task: self::id(&o.task)?,
         base: o.base.clone(),
+        bad: o.bad.clone(),
         disk: disk.context("the orb has no disk of its own")?,
         meta: serde_json::to_vec(&meta)?,
     };
@@ -285,14 +291,85 @@ impl Recorder for Records<'_> {
     }
 }
 
+/// Reads a backup back for the coordinator, whichever orb it is of.
+pub(super) fn check(sh: &Arc<Shared>, o: pb::CheckOrder) {
+    let sh2 = sh.clone();
+    sh.tasks.spawn(async move {
+        let sh = sh2;
+        let token = CancellationToken::new();
+        let read = async {
+            let store = crate::model::wire::store_access(o.store.as_ref())?;
+            let manifest = serde_json::from_str(&o.manifest)?;
+            let v = objects::Version::open(&sh, &o.id, &store, &manifest, &token).await?;
+            v.check().await
+        };
+        let r = tokio::select! {
+            r = read => r,
+            () = sh.shutdown.cancelled() => return,
+        };
+        let mut said = pb::CheckReport {
+            id: o.id.clone(),
+            ..Default::default()
+        };
+        match r {
+            Ok((bytes, damaged)) => (said.bytes, said.damaged) = (bytes, damaged),
+            Err(e) => match e.downcast_ref::<Bad>() {
+                Some(b) => said.damaged.push(b.0.clone()),
+                None => said.error = format!("{e:#}"),
+            },
+        }
+        report_check(&sh, said).await;
+    });
+}
+
+async fn report_check(sh: &Shared, said: pb::CheckReport) {
+    let started = Instant::now();
+    loop {
+        let say = async { within(objects::client(sh).await?.report_check(said.clone())).await };
+        let Err(e) = say.await else { return };
+        if e.is::<Final>() || started.elapsed() > Duration::from_secs(120) {
+            tracing::warn!(error = %format!("{e:#}"), "what a check of the store found was not reported");
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Fetches a backup into `files`, a new directory, as [`bundle::read`] does an orb from
-/// another agent.
+/// another agent. If something of it is damaged, the coordinator hears of it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch(
     sh: &Shared,
     rt: &Arc<dyn crate::runtime::Runtime>,
     id: MoveId,
     orb: &OrbDefinition,
+    import: &Import,
+    from: &RestoreSource,
+    files: &Path,
+    written: &Arc<AtomicU64>,
+    token: &CancellationToken,
+) -> Result<bundle::Header> {
+    let r = fetch_all(sh, rt, id, orb, import, from, files, written, token).await;
+    if let Err(e) = &r
+        && let Some(bad) = e.downcast_ref::<Bad>()
+    {
+        let said = pb::CheckReport {
+            id: id.to_string(),
+            damaged: vec![bad.0.clone()],
+            ..Default::default()
+        };
+        report_check(sh, said).await;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_all(
+    sh: &Shared,
+    rt: &Arc<dyn crate::runtime::Runtime>,
+    id: MoveId,
+    orb: &OrbDefinition,
+    import: &Import,
     from: &RestoreSource,
     files: &Path,
     written: &Arc<AtomicU64>,
@@ -301,6 +378,13 @@ pub(super) async fn fetch(
     let (id, which) = (id.to_string(), &from.manifest);
     let v = objects::Version::open(sh, &id, &from.store, which, token).await?;
     let m = &v.manifest;
+    // What this host made room for. No chunk is written twice.
+    let holds = m.entries.len() as u64 * CHUNK as u64;
+    ensure!(
+        holds <= import.bytes,
+        "it holds {holds} bytes, and {} were announced",
+        import.bytes
+    );
     let meta: Meta = serde_json::from_slice(&m.meta).context("the backup's description")?;
     ensure!(
         meta.version == FORMAT,
@@ -312,6 +396,8 @@ pub(super) async fn fetch(
         let data = base64::engine::general_purpose::STANDARD.decode(data)?;
         small.push((name, data));
     }
+    let size: usize = small.iter().map(|(_, d)| d.len()).sum();
+    ensure!(size as u64 <= MAX_SMALL, "its small files are too large");
     let mut entries: Vec<_> = small
         .iter()
         .map(|(n, d)| bundle::FileEntry {

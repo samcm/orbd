@@ -4,14 +4,15 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 use orbd_store::crypto::ScopeKeys;
-use orbd_store::get::{GetOptions, get, load};
+use orbd_store::get::{GetOptions, check, get, load};
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutOptions, PutReport, Recorder, Saved, put};
 use orbd_store::remote::Remote;
 use orbd_store::s3::{BoundBy, Bucket};
-use orbd_store::{CHUNK, Cancel, Cancelled, Pace, is_damage};
+use orbd_store::{CHUNK, Cancel, Cancelled, Id, Pace, is_damage};
 use rand::RngExt;
 use s3::S3;
+use std::collections::HashSet;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -69,11 +70,21 @@ impl Env {
         self.dir.path().join(n)
     }
     async fn put(&self, base: Option<Ref>, o: PutOptions, r: &Records) -> Result<PutReport> {
+        self.put_but(base, Default::default(), o, r).await
+    }
+    async fn put_but(
+        &self,
+        base: Option<Ref>,
+        bad: HashSet<Id>,
+        o: PutOptions,
+        r: &Records,
+    ) -> Result<PutReport> {
         let job = Job {
             scope: SCOPE.into(),
             keys: keys(),
             task: [self.task.fetch_add(1, Ordering::Relaxed); 16],
             base,
+            bad,
             disk: self.p("disk"),
             meta: b"recipe".to_vec(),
         };
@@ -262,6 +273,45 @@ async fn damage_is_found() {
         e.s3.with(|s| s.objects.insert(name.clone(), right));
     }
     e.comes_back(&v.manifest).await;
+}
+
+/// A pack that is missing and one that rotted are found, and sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_bad_is_sent_again() {
+    let e = Env::new().await;
+    make_disk(&e);
+    let r = Records::default();
+    e.put(None, small(), &r).await.unwrap();
+    let first = r.last();
+    let find = async |r: &Ref| {
+        let m = load(&*e.remote, SCOPE, &keys(), r).await.unwrap();
+        let o = GetOptions::default();
+        check(&*e.remote, SCOPE, &keys(), &m, o).await.unwrap()
+    };
+    let (all, bad) = find(&first.manifest).await;
+    assert!(bad.is_empty() && all > 0);
+    let (gone, rotten) = (&first.packs[0], &first.packs[1]);
+    e.s3.with(|s| {
+        s.objects.remove(&gone.name(SCOPE)).unwrap();
+        let mut d = s.objects[&rotten.name(SCOPE)].to_vec();
+        d[100] ^= 1;
+        s.objects.insert(rotten.name(SCOPE), d.into());
+    });
+    let (_, bad) = find(&first.manifest).await;
+    assert_eq!(bad, [gone.id, rotten.id].into());
+
+    let base = Some(first.manifest.clone());
+    let p = e.put_but(base, bad.into_iter().collect(), small(), &r);
+    let p = p.await.unwrap();
+    assert!(p.new_chunks > 0 && p.kept_chunks > 0, "{p:?}");
+    let next = r.last();
+    assert!(
+        !next
+            .packs
+            .iter()
+            .any(|p| [gone.id, rotten.id].contains(&p.id))
+    );
+    e.comes_back(&next.manifest).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

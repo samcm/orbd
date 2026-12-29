@@ -60,8 +60,11 @@ pub struct Job {
     pub keys: ScopeKeys,
     /// The names of all it writes are under this: never used before.
     pub task: Id,
-    /// Whose chunks are used again. All its packs are known to be there.
+    /// Whose chunks are used again. Nothing here checks that they are there, so it is one
+    /// whose chunks this host stored itself, or has read.
     pub base: Option<Ref>,
+    /// Packs of `base` that are missing or damaged: what they held is stored again.
+    pub bad: HashSet<Id>,
     pub disk: PathBuf,
     /// Kept with the disk.
     pub meta: Vec<u8>,
@@ -186,7 +189,7 @@ pub async fn put(
 ) -> Result<PutReport> {
     crate::check_scope(&job.scope)?;
     let mut rep = PutReport::default();
-    let base = match &job.base {
+    let mut base = match &job.base {
         None => Manifest::default(),
         Some(r) => match crate::get::load(&*store, &job.scope, &job.keys, r).await {
             Ok(m) => m,
@@ -198,6 +201,9 @@ pub async fn put(
             Err(e) => return Err(e),
         },
     };
+    let packs = base.packs.clone();
+    base.entries
+        .retain(|e| !job.bad.contains(&packs[e.loc.pack as usize].id));
     let path = job.disk.clone();
     let disk = blocking(move || {
         let d = Disk::open(&path)?;

@@ -499,13 +499,18 @@ pub async fn list(socket: &Path, f: &ListFilter, json: bool) -> Result<String, C
                 o.arch.clone(),
                 size(o.disk_allocated_bytes),
                 size(o.checkpoint_bytes),
+                match (o.backup_unix_ms, o.backup_current) {
+                    (Some(at), Some(true)) => format!("{} ago", age(now.saturating_sub(at))),
+                    (Some(at), _) => format!("older, {} ago", age(now.saturating_sub(at))),
+                    _ => "-".into(),
+                },
                 o.note(now),
             ]
         })
         .collect();
     let table = table(
         &[
-            "ORB", "STATE", "FOR", "AGENT", "TYPE", "ARCH", "DISK", "CKPT", "NOTE",
+            "ORB", "STATE", "FOR", "AGENT", "TYPE", "ARCH", "DISK", "CKPT", "BACKUP", "NOTE",
         ],
         &rows,
     );
@@ -650,6 +655,13 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
             _ => "not reported by the agent".into(),
         },
     );
+    let at = o.backup_unix_ms.map(|at| format!("{} ago", ago(at)));
+    match (at, &o.no_backup) {
+        (Some(at), None) => kv("backup", format!("as it was {at}")),
+        (Some(at), Some(w)) => kv("backup", format!("an older one, as it was {at}; {w}")),
+        (None, Some(w)) => kv("backup", format!("none; {w}")),
+        (None, None) => {}
+    }
     kv("image", r.image_ref.clone());
     kv(
         "created",
@@ -1176,6 +1188,9 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
                     "known": o.known,
                     "used_since_unix_ms": time(o.used_since_unix_ms),
                     "deleted_unix_ms": time(o.deleted_unix_ms),
+                    "damaged_unix_ms": time(o.damaged_unix_ms),
+                    "checked_unix_ms": time(o.checked_unix_ms),
+                    "later_unreadable": o.later_unreadable,
                 })
             })
             .collect();
@@ -1196,8 +1211,17 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
             (None, None) if o.known => String::new(),
             (None, None) => ", not an orb here now".into(),
         };
+        let found = match (time(o.damaged_unix_ms), time(o.checked_unix_ms)) {
+            (Some(t), _) => format!(", found damaged {} ago", ago(t)),
+            (None, Some(t)) => format!(", checked {} ago", ago(t)),
+            (None, None) => String::new(),
+        };
+        let later = match o.later_unreadable {
+            true => "; there is a later one that cannot be read",
+            false => "",
+        };
         out += &format!(
-            "{}  as it was {} ago on {}, {:.1} GiB{since}\n",
+            "{}  as it was {} ago on {}, {:.1} GiB{since}{found}{later}\n",
             o.amp_orb_id,
             ago(o.unix_ms),
             o.agent_id,
@@ -1205,6 +1229,93 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
         );
     }
     Ok(out)
+}
+
+/// `orbd orb backups --use-bucket`.
+pub async fn use_bucket(socket: &Path, json: bool) -> Result<String, CliError> {
+    let r = orbs_client(socket)
+        .await?
+        .use_bucket(pb::UseBucketRequest {})
+        .await
+        .map_err(|s| CliError::from_status(&s, None))?;
+    let key = r.into_inner().key_file;
+    Ok(match json {
+        true => to_json(&serde_json::json!({ "result": "in_use", "key_file": key })),
+        false => format!(
+            "this coordinator writes its backups to the bucket now\nKeep a copy of {key} off this \
+             host: nothing in the bucket can be read without it, and nobody can make it again.\n"
+        ),
+    })
+}
+
+/// `orbd orb check-backup`: what is left to print, as the text comes line by line, and
+/// whether every backup is as it was stored. `orb`: None for all.
+pub async fn check_backups(
+    socket: &Path,
+    orb: Option<&str>,
+    on: &str,
+    json: bool,
+) -> Result<(String, bool), CliError> {
+    let mut client = orbs_client(socket).await?;
+    let orbs = match orb {
+        Some(o) => vec![o.to_owned()],
+        None => {
+            let r = client.list_backups(pb::ListBackupsRequest {}).await;
+            let r = r.map_err(|s| CliError::from_status(&s, None))?.into_inner();
+            r.orbs.into_iter().map(|o| o.orb_id).collect()
+        }
+    };
+    let (mut all, mut good) = (Vec::new(), true);
+    // One after the other: each reads as fast as the network allows.
+    for orb in orbs {
+        let ask = pb::CheckBackupRequest {
+            orb: orb.clone(),
+            on_agent: on.to_owned(),
+        };
+        let (line, value) = match client.check_backup(ask).await {
+            Ok(r) => {
+                let r = r.into_inner();
+                let n = r.damaged.len();
+                good &= n == 0;
+                let line = match n {
+                    0 => format!(
+                        "{}  as it was stored: {} read on {}",
+                        r.amp_orb_id,
+                        super::gib(r.bytes),
+                        r.agent_id
+                    ),
+                    n => format!(
+                        "{}  damaged: {n} objects are missing or not as they were stored. The \
+                         next backup stores them again, once the orb is at rest on its agent",
+                        r.amp_orb_id
+                    ),
+                };
+                let value = serde_json::json!({
+                    "amp_orb_id": r.amp_orb_id,
+                    "agent_id": r.agent_id,
+                    "read_bytes": r.bytes,
+                    "damaged": r.damaged,
+                });
+                (line, value)
+            }
+            Err(s) => {
+                good = false;
+                (
+                    format!("{orb}  not checked: {}", s.message()),
+                    serde_json::json!({ "orb": orb, "error": s.message() }),
+                )
+            }
+        };
+        if !json {
+            println!("{line}");
+        }
+        all.push(value);
+    }
+    let out = match json {
+        true => to_json(&serde_json::json!({ "checked": all })),
+        false => String::new(),
+    };
+    Ok((out, good))
 }
 
 fn done(orb: &str, what: &str, message: String, json: bool) -> Result<String, CliError> {

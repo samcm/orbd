@@ -334,6 +334,7 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
         Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
+        Some(E::Check(o)) => super::backup::check(sh, o),
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;

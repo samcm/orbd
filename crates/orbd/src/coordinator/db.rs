@@ -68,11 +68,23 @@ CREATE TABLE IF NOT EXISTS backups (
     -- Of a whole one: that the store says since when the orb was used after it, and when
     -- the orb was deleted.
     used_ms INTEGER,
-    deleted_ms INTEGER
+    deleted_ms INTEGER,
+    -- When one of its objects was found missing or damaged, and when all of it was last read
+    -- and found right.
+    damaged_ms INTEGER,
+    checked_ms INTEGER,
+    -- The agent that restored the orb from it, and so has seen all of it.
+    restored_on TEXT,
+    -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
+    orb_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
 -- The backups under way.
 CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+-- Objects in the backup store that are missing or damaged: nothing is built on them.
+CREATE TABLE IF NOT EXISTS bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
+-- What this database calls itself in the backup store.
+CREATE TABLE IF NOT EXISTS backup_owner (id TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

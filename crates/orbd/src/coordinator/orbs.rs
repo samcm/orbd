@@ -86,6 +86,7 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::ListOrbsResponse>, Status> {
         let live = self.live().await?;
         let snap = self.snapshot(&live, RECENT_COMMANDS).await?;
+        let records: Vec<OrbRecord> = live.iter().map(|(o, ..)| o.clone()).collect();
         let orbs = self.infos(&snap, &live).await;
         let missing = super::on_missing_backends(&live, |b| self.backends.contains_key(b));
         Ok(Response::new(pb::ListOrbsResponse {
@@ -108,7 +109,7 @@ impl Orbs for OrbsService {
                 .as_ref()
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
-            backups: self.backups.status(),
+            backups: self.backups.status(&records, &snap.backups).1,
         }))
     }
 
@@ -242,28 +243,7 @@ impl Orbs for OrbsService {
         if r.to_agent.is_empty() {
             return Err(Status::invalid_argument("on which agent?"));
         }
-        let live = self.live().await?;
-        let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
-        let amp = amp_id(&r.orb);
-        // The orb it is now, else the last one its thread had: also if there is no backup of
-        // the one it is now, so that what is in the way is said.
-        let now = resolve_exact(&live, &r.orb).map(|l| l.0.id);
-        let orb = now
-            .filter(|id| stored.contains_key(id))
-            .or_else(|| {
-                stored
-                    .values()
-                    .filter(|b| b.orb.to_string() == r.orb || Some(&b.amp_orb_id) == amp.as_ref())
-                    .max_by_key(|b| b.rest_ms)
-                    .map(|b| b.orb)
-            })
-            .or(now);
-        let Some(orb) = orb else {
-            return Err(Status::not_found(format!(
-                "no orb and no backup is named {:?} (`orbd orb backups` lists them)",
-                r.orb
-            )));
-        };
+        let (orb, _) = self.stored_orb(&r.orb).await?;
         let found = Box::new(self.backups.find(orb).await?);
         self.ask(|reply| Msg::RestoreOrb {
             found,
@@ -278,11 +258,41 @@ impl Orbs for OrbsService {
         .await
     }
 
+    async fn check_backup(
+        &self,
+        request: Request<pb::CheckBackupRequest>,
+    ) -> Result<Response<pb::CheckBackupResponse>, Status> {
+        let r = request.into_inner();
+        let (orb, on) = self.stored_orb(&r.orb).await?;
+        let on = match r.on_agent.is_empty() {
+            true => on,
+            false => r.on_agent,
+        };
+        let c = self
+            .backups
+            .check(orb, crate::model::AgentId::new(on))
+            .await?;
+        Ok(Response::new(pb::CheckBackupResponse {
+            amp_orb_id: c.amp_orb_id,
+            agent_id: c.agent.to_string(),
+            damaged: c.damaged,
+            bytes: c.bytes,
+        }))
+    }
+
+    async fn use_bucket(
+        &self,
+        _: Request<pb::UseBucketRequest>,
+    ) -> Result<Response<pb::UseBucketResponse>, Status> {
+        let key_file = self.backups.use_bucket().await?;
+        Ok(Response::new(pb::UseBucketResponse { key_file }))
+    }
+
     async fn list_backups(
         &self,
         _: Request<pb::ListBackupsRequest>,
     ) -> Result<Response<pb::ListBackupsResponse>, Status> {
-        if self.backups.status().is_none() {
+        if !self.backups.is_configured() {
             return Err(Status::failed_precondition("no backup store is configured"));
         }
         let live = self.live().await?;
@@ -290,6 +300,7 @@ impl Orbs for OrbsService {
         let mut orbs: Vec<_> = stored
             .into_values()
             .map(|b| pb::StoredOrb {
+                later_unreadable: self.backups.later_unreadable(&b),
                 known: live.iter().any(|(o, ..)| o.id == b.orb),
                 amp_orb_id: b.amp_orb_id,
                 orb_id: b.orb.to_string(),
@@ -298,6 +309,8 @@ impl Orbs for OrbsService {
                 used_bytes: b.used_bytes,
                 used_since_unix_ms: b.used_ms.unwrap_or(0),
                 deleted_unix_ms: b.deleted_ms.unwrap_or(0),
+                damaged_unix_ms: b.damaged_ms.unwrap_or(0),
+                checked_unix_ms: b.checked_ms.unwrap_or(0),
             })
             .collect();
         orbs.sort_by_key(|o| std::cmp::Reverse(o.unix_ms));
@@ -514,6 +527,41 @@ impl OrbsService {
     }
 
     /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
+    /// The orb with a backup that an operator means by `name`, and the agent it is or was on.
+    async fn stored_orb(&self, name: &str) -> Result<(OrbId, String), Status> {
+        let live = self.live().await?;
+        let stored = self.db.call(|c| last_backups(c)).await.map_err(internal)?;
+        let amp = amp_id(name);
+        // The orb it is now, else the last one its thread had: also if there is no backup of
+        // the one it is now, so that what is in the way is said.
+        let now = resolve_exact(&live, name).map(|l| l.0.id);
+        let orb = now
+            .filter(|id| stored.contains_key(id))
+            .or_else(|| {
+                stored
+                    .values()
+                    .filter(|b| b.orb.to_string() == name || Some(&b.amp_orb_id) == amp.as_ref())
+                    .max_by_key(|b| b.rest_ms)
+                    .map(|b| b.orb)
+            })
+            .or(now);
+        let Some(orb) = orb else {
+            return Err(Status::not_found(format!(
+                "no orb and no backup is named {:?} (`orbd orb backups` lists them)",
+                name
+            )));
+        };
+        let at = live.iter().find(|(o, ..)| o.id == orb);
+        let at = match at.map(|(o, ..)| &o.location) {
+            Some(Location::Fleet { agent_id, .. }) => agent_id.to_string(),
+            _ => stored
+                .get(&orb)
+                .map(|b| b.agent.clone())
+                .unwrap_or_default(),
+        };
+        Ok((orb, at))
+    }
+
     async fn snapshot(&self, orbs: &[Live], commands: u32) -> Result<Snapshot, Status> {
         let ids: Vec<(OrbId, bool)> = orbs.iter().map(|(o, _, tomb)| (o.id, *tomb)).collect();
         let used = orbs
@@ -569,7 +617,7 @@ impl OrbsService {
             HashMap::new();
         let mut out = Vec::with_capacity(orbs.len());
         let records: Vec<OrbRecord> = orbs.iter().map(|(o, ..)| o.clone()).collect();
-        let without = self.backups.without_backup(&records);
+        let without = self.backups.status(&records, &snap.backups).0;
         for (orb, created, tombstoned) in orbs {
             let backup = snap.backups.get(&orb.id).map(|b| pb::OrbBackup {
                 unix_ms: b.rest_ms,

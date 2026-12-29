@@ -281,6 +281,35 @@ enum OrbCommand {
     /// with the bucket and the key of the last).
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Backups {
+        /// Instead: use the bucket as it is, where `orbd status` says that it is empty, has
+        /// none of the backups made so far, or that another coordinator writes to it (only if
+        /// that one is gone for good).
+        #[arg(long)]
+        use_bucket: bool,
+        #[command(flatten)]
+        op: OperatorArgs,
+    },
+    /// Read an orb's last backup back from the store and check all of it, on the orb's own
+    /// agent. Takes about as long as a restore, and changes nothing but what is known: if
+    /// something is missing or damaged, the orb's next backup stores that again. Exit 6 if a
+    /// backup is damaged or could not be checked.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    CheckBackup {
+        /// Amp orb id (`amp-<thread id>`), thread id (`T-<uuid>`) or internal id, exactly.
+        #[arg(required_unless_present = "all")]
+        orb: Option<String>,
+        /// The last backups of all orbs, one after the other.
+        #[arg(long, conflicts_with = "orb")]
+        all: bool,
+        /// Read it on this agent, as when the orb's own is lost. It gets the key to that
+        /// orb's backups.
+        #[arg(
+            long,
+            value_name = "AGENT",
+            default_value = "",
+            hide_default_value = true
+        )]
+        on: String,
         #[command(flatten)]
         op: OperatorArgs,
     },
@@ -738,8 +767,27 @@ fn main() -> anyhow::Result<()> {
             let though = [lose_changes, old_host_off, deleted];
             orbd::cli::orbs::restore(&socket, &orb, &to, though, op.json).await
         }),
-        Command::Orb(OrbCommand::Backups { op }) => run_cli(&rt, op.json, async {
-            orbd::cli::orbs::backups(&socket(&op.coordinator)?, op.json).await
+        Command::Orb(OrbCommand::Backups { use_bucket, op }) => run_cli(&rt, op.json, async {
+            let socket = socket(&op.coordinator)?;
+            if use_bucket {
+                return orbd::cli::orbs::use_bucket(&socket, op.json).await;
+            }
+            orbd::cli::orbs::backups(&socket, op.json).await
+        }),
+        Command::Orb(OrbCommand::CheckBackup {
+            orb,
+            all: _,
+            on,
+            op,
+        }) => run_cli(&rt, op.json, async {
+            let socket = socket(&op.coordinator)?;
+            let (out, good) =
+                orbd::cli::orbs::check_backups(&socket, orb.as_deref(), &on, op.json).await?;
+            if !good {
+                print!("{out}");
+                return Err(orbd::cli::status::unhealthy());
+            }
+            Ok(out)
         }),
         Command::Orb(OrbCommand::DeleteCopy { orb, on, force, op }) => {
             run_cli(&rt, op.json, async {
