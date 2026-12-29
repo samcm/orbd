@@ -1823,7 +1823,6 @@ name = "orbd-qemu"
 version = "0.6.0"
 dependencies = [
  "fail",
- "futures",
  "nix",
  "orbd-vm",
  "qapi",

@@ -176,7 +176,7 @@ fn a_pool_whose_agents_cannot_run_a_type_is_reported() {
     c.wait_connected(2);
     let unable = none_for("warning", "spot", "fake-4vcpu-4gb", "none can run them");
     assert_eq!(pool_problems(&c), [unable]);
-    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
+    let arm = "runtime:\n  fake:\n    arch: arm64\n";
     c.set_agent_yaml("arm", arm);
     start(&mut c, "arm", "spot", 8, &[]);
     c.wait_connected(3);

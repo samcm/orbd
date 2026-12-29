@@ -342,7 +342,7 @@ fn a_swapped_orb_is_placed_anew() {
     c.serve_orb_types("    arch: arm64\n");
     c.set_agent_yaml(
         "arm",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+        "runtime:\n  fake:\n    arch: arm64\n    \
          disk: { free_gib: 1000, total_gib: 2000 }\n",
     );
     c.start_all();
@@ -696,7 +696,7 @@ fn nearly_full_filesystem_refuses_new_orbs() {
         &["agent-a"],
         8,
         "fake",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+        "runtime:\n  fake:\n    \
          disk: { free_gib: 52, total_gib: 1000 }\n",
     );
     c.start_all();

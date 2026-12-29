@@ -100,7 +100,7 @@ impl Cluster {
             agent_orbs,
             "fake",
             // A roomy simulated filesystem, so tests do not depend on the host's.
-            "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+            "runtime:\n  fake:\n    \
              disk: { free_gib: 1000, total_gib: 2000 }\n",
         )
     }

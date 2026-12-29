@@ -24,7 +24,7 @@ fn qemu_usable() -> Result<(), String> {
 }
 
 /// Fills in a runtime when the config names none, and the agent's DNS servers.
-pub(crate) async fn runtime(config: &mut AgentConfig) -> Result<()> {
+pub(crate) fn runtime(config: &mut AgentConfig) -> Result<()> {
     let r = &mut config.runtime;
     if r.fake.is_none() && r.qemu.is_none() && r.firecracker.is_none() {
         if let Err(why) = qemu_usable() {

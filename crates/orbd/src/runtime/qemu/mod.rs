@@ -1414,7 +1414,6 @@ impl Runtime for QemuRuntime {
         RuntimeCapabilities {
             kind: RuntimeKind::Qemu,
             version: self.qemu.version.clone(),
-            memory_preserving_sleep: true,
             nested_kvm: self.nested_kvm && !self.config.refuse_nested_kvm,
             nested_state_qualified: false,
             project_snapshots: true,

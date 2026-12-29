@@ -1429,7 +1429,6 @@ impl Runtime for FirecrackerRuntime {
         RuntimeCapabilities {
             kind: RuntimeKind::Firecracker,
             version: self.firecracker.version.clone(),
-            memory_preserving_sleep: true,
             nested_kvm: false,
             nested_state_qualified: false,
             project_snapshots: true,

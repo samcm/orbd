@@ -61,7 +61,7 @@ impl Resources {
 pub enum ExecutionTarget {
     /// Agent fleet backend: an agent's local runtime.
     Fleet { runtime: RuntimeKind },
-    /// API backend (E2B, exe.dev, ...): a backend-specific profile. Not implemented yet.
+    /// API backend (Boat): a backend-specific profile.
     Provider { profile: BackendProfileId },
 }
 

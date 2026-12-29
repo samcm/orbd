@@ -135,7 +135,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub struct FakeRuntime {
     state_dir: PathBuf,
-    memory_preserving: bool,
     arch: crate::model::Arch,
     egress_policy: bool,
     restore_keeps_checkpoint: bool,
@@ -150,7 +149,6 @@ impl FakeRuntime {
         let _ = std::fs::create_dir_all(fake_dir(&state_dir));
         Self {
             state_dir,
-            memory_preserving: config.memory_preserving_sleep,
             arch: config.arch,
             egress_policy: config.egress_policy,
             restore_keeps_checkpoint: config.restore_keeps_checkpoint,
@@ -240,7 +238,6 @@ impl Runtime for FakeRuntime {
         RuntimeCapabilities {
             kind: RuntimeKind::Fake,
             version: "fake-1".into(),
-            memory_preserving_sleep: self.memory_preserving,
             nested_kvm: true,
             nested_state_qualified: false,
             project_snapshots: true,
@@ -345,9 +342,6 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::checkpoint_and_stop", |a| Err(
             RuntimeError::CheckpointFailed(injected(a))
         ));
-        if !self.memory_preserving {
-            return Err(RuntimeError::Unsupported("memory-preserving sleep".into()));
-        }
         let memory = memory_of(orb.id, checkpoint_generation);
         std::fs::write(memory_file(&self.state_dir, orb.id), memory)
             .map_err(|e| RuntimeError::Other(e.to_string()))?;

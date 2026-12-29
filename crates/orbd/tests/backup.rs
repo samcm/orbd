@@ -2457,7 +2457,7 @@ fn the_owners_objects_are_gone() {
 }
 
 /// An agent whose hosts restore no memory from the others.
-const OTHER_CPU: &str = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+const OTHER_CPU: &str = "runtime:\n  fake:\n    \
      restore_identity: another-cpu\n    disk: { free_gib: 1000, total_gib: 2000 }\n";
 
 /// An orb that an operator sends to another agent: one that sleeps goes on sleeping there, one

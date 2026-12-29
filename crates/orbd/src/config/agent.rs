@@ -857,9 +857,6 @@ fn default_kernel() -> PathBuf {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FakeRuntimeConfig {
-    /// Advertise memory-preserving sleep (to exercise that path).
-    #[serde(default)]
-    pub memory_preserving_sleep: bool,
     /// Report this filesystem instead of the state directory's real one, so tests do
     /// not depend on the host's free space.
     pub disk: Option<FakeDisk>,

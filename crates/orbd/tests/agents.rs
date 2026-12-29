@@ -142,7 +142,7 @@ fn new_orbs_spill_across_architectures_and_stay_on_theirs() {
     c.set_orb_types("", &types);
     c.set_agent_yaml(
         "mac",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+        "runtime:\n  fake:\n    arch: arm64\n    \
          disk: { free_gib: 1000, total_gib: 2000 }\n",
     );
     c.start_all();
@@ -304,7 +304,7 @@ fn close(c: &Cluster, id: &str) -> String {
 fn a_closed_agent_that_leaves_none_is_an_error() {
     let mut c = Cluster::new(&[], 4);
     c.patient();
-    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
+    let arm = "runtime:\n  fake:\n    arch: arm64\n";
     c.set_agent_yaml("mac", arm);
     c.start_coordinator("");
     c.start_agent("srv", "");
@@ -456,7 +456,7 @@ fn restricted_egress_goes_only_to_agents_that_enforce_it() {
     c.set_orb_types("", &types);
     let agent_yaml = |enforces: bool| {
         format!(
-            "runtime:\n  fake:\n    memory_preserving_sleep: true\n    egress_policy: {enforces}\n    \
+            "runtime:\n  fake:\n    egress_policy: {enforces}\n    \
              disk: {{ free_gib: 1000, total_gib: 2000 }}\n"
         )
     };
@@ -581,7 +581,7 @@ fn snapshot_misses_count_overflow_and_other_architectures() {
     c.set_orb_types("", &[both]);
     c.set_agent_yaml(
         "mac",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+        "runtime:\n  fake:\n    arch: arm64\n    \
          disk: { free_gib: 1000, total_gib: 2000 }\n",
     );
     c.start_all();
@@ -663,7 +663,7 @@ fn a_wake_needs_room_for_a_second_checkpoint_only_where_the_first_stays() {
             2,
             "fake",
             &format!(
-                "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+                "runtime:\n  fake:\n    \
                  restore_keeps_checkpoint: {keeps}\n    disk: {{ free_gib: 6, total_gib: 100 }}\n"
             ),
         );

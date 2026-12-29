@@ -561,7 +561,7 @@ pub async fn run(
     };
     #[cfg(target_os = "linux")]
     let flow_log = flow_log_socket(&mut config.agent);
-    detect::runtime(&mut config).await?;
+    detect::runtime(&mut config)?;
     // Only orbs in orbd's network namespaces are logged: every Linux VM orb.
     #[cfg(target_os = "linux")]
     let flow_log =

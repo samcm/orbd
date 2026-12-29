@@ -144,7 +144,8 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
             .map(|(c, store)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
-                memory_preserving_sleep: c.memory_preserving_sleep,
+                // Every runtime can; a coordinator reads false as "disk only".
+                memory_preserving_sleep: true,
                 nested_kvm: c.nested_kvm && !sh.config.agent.refuse_nested_kvm,
                 nested_state_qualified: c.nested_state_qualified,
                 project_snapshots: c.project_snapshots,
@@ -785,7 +786,6 @@ mod tests {
         crate::runtime::RuntimeCapabilities {
             kind: RuntimeKind::Firecracker,
             version: "1".into(),
-            memory_preserving_sleep: true,
             nested_kvm: false,
             nested_state_qualified: false,
             project_snapshots: true,

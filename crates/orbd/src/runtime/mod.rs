@@ -1,6 +1,6 @@
 //! Host-local runtimes used by agents (agent-fleet backend only).
 //!
-//! A runtime turns lifecycle steps into VMM/container actions. Scheduling, credentials,
+//! A runtime turns lifecycle steps into VMM actions. Scheduling, credentials,
 //! journals, retries and serialization stay in the agent executor, which owns one actor
 //! per orb and calls at most one runtime method per orb at a time.
 //!
@@ -64,7 +64,6 @@ pub struct RuntimeCapabilities {
     pub kind: RuntimeKind,
     /// Exact runtime version (the VMM binary's).
     pub version: String,
-    pub memory_preserving_sleep: bool,
     pub nested_kvm: bool,
     pub nested_state_qualified: bool,
     pub project_snapshots: bool,
@@ -215,7 +214,7 @@ pub trait Runtime: Send + Sync {
         None
     }
 
-    /// Starts the orb. Must not return Ok until the VMM/container is running.
+    /// Starts the orb. Must not return Ok until the VMM is running.
     ///
     /// `MemoryCheckpoint`: the runtime must durably mark the checkpoint consumed *before*
     /// the restored guest can run or write its disk (e.g. load with vCPUs stopped, record
@@ -263,9 +262,7 @@ pub trait Runtime: Send + Sync {
     /// the VM (Firecracker): its blocks stay allocated until that VMM exits, after the
     /// orb's next checkpoint is written. The coordinator credits a wake with what it
     /// frees (see the heartbeat's `wake_releases`).
-    fn restore_frees_checkpoint(&self) -> bool {
-        false
-    }
+    fn restore_frees_checkpoint(&self) -> bool;
 
     /// Writes a held sleep's checkpoint exactly as an unheld sleep would, then stops the
     /// VMM, freeing its memory. A failed write leaves the orb held.
@@ -288,16 +285,13 @@ pub trait Runtime: Send + Sync {
     ) -> Result<(), RuntimeError>;
 
     /// When a published, unconsumed checkpoint was saved and what it holds on disk.
-    /// `None` when there is no such checkpoint, or the runtime keeps none (then the
-    /// agent never drops one for its age). Reads only immutable published files, so it
+    /// `None` when there is no such checkpoint. Reads only immutable published files, so it
     /// is safe beside the orb's operations.
     async fn checkpoint_info(
         &self,
-        _orb: OrbId,
-        _checkpoint: &SleepCheckpointRef,
-    ) -> Result<Option<CheckpointInfo>, RuntimeError> {
-        Ok(None)
-    }
+        orb: OrbId,
+        checkpoint: &SleepCheckpointRef,
+    ) -> Result<Option<CheckpointInfo>, RuntimeError>;
 
     /// Clones the (stopped) orb's disk into an immutable project snapshot.
     async fn clone_disk(
