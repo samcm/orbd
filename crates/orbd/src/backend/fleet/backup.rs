@@ -1985,6 +1985,10 @@ impl Inner {
                 let _ = ask.send(r);
             }
             if open {
+                // One that came meanwhile.
+                if let Some(ask) = b.now().use_bucket.take() {
+                    let _ = ask.send(Ok(()));
+                }
                 return true;
             }
             tokio::select! {
@@ -2890,6 +2894,10 @@ impl Handle {
         let (tx, rx) = oneshot::channel();
         b.now().use_bucket = Some(tx);
         b.wake.notify_one();
+        // Opened just before that, it may not look again.
+        if self.open().is_ok() {
+            return Ok(b.key_file.display().to_string());
+        }
         match rx.await {
             Ok(Ok(())) => Ok(b.key_file.display().to_string()),
             Ok(Err(why)) => Err(Status::unavailable(why)),

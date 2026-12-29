@@ -2285,6 +2285,20 @@ fn a_store_that_was_not_read() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "with the store away");
 }
 
+/// An operator says that the bucket is to be used while it is being opened anyway.
+#[test]
+fn a_bucket_that_is_being_opened() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 2);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = Duration::from_secs(2));
+    restart(&mut c, "", 0);
+    let j = c.admin_bg(&["orb", "backups", "--use-bucket"]);
+    wait_until(LONG, "an answer", || j.is_finished());
+    assert_ok(&j.join().unwrap(), "--use-bucket");
+}
+
 /// The key is not there yet and one orb is taken over: other threads still get no new orbs, nor
 /// before all hosts are back.
 #[test]
