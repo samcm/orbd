@@ -596,6 +596,46 @@ pub fn file_digest(path: &Path, what: &str) -> Result<String, RuntimeError> {
         .map_err(|e| RuntimeError::Other(format!("{what} {}: {e}", path.display())))
 }
 
+/// Runs the unit test `path` again inside a user and network namespace of its own (`unshare
+/// -rn`), where it returns true: there the test does its work, elsewhere nothing more. Skipped
+/// where that or nft is unavailable, unless `ORBD_TEST_NFT=1` (CI) requires it.
+#[cfg(all(test, target_os = "linux"))]
+fn in_own_netns(path: &str) -> bool {
+    use std::process::Command;
+    const INNER: &str = "ORBD_TEST_NETNS_INNER";
+    if std::env::var_os(INNER).is_some() {
+        return true;
+    }
+    let probe = Command::new("unshare")
+        .args(["-rn", "nft", "list", "ruleset"])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        assert!(
+            std::env::var("ORBD_TEST_NFT").is_err(),
+            "ORBD_TEST_NFT is set but `unshare -rn nft` does not work"
+        );
+        eprintln!("skipped: no unprivileged network namespace with nft");
+        return false;
+    }
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", path, "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "inner test failed:\n{text}"
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
