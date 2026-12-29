@@ -2072,6 +2072,7 @@ fn an_orb_wakes_on_another_host_through_the_store() {
 
     // The host is gone.
     c.kill_agent("agent-a");
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
     second.start(&mut c, "agent-b", "");
     c.wait_connected(1);
     let t = Instant::now();
@@ -2091,7 +2092,8 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     assert!(first > last, "it went on: {first} after {last}");
     assert_continuous(&on_b);
 
-    // Back again, as it runs.
+    // Back again, as it runs. Its sleep there is held in RAM: it is written for the move.
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
     c.start_agent("agent-a", "");
     c.wait_connected(2);
     let (_, last) = *samples(&console(&on_b)).0.last().unwrap();
@@ -2100,6 +2102,9 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     assert_ok(&r, "move while it runs");
     eprintln!("moved running in {:?}: {}", t.elapsed(), r.stdout);
     assert!(r.stdout.contains("agent-a, and runs"), "{}", r.stdout);
+    let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
+    let for_it = |l: &str| l.contains("a sleep held in RAM") && l.contains("reason=\"store\"");
+    assert!(log.lines().any(for_it), "{log}");
     wait_progress(&on_a, (0, 0));
     let (pid, first) = *samples(&console(&on_a)).0.last().unwrap();
     assert_eq!(pid, last_pid, "the same process");
