@@ -274,8 +274,6 @@ pub struct OrbDiskUse {
     pub allocated_bytes: u64,
     /// The part held by memory checkpoints.
     pub checkpoint_bytes: u64,
-    /// The disk is archived (compressed until the orb's next wake).
-    pub archived: bool,
 }
 
 /// What waking one orb would free on its location's disk now, as the location last

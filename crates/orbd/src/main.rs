@@ -420,11 +420,6 @@ struct AgentArgs {
     /// checkpoint at once [default: 5].
     #[arg(long, env = "ORBD_SLEEP_HOLD_MINUTES")]
     sleep_hold_minutes: Option<u64>,
-    /// Compress the disk of a Firecracker orb stopped without a memory checkpoint and
-    /// unused this long (zstd, about 3x); its next wake restores it first. 0 never
-    /// archives [default: 24].
-    #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
-    archive_after_hours: Option<u64>,
     /// Whether this agent's orbs use the coordinator's store, if it has one: `on` or `off`.
     /// Off, they sleep and wake here only, and none is sent to the store or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
@@ -880,8 +875,6 @@ fn main() -> anyhow::Result<()> {
             );
             s.sleep_hold =
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
-            s.archive_after =
-                orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
             s.store = a.store;
             s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(

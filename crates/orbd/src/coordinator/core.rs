@@ -3245,9 +3245,8 @@ pub(super) fn wake_demand(
 /// The room a host keeps for waking the orbs recently asleep or stopped on it (they wake
 /// nowhere else unless an operator moves them): what the largest of their wakes need,
 /// resource by resource ([`wake_demand`], with what the host reports each wake frees),
-/// computed by the database. Not for orbs being deleted, faulted, retired, asleep longer
-/// than [`WAKE_ROOM_RECENT`], or archived (their agent already keeps the largest archived
-/// disk's restore out of the free space it reports).
+/// computed by the database. Not for orbs being deleted, faulted, retired, or asleep longer
+/// than [`WAKE_ROOM_RECENT`].
 ///
 /// Of the largest one; where the host keeps the room from new orbs
 /// ([`Policy::keeps_wake_room`]), of the [`Policy::wake_room_orbs`] largest that it can
@@ -3266,17 +3265,10 @@ pub(super) async fn wake_room(
     );
     let releases: Vec<(OrbId, crate::backend::WakeRelease)> =
         backend.wake_releases(location).into_iter().collect();
-    let archived: Vec<OrbId> = backend
-        .orb_disk(location)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, u)| u.archived)
-        .map(|(id, _)| id)
-        .collect();
     let headroom = policy.running_orb_disk_headroom;
     let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
     let wakes = db
-        .call(move |c| store::recent_wakes(c, &b, &p, headroom, since, &releases, &archived))
+        .call(move |c| store::recent_wakes(c, &b, &p, headroom, since, &releases))
         .await?;
     Ok(
         match policy.keeps_wake_room(&cand.location, cand.overflow) {

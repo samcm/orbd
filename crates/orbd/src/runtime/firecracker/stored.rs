@@ -186,9 +186,7 @@ impl FirecrackerRuntime {
         let recipe = self.read_recipe(orb)?;
         let dir = self.orb_paths(orb).dir;
         if !dir.join(DISK).is_file() {
-            return Err(RuntimeError::NotFound(
-                "the orb has no disk, or an archived one".into(),
-            ));
+            return Err(RuntimeError::NotFound("the orb has no disk".into()));
         }
         let mut files = vec![DISK];
         if dir.join(egress::POLICY_FILE).is_file() {
@@ -393,7 +391,6 @@ pub(super) mod tests {
         assert!(!ok(&[], None));
         assert!(!ok(&[("disk.raw", 5)], None), "another size");
         assert!(!ok(&[disk, ("vm.json", 5)], None));
-        assert!(!ok(&[("disk.raw.zst", 5), ("archive.json", 9)], None));
         assert!(!ok(&[disk, ("consumed", 0)], None));
         assert!(!ok(&[disk, ("egress.json", u64::MAX / 4)], None));
 

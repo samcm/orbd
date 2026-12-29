@@ -676,8 +676,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
 /// it (growth headroom up to `headroom`, plus the memory checkpoint of a memory-preserving
 /// orb, less what `releases` reports its wake frees, for the checkpoint generation it
 /// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
-/// asleep or stopped (not faulted) since `since_ms` or later, not retired, no delete
-/// begun, and not `excluded` (archived).
+/// asleep or stopped (not faulted) since `since_ms` or later, not retired, and no
+/// delete begun.
 pub fn recent_wakes(
     c: &Connection,
     backend: &str,
@@ -685,7 +685,6 @@ pub fn recent_wakes(
     headroom: u64,
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
-    excluded: &[OrbId],
 ) -> Result<Vec<Resources>> {
     let releases = serde_json::to_string(
         &releases
@@ -693,8 +692,6 @@ pub fn recent_wakes(
             .map(|(id, r)| (id.to_string(), r.checkpoint_generation, r.bytes))
             .collect::<Vec<_>>(),
     )?;
-    let excluded =
-        serde_json::to_string(&excluded.iter().map(|id| id.to_string()).collect::<Vec<_>>())?;
     let mut st = c.prepare(
         "WITH rel(id, gen, bytes) AS (
              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
@@ -722,19 +719,11 @@ pub fn recent_wakes(
                AND json_extract(o.observation_json, '$.state.state.kind')
                    IN ('sleeping', 'disk_only_stopped')
                AND json_extract(o.observation_json, '$.observed_at_unix_ms') >= ?4
-               AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
-               AND o.id NOT IN (SELECT value FROM json_each(?6)))
+               AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id))
          SELECT vcpus, mem, growth + ckpt - MIN(freed, ckpt) FROM w",
     )?;
     let rows = st.query_map(
-        params![
-            backend,
-            pool,
-            headroom as i64,
-            since_ms as i64,
-            releases,
-            excluded
-        ],
+        params![backend, pool, headroom as i64, since_ms as i64, releases],
         |r| {
             Ok(Resources {
                 vcpus: u(r, 0)?.min(u32::MAX as u64) as u32,
@@ -2638,7 +2627,7 @@ pub(crate) mod tests {
     /// resource and net of what their host reports their wakes free (for the generation
     /// they sleep on), computed by the database exactly as `wake_demand` sizes each
     /// wake; not for orbs running, being deleted, faulted, retired, asleep before
-    /// `since`, archived, or in another pool.
+    /// `since`, or in another pool.
     #[test]
     fn wake_room_is_the_largest_wake_that_may_come_per_resource() {
         let c = crate::coordinator::db::test_connection();
@@ -2694,7 +2683,6 @@ pub(crate) mod tests {
         .unwrap();
         let retired = sized_orb(&c, huge, true, &asleep(1), recent, "a", "stopped");
         retire_orb(&c, retired.id).unwrap();
-        let archived = sized_orb(&c, huge, true, &stopped, recent, "a", "stopped");
 
         let freed = |g, gib: u64| crate::backend::WakeRelease {
             checkpoint_generation: g,
@@ -2708,9 +2696,7 @@ pub(crate) mod tests {
             })
         };
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
-            largest(
-                recent_wakes(&c, "fleet", "a", 10 * GIB, since, releases, &[archived.id]).unwrap(),
-            )
+            largest(recent_wakes(&c, "fleet", "a", 10 * GIB, since, releases).unwrap())
         };
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
@@ -2739,7 +2725,7 @@ pub(crate) mod tests {
         assert_eq!(room(&[]), res(8, 32, 42));
         assert_eq!(room(&[(big.id, freed(8, 32))]), res(8, 32, 42));
         assert_eq!(
-            recent_wakes(&c, "fleet", "empty", 10 * GIB, since, &[], &[]).unwrap(),
+            recent_wakes(&c, "fleet", "empty", 10 * GIB, since, &[]).unwrap(),
             []
         );
     }

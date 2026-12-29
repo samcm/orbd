@@ -71,7 +71,6 @@ impl Host {
             discard: true,
             limits_disk: true,
             held: Default::default(),
-            restores: Default::default(),
             save_rate: Default::default(),
         };
         Self { dir, rt }

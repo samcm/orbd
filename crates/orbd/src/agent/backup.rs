@@ -210,15 +210,7 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
         },
         _ => return Err(Cancelled.into()),
     };
-    let archiving = {
-        let a = sh.archiving.lock().unwrap_or_else(|e| e.into_inner());
-        a.contains_key(&id)
-    };
     let rt = executor::runtime_for(sh, &o.orb).context("no such runtime here")?;
-    ensure!(
-        !archiving && rt.archived(id).is_none(),
-        "the orb's disk is being archived, or was"
-    );
     // A stopped orb boots from its disk as it is; one asleep would not.
     let synced = match &checkpoint {
         None => true,

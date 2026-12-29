@@ -163,9 +163,6 @@ pub struct AgentSection {
     /// wake within it resumes in place and writes nothing (`ORBD_SLEEP_HOLD_MINUTES`;
     /// None: written at once).
     pub sleep_hold: Option<std::time::Duration>,
-    /// The disk of an orb stopped (without a checkpoint) and unused this long is
-    /// compressed until its next wake (`ORBD_ARCHIVE_AFTER_HOURS`; None: never).
-    pub archive_after: Option<std::time::Duration>,
     /// What one VM orb may take of its host.
     pub orb_limits: OrbLimits,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
@@ -645,7 +642,6 @@ impl AgentSection {
             pool: crate::model::PoolId::default(),
             checkpoint_max_age: None,
             sleep_hold: Self::sleep_hold_minutes(None),
-            archive_after: Self::archive_after_hours(None),
             orb_limits: OrbLimits::default(),
             store: StoreUse::default(),
             foreign_memory: ForeignMemory::default(),
@@ -672,13 +668,6 @@ impl AgentSection {
             .filter(|&m| m > 0)
             .map(|m| std::time::Duration::from_secs(m.saturating_mul(60)))
     }
-
-    /// `ORBD_ARCHIVE_AFTER_HOURS`: unset is [`DEFAULT_ARCHIVE_AFTER_HOURS`], 0 off.
-    pub fn archive_after_hours(hours: Option<u64>) -> Option<std::time::Duration> {
-        Some(hours.unwrap_or(DEFAULT_ARCHIVE_AFTER_HOURS))
-            .filter(|&h| h > 0)
-            .map(|h| std::time::Duration::from_secs(h.saturating_mul(3600)))
-    }
 }
 
 /// Whether this agent's orbs use the store: `Off` keeps all of them on it, as without a store.
@@ -704,10 +693,6 @@ pub enum ForeignMemory {
 /// wakes come within minutes of the sleep; one within this writes nothing. Until it is
 /// over the orb is on this host alone.
 pub const DEFAULT_SLEEP_HOLD_MINUTES: u64 = 5;
-
-/// How long an orb stays stopped and unused before its disk is archived, by default.
-/// Orbs stopped this long rarely come back, and one that does pays a restore.
-pub const DEFAULT_ARCHIVE_AFTER_HOURS: u64 = 24;
 
 /// Per-field overrides of the detected capacity.
 #[derive(Clone, Copy, Debug, Default)]
@@ -841,10 +826,6 @@ pub struct FirecrackerRuntimeConfig {
     /// The jail Firecracker runs in (from `agent.vmm_jail*`); None runs it unjailed.
     #[serde(skip)]
     pub jail: Option<VmmJail>,
-    /// Free disk the agent keeps (its disk reserve): archives and restores of orbs'
-    /// disks never take the filesystem below it.
-    #[serde(skip)]
-    pub disk_reserve: u64,
     /// What each orb may take of the host (from `agent.orb_limits`).
     #[serde(skip)]
     pub limits: OrbLimits,
@@ -860,7 +841,6 @@ impl Default for FirecrackerRuntimeConfig {
             guest_network: GuestNetwork::default(),
             egress: Egress::default(),
             jail: None,
-            disk_reserve: 0,
             limits: OrbLimits::default(),
         }
     }
@@ -999,17 +979,6 @@ mod tests {
         assert!(e.contains("ORBD_ORB_DISK_MIB_S"), "{e}");
         let e = OrbLimits::new(None, Some(10_000), None).unwrap_err();
         assert!(e.contains("ORBD_ORB_NETWORK_MIB_S"), "{e}");
-    }
-
-    #[test]
-    fn archives_default_on_and_zero_turns_them_off() {
-        let s = AgentSection::new("/s".into());
-        assert_eq!(s.archive_after, Some(Duration::from_secs(24 * 3600)));
-        assert_eq!(AgentSection::archive_after_hours(Some(0)), None);
-        assert_eq!(
-            AgentSection::archive_after_hours(Some(72)),
-            Some(Duration::from_secs(72 * 3600))
-        );
     }
 
     #[test]

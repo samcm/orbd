@@ -1658,11 +1658,7 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
             None => format!("{agent_id} does not run {} orbs", runtime.as_str()),
         });
     }
-    let id = orb.id.to_string();
-    let used = slot.heartbeat.as_ref().map(|(hb, _)| &hb.orb_disk);
-    let used = used.and_then(|u| u.iter().find(|u| u.orb_id == id));
-    used.is_some_and(|u| u.archived)
-        .then(|| "its disk was archived; it is backed up after its next use".into())
+    None
 }
 
 /// `memory`: the task of the orb's memory, and what is known of it.
