@@ -91,9 +91,9 @@ pub struct CoordinatorConfig {
     #[serde(default = "default_running_orb_disk_headroom_gib")]
     pub running_orb_disk_headroom_gib: u64,
     /// Each always-on agent keeps room to wake this many of the orbs that lately went to
-    /// sleep or stopped on it, the largest ones: a new orb that would take it goes to an
-    /// overflow agent or a spill target, else is refused. 0 (the default): new orbs only
-    /// prefer agents that keep room for the largest one.
+    /// sleep or stopped on it, the largest that can run there at once: a new orb that
+    /// would take it goes to an overflow agent or a spill target, else is refused. 0 (the
+    /// default): new orbs only prefer agents that keep room for the largest one.
     #[serde(default)]
     pub wake_room_orbs: u32,
     /// Orbs asleep longer than this many days are deleted (0 never deletes). Amp sends

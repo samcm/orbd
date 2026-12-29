@@ -30,7 +30,6 @@ use super::{
     PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
-use crate::coordinator::core::Policy;
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
 use crate::coordinator::removal::Abilities;
@@ -72,8 +71,6 @@ struct Inner {
     agent_urls: Vec<String>,
     ca: Ca,
     db: Db,
-    /// How the core places orbs, to say what room agents keep.
-    policy: Policy,
     state: Mutex<State>,
     control_tx: mpsc::UnboundedSender<BackendEvent>,
     log_tx: mpsc::Sender<BackendEvent>,
@@ -182,7 +179,6 @@ impl FleetBackend {
             agent_urls: config.agent_urls(),
             ca,
             db,
-            policy: Policy::of(config),
             state: Mutex::new(state),
             control_tx,
             log_tx,

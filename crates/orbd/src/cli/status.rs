@@ -47,29 +47,9 @@ pub struct AgentJson {
     pub heard: bool,
     /// It has seen a start of the coordinator that the database does not know.
     pub missing_start: bool,
-    /// The room it keeps from new orbs to wake orbs asleep on it (null: none is kept from
-    /// them, as without `wake_room_orbs` and on overflow agents).
-    pub wake_room: Option<WakeRoomJson>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct WakeRoomJson {
-    pub vcpus: u32,
-    pub memory_bytes: u64,
-    pub disk_bytes: u64,
 }
 
 impl AgentJson {
-    /// The vCPUs and unbooked memory left for new orbs, where room is kept from them.
-    fn left_for_new_orbs(&self) -> Option<(u32, u64)> {
-        let kept = self.wake_room?;
-        let vcpus = self.vcpus.saturating_sub(self.vcpus_booked);
-        Some((
-            vcpus.saturating_sub(kept.vcpus),
-            self.memory_unbooked_bytes.saturating_sub(kept.memory_bytes),
-        ))
-    }
-
     fn from_pb(a: &pb::AgentInfo) -> Self {
         let cap = a.capacity.unwrap_or_default();
         let held = a.reserved.unwrap_or_default();
@@ -113,11 +93,6 @@ impl AgentJson {
             refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
             heard: a.heard,
             missing_start: a.missing_start,
-            wake_room: a.wake_room.map(|r| WakeRoomJson {
-                vcpus: r.vcpus,
-                memory_bytes: r.memory_bytes,
-                disk_bytes: r.disk_bytes,
-            }),
         }
     }
 }
@@ -190,18 +165,9 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
             ),
             _ => String::new(),
         };
-        let kept = match (a.wake_room, a.left_for_new_orbs()) {
-            (Some(kept), Some((vcpus, memory))) => format!(
-                "\t{} memory and {} vCPUs kept for wakes, {} and {vcpus} left for new orbs",
-                gib(kept.memory_bytes),
-                kept.vcpus,
-                gib(memory)
-            ),
-            _ => String::new(),
-        };
         out.push_str(&format!(
             "{}\t{state}\t{} orbs ({} running)\tvCPUs {}/{}\tmemory {}/{}{host_mem}\t{disk}\t\
-             certificate expires in {days}d{kept}\n",
+             certificate expires in {days}d\n",
             a.agent_id,
             a.orbs,
             a.running_orbs,
@@ -237,7 +203,7 @@ Problem kinds (stable; `kind` in --json), worst first:
                       not connected since. A backup from the coordinator's last run is not
                       noticed: after putting any back, connect all agents first
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
-  agent_keeps_room    an agent takes no new orbs: what it has left is kept to wake asleep ones
+  agent_keeps_room    an agent takes no new orbs, to keep room to wake asleep ones
                       (only with wake_room_orbs)
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
@@ -566,31 +532,6 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )),
             );
         }
-        let unbooked = (
-            a.vcpus.saturating_sub(a.vcpus_booked),
-            a.memory_unbooked_bytes,
-        );
-        if let Some((vcpus, memory)) = a.left_for_new_orbs()
-            && (vcpus == 0 || memory == 0)
-            && unbooked.0 > 0
-            && unbooked.1 > 0
-        {
-            out.push(
-                Problem::new(
-                    Severity::Info,
-                    "agent_keeps_room",
-                    format!(
-                        "{id}: takes no new orbs now: the {} of memory and {} vCPUs it has left are kept to wake orbs asleep there",
-                        gib(unbooked.1),
-                        unbooked.0
-                    ),
-                )
-                .agent(id)
-                .hint(format!(
-                    "pause or delete running orbs there (`orbd orb list --agent {id} --state running`), or lower `wake_room_orbs`"
-                )),
-            );
-        }
         let disk: Vec<&OrbJson> = on
             .iter()
             .copied()
@@ -834,6 +775,14 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
     c
 }
 
+/// What an agent keeps from new orbs to wake its sleeping ones.
+#[derive(Serialize)]
+struct KeptJson {
+    vcpus: u32,
+    memory_bytes: u64,
+    disk_bytes: u64,
+}
+
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
@@ -858,9 +807,43 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .hint("checked again every 15 minutes; see `amp_api_token_file`".into()),
         );
     }
+    for w in listed
+        .wake_rooms
+        .iter()
+        .filter(|w| !w.takes_no_new_orbs.is_empty())
+    {
+        let id = &w.agent_id;
+        problems.push(
+            Problem::new(
+                Severity::Info,
+                "agent_keeps_room",
+                format!(
+                    "{id}: takes no new orbs, to keep room to wake orbs asleep there ({})",
+                    w.takes_no_new_orbs
+                ),
+            )
+            .agent(id)
+            .hint(format!(
+                "delete orbs there that are not needed, or move asleep ones to another agent (`orbd orb list --agent {id} --state asleep`, `orbd orb move <id> --to <agent>`), or lower `wake_room_orbs`; a running orb that is paused may have its room kept in turn"
+            )),
+        );
+    }
     problems.extend(restored_at.map(|at| restored(&agents, at, now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
+    let kept: BTreeMap<&str, KeptJson> = listed
+        .wake_rooms
+        .iter()
+        .filter_map(|w| {
+            let r = w.kept?;
+            let kept = KeptJson {
+                vcpus: r.vcpus,
+                memory_bytes: r.memory_bytes,
+                disk_bytes: r.disk_bytes,
+            };
+            Some((w.agent_id.as_str(), kept))
+        })
+        .collect();
     if json {
         #[derive(Serialize)]
         struct Out<'a> {
@@ -869,6 +852,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             healthy: bool,
             thresholds_secs: Thresholds,
             agents: &'a [AgentJson],
+            /// Per agent that keeps room from new orbs (`wake_room_orbs`).
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            kept_for_wakes: BTreeMap<&'a str, KeptJson>,
             orb_counts: OrbCounts,
             problems: &'a [Problem],
         }
@@ -877,6 +863,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             healthy,
             thresholds_secs: t,
             agents: &agents,
+            kept_for_wakes: kept,
             orb_counts: counts(&orbs),
             problems: &problems,
         });
@@ -884,7 +871,6 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
     }
 
     let mut out = String::new();
-    let keeps = agents.iter().any(|a| a.wake_room.is_some());
     let rows: Vec<Vec<String>> = agents
         .iter()
         .filter(|a| a.state != "removed")
@@ -905,16 +891,11 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 opt(a.disk_usable_bytes),
                 opt(a.disk_allocated_bytes),
             ];
-            if keeps {
-                let size = |vcpus: u32, memory| format!("{}, {vcpus} vCPUs", gib_short(memory));
-                row.push(
-                    a.wake_room
-                        .map_or("-".into(), |r| size(r.vcpus, r.memory_bytes)),
-                );
-                row.push(
-                    a.left_for_new_orbs()
-                        .map_or("-".into(), |(vcpus, memory)| size(vcpus, memory)),
-                );
+            if !kept.is_empty() {
+                row.push(kept.get(a.agent_id.as_str()).map_or("-".into(), |k| {
+                    let (memory, disk) = (gib_short(k.memory_bytes), gib_short(k.disk_bytes));
+                    format!("{memory}, {} vCPUs, {disk} disk", k.vcpus)
+                }));
             }
             row
         })
@@ -930,8 +911,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         "DISK USABLE",
         "ORBD ON DISK",
     ];
-    if keeps {
-        header.extend(["KEPT FOR WAKES", "LEFT FOR NEW ORBS"]);
+    if !kept.is_empty() {
+        header.push("KEPT FOR WAKES");
     }
     out.push_str(&table(&header, &rows));
     let c = counts(&orbs);
@@ -1047,7 +1028,6 @@ mod tests {
             refused_epoch: None,
             heard: state == "connected",
             missing_start: false,
-            wake_room: None,
         }
     }
 

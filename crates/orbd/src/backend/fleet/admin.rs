@@ -2,14 +2,12 @@
 
 use super::Inner;
 use super::registry::{self, Removal};
-use crate::coordinator::core::wake_room;
 use crate::coordinator::epoch;
 use crate::coordinator::store::{self, PoolUse};
-use crate::model::{AgentId, Resources, unix_ms_now};
+use crate::model::{AgentId, unix_ms_now};
 use crate::pki::{self, JoinToken};
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::admin_server::Admin;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::{Request, Response, Status};
@@ -21,33 +19,6 @@ pub struct AdminService(pub(super) Arc<Inner>);
 impl AdminService {
     pub fn into_server(self) -> pb::admin_server::AdminServer<Self> {
         pb::admin_server::AdminServer::new(self)
-    }
-
-    /// The room each agent keeps from new orbs to wake orbs asleep on it; without the
-    /// agents that keep none from them.
-    async fn wake_room(&self) -> anyhow::Result<HashMap<AgentId, Resources>> {
-        let policy = self.0.policy;
-        let agents: Vec<(AgentId, Resources)> = {
-            let st = self.0.lock();
-            let hellos = st.agents.iter().filter(|(_, s)| !s.removed);
-            hellos
-                .filter_map(|(id, s)| Some((id, s.hello.as_ref()?)))
-                .filter(|(_, h)| policy.keeps_wake_room(h.overflow))
-                .filter_map(|(id, h)| Some((id.clone(), h.capacity?.into())))
-                .collect()
-        };
-        let backend = super::FleetBackend {
-            inner: self.0.clone(),
-        };
-        let mut out = HashMap::new();
-        for (id, capacity) in agents {
-            let at = self.0.location(&id);
-            let pool = id.to_string();
-            let room =
-                wake_room(&self.0.db, &backend, &policy, &at, &pool, capacity, false).await?;
-            out.insert(id, room);
-        }
-        Ok(out)
     }
 }
 
@@ -96,7 +67,7 @@ impl Admin for AdminService {
         _: Request<pb::ListAgentsRequest>,
     ) -> Result<Response<pb::ListAgentsResponse>, Status> {
         let backend = self.0.id.to_string();
-        let pools: HashMap<String, PoolUse> = self
+        let pools: std::collections::HashMap<String, PoolUse> = self
             .0
             .db
             .call(move |c| store::pools(c, &backend))
@@ -104,7 +75,6 @@ impl Admin for AdminService {
             .map_err(internal)?
             .into_iter()
             .collect();
-        let wake_room = self.wake_room().await.map_err(internal)?;
         let st = self.0.lock();
         let agents = st
             .agents
@@ -140,7 +110,6 @@ impl Admin for AdminService {
                     refused_epoch: s.refused.unwrap_or_default(),
                     heard: s.heard(),
                     missing_start: s.missing_start,
-                    wake_room: wake_room.get(id).map(|r| (*r).into()),
                 }
             })
             .collect();

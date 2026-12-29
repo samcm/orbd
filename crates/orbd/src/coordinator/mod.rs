@@ -11,7 +11,7 @@
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
-pub(crate) mod core;
+mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;
 mod logs;
@@ -26,7 +26,7 @@ mod wake;
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;
-use crate::model::{BackendId, Offering, OfferingId};
+use crate::model::{BackendId, GIB, Offering, OfferingId};
 use crate::secrets::SecretKey;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
@@ -168,7 +168,13 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     }
 
     let offerings_arc = Arc::new(offerings.clone());
-    let policy = core::Policy::of(&config);
+    let policy = core::Policy {
+        wake_room_orbs: config.wake_room_orbs,
+        running_orb_disk_headroom: config.running_orb_disk_headroom_gib.saturating_mul(GIB),
+        idle_orb_ttl: (config.idle_orb_ttl_days > 0).then(|| {
+            std::time::Duration::from_secs(config.idle_orb_ttl_days.saturating_mul(86_400))
+        }),
+    };
     tracing::info!(
         running_orb_disk_headroom_gib = config.running_orb_disk_headroom_gib,
         idle_orb_ttl_days = config.idle_orb_ttl_days,
@@ -218,6 +224,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         db: db_for_admin,
         backends: backends_for_admin,
         policy,
+        offerings: offerings_arc.clone(),
         threads,
         moves,
     });
