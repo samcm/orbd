@@ -379,7 +379,7 @@ fn the_old_copy_of_a_removed_target_is_the_only_one() {
     let job = move_bg(&c, B);
     wait_phase(&c, "committed");
     c.kill_agent(A);
-    assert_ok(&job.join().unwrap(), "move");
+    finish(&c, job, "move");
     c.wait_connected(1);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
     c.kill_agent(B);
