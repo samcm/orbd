@@ -472,15 +472,22 @@ impl Core {
             true => self.db.call(get).await?,
             false => None,
         };
-        let Some(orb) = orb.filter(|o| o.location.stored().is_some()) else {
+        let v = orb.as_ref().and_then(|o| o.location.stored().cloned());
+        let Some((orb, v)) = orb.zip(v) else {
             return Ok(None);
         };
         let trip = self.pulls.trips.get(&orb.id).map(|t| name(&t.at));
         let problem = self.backups.as_ref().and_then(|b| b.problem());
         Ok(match (problem, trip) {
-            (Some(why), _) => Some(format!(
-                "the orb is in the store, which cannot be used now: {why}"
-            )),
+            (Some(why), _) => {
+                let mut m = format!("the orb is in the store, which cannot be used now: {why}");
+                for at in self.copies_of(&orb, &v).await? {
+                    if !self.orb_host(&at, &orb).connected {
+                        m += &format!("; {}, which has a copy, is not connected", name(&at));
+                    }
+                }
+                Some(m)
+            }
             (None, Some(at)) => Some(format!("{at} still fetches the orb from the store")),
             (None, None) => None,
         })

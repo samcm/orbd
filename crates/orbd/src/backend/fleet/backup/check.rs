@@ -7,7 +7,7 @@
 //!
 //! What a check, a restore or a new backup finds missing or damaged is remembered: the
 //! backups that need it are not current any more, so the orb is backed up again, and nothing
-//! is built on it.
+//! is built on it. A later check that finds nothing takes that back.
 
 use super::super::Inner;
 use super::{Backups, object, objects};
@@ -17,7 +17,7 @@ use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use orbd_store::{crypto, manifest::Ref};
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tonic::Status;
@@ -91,7 +91,7 @@ impl Backups {
         db.call(move |c| {
             let (tx, now) = (c.transaction()?, unix_ms_now() as i64);
             for n in bad {
-                let sql = "INSERT OR IGNORE INTO bad_objects(name, found_ms) VALUES (?1, ?2)";
+                let sql = "INSERT OR REPLACE INTO bad_objects(name, found_ms) VALUES (?1, ?2)";
                 tx.execute(sql, params![n, now])?;
             }
             for r in hit {
@@ -101,6 +101,57 @@ impl Backups {
             Ok(tx.commit()?)
         })
         .await?;
+        Ok(())
+    }
+
+    /// All of `r`, a backup of `orb`, was read and is whole: it had no damage, or has none any
+    /// more. `marks` are those from before that, with when they were made: later ones stay.
+    async fn unmark(
+        &self,
+        db: &Db,
+        orb: OrbId,
+        r: &super::Record,
+        marks: HashMap<String, i64>,
+    ) -> Result<()> {
+        let whole = r.objects().filter_map(|(n, _)| marks.get_key_value(&n));
+        let whole: Vec<_> = whole.map(|(n, at)| (n.clone(), *at)).collect();
+        let marked = db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                for (n, at) in whole {
+                    let sql = "DELETE FROM bad_objects WHERE name = ?1 AND found_ms = ?2";
+                    tx.execute(sql, params![n, at])?;
+                }
+                let sql = "SELECT name, sealed FROM backups
+                           WHERE orb_id = ?1 AND damaged_ms IS NOT NULL";
+                let rows = tx
+                    .prepare(sql)?
+                    .query_map([orb.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, Vec<u8>)>>>()?;
+                tx.commit()?;
+                Ok(rows)
+            })
+            .await?;
+        for (record, sealed) in marked {
+            let needs: Vec<String> = self
+                .open_record(&record, &sealed)?
+                .objects()
+                .map(|(n, _)| n)
+                .collect();
+            db.call(move |c| {
+                let mut bad = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
+                for n in needs {
+                    if bad.exists([n])? {
+                        return Ok(());
+                    }
+                }
+                let sql = "UPDATE backups SET damaged_ms = NULL WHERE name = ?1";
+                c.execute(sql, [&record])?;
+                tracing::info!(%orb, record, "what was damaged in the store is whole");
+                Ok(())
+            })
+            .await?;
+        }
         Ok(())
     }
 
@@ -189,6 +240,12 @@ impl Inner {
             return Err(Status::not_found("the orb has no backup"));
         };
         let r = b.open_record(&row.name, &sealed).map_err(failed)?;
+        let marks = self.db.call(|c| {
+            let mut st = c.prepare("SELECT name, found_ms FROM bad_objects")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        });
+        let marks = marks.await.map_err(failed)?;
         let mut damaged = b.lacks(&self.db, &row.name, &r).await.map_err(failed)?;
         let key = b.memory_key(&self.db, &row.name).await.map_err(failed)?;
         let memory = r.memory.as_ref().zip(key);
@@ -240,6 +297,7 @@ impl Inner {
             return Err(Status::unavailable(format!("{agent}: {}", report.error)));
         }
         if damaged.is_empty() {
+            b.unmark(&self.db, orb, &r, marks).await.map_err(failed)?;
             let (name, now) = (row.name, unix_ms_now() as i64);
             self.db
                 .call(move |c| {
