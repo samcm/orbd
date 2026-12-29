@@ -632,8 +632,9 @@ and before you remove an agent: each says what it has as it connects.
   some of them cannot be asked, or the one it went to is not known in this database: if one of
   them has the orb, it may still run there.
 - With [a store](#backups) that has a newer word of where an orb is than the database, the orb gets
-  no commands either, and `orbd status` names both hosts. Before the coordinator has read the
-  store it cannot know that.
+  no commands either, and `orbd status` names both hosts. At its start the coordinator holds all
+  jobs until it has read the store, but for 10 seconds at most. If the store is away for longer,
+  orbs start without its word, so an old database can start an old copy; the log warns of it.
 - `orbd status` says that the coordinator's database is from a backup, if agents know of a later
   start of the coordinator, until all of them have connected. It blocks nothing but
   `orbd agent remove`. A backup from the coordinator's last run has every start, so it is not

@@ -1617,6 +1617,52 @@ fn an_old_database_and_an_orb_that_was_brought_back() {
     an_older_database(&store, &mut c, &kept, "was deleted");
 }
 
+/// The database is from before agent-a was removed and its orb restored on agent-b, agent-a is
+/// back, the store does not answer, and a job for the orb is there at once.
+fn an_old_database_and_a_job_at_once(during: impl FnOnce(&Store)) -> (Cluster, Job) {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    let kept = keep_db(&mut c, 2);
+    store_open(&c);
+    lose(&mut c, A);
+    assert_ok(&restore(&c, &[]), "restore");
+    c.kill_coordinator();
+    c.kill_agent(B);
+    put_db_back(&c, &kept);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    let job = std::thread::scope(|t| {
+        let job = t.spawn(|| c.dispatch("spawn", "amp-1", &[]));
+        c.wait_connected(1);
+        during(&store);
+        job.join().unwrap()
+    });
+    (c, job)
+}
+
+/// It waits for the store, which is back soon.
+#[test]
+fn a_job_at_the_start_waits_for_the_store() {
+    let (c, job) = an_old_database_and_a_job_at_once(|store| {
+        store.fake.as_ref().unwrap().with(|s| s.fail = None);
+    });
+    refused(&job, "the backup store says that the orb is on agent-b");
+    assert!(!runs(&c, A, c.orb_id("amp-1")));
+}
+
+/// It does not wait long for a store that is away: here for the old copy, but nobody can know.
+#[test]
+fn a_job_at_the_start_does_not_wait_long() {
+    let (c, job) = an_old_database_and_a_job_at_once(|_| {});
+    assert_ok(&job, "spawn");
+    assert!(runs(&c, A, c.orb_id("amp-1")));
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    assert!(log.contains("jobs go on without it"), "{log}");
+}
+
 /// Its agent says so too: the thread starts over.
 #[test]
 fn an_old_database_and_a_deleted_orb() {

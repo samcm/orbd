@@ -160,6 +160,9 @@ pub struct Core {
     /// The hosts that are being asked for that list, now or again after a failure.
     listing: HashMap<Location, tokio::task::AbortHandle>,
     pub(super) backups: Option<crate::backend::fleet::backup::Handle>,
+    /// At the start no queued job begins before the backup store has been read or this has come:
+    /// the database may be an old one, and the store say that the orb is elsewhere by now.
+    pub(super) hold_jobs: Option<Instant>,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
     /// The unknown orbs, likewise.
@@ -196,6 +199,9 @@ pub(super) enum Step {
 }
 
 type Refusal = CommandFailure;
+
+/// How long jobs wait at the start for the backup store: little of the 4 minutes they have.
+pub(super) const HOLD_JOBS: Duration = Duration::from_secs(10);
 
 /// A host that did not list its orbs is asked again after this long, doubling up to
 /// [`LIST_RETRY_MAX`].
@@ -270,6 +276,7 @@ impl Core {
             listed: HashSet::new(),
             listing: HashMap::new(),
             backups: None,
+            hold_jobs: None,
             move_views: Default::default(),
             unknown_views: Default::default(),
             db,
@@ -315,15 +322,43 @@ impl Core {
     pub async fn run(mut self, mut rx: mpsc::Receiver<Msg>, shutdown: CancellationToken) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut held = tokio::time::interval(Duration::from_millis(100));
+        held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = held.tick(), if self.hold_jobs.is_some() => self.release_jobs().await,
                 m = rx.recv() => match m {
                     Some(m) => self.handle(m).await,
                     None => break,
                 },
                 _ = tick.tick() => self.tick().await,
             }
+        }
+    }
+
+    /// Begins the jobs that were held, once the store has been read or they waited long enough.
+    async fn release_jobs(&mut self) {
+        let read = self.backups.as_ref().is_none_or(|b| b.is_ready());
+        if !read && self.hold_jobs.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        self.hold_jobs = None;
+        if !read {
+            tracing::warn!(
+                "the backup store could not be read in {} s: jobs go on without it. If this \
+                 database is an old one, an old copy of an orb may start",
+                HOLD_JOBS.as_secs()
+            );
+        }
+        match self.db.call(|c| store::queue_keys(c)).await {
+            Ok(keys) => {
+                for (ep, orb) in keys {
+                    self.evaluate(&ep, &orb).await;
+                }
+            }
+            // The next tick begins them.
+            Err(e) => tracing::error!(error = %format!("{e:#}"), "reading the queue failed"),
         }
     }
 
@@ -718,6 +753,9 @@ impl Core {
                 self.announce_accepted(inv, op, cmd.generation, true, 0);
                 return Ok(true);
             }
+            return Ok(false);
+        }
+        if self.hold_jobs.is_some() {
             return Ok(false);
         }
         let step = match self.job_while_moving(&head).await? {
