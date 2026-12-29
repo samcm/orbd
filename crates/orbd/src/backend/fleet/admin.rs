@@ -217,7 +217,10 @@ impl Admin for AdminService {
             ))),
             Removal::Refused(t) => {
                 let first = match t.held.is_empty() {
-                    true => "Connect it first (all agents, if the database is from a backup)",
+                    true => {
+                        "Connect it first (all agents, if the database is from a backup), and try again a \
+                             moment later"
+                    }
                     false => "Move or delete them first",
                 };
                 Err(Status::failed_precondition(format!(

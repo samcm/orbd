@@ -146,19 +146,36 @@ fn hook_timeout_is_configurable() {
     assert_eq!(hooks(&log), "", "the command was killed before it finished");
 }
 
-/// A closed agent takes no new orb however often it is woken: refused once the wait is over, and
-/// `orbd status` says why.
+/// No wake command helps a new orb while every agent is connected and closed: it is refused at
+/// once. With one away it is tried, and `orbd status` says why it was in vain.
 #[test]
-fn a_closed_agent_is_woken_in_vain() {
-    let mut c = Cluster::new(&["agent-a"], 2);
+fn a_new_orb_wakes_no_agent_if_all_are_there_and_closed() {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
     let log = with_wake(&c, "  timeout_secs: 2\n", false);
-    c.start_all();
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
+    assert_ok(&c.dispatch("pause", "amp-old", &[]), "pause");
     assert_ok(&c.admin(&["agent", "close", "agent-a"]), "close");
+    let ask = ". Ask the operator of these agents (`orbd status` says what to do)";
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_eq!((j.code, hooks(&log).as_str()), (75, ""), "{}", j.stderr);
+    for part in ["agent-a is closed since", ask] {
+        assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
+    }
+    assert!(!j.stderr.contains("wake command"), "{}", j.stderr);
+    // One that is there wakes as ever.
+    assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
+
+    c.start_agent("agent-b", "");
+    c.wait_connected(2);
+    assert_ok(&c.admin(&["agent", "close", "agent-b"]), "close");
+    c.terminate_agent("agent-b", Duration::from_secs(30));
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_eq!((j.code, hooks(&log).as_str()), (75, "wake\n"));
-    let end = "no agent connected within 2s of the wake command. Ask the operator of these agents \
-               (`orbd status` says what to do)";
-    for part in ["agent-a is closed since", end] {
+    let end = format!("no agent connected within 2s of the wake command{ask}");
+    for part in ["agent-a is closed since", &end] {
         assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
     }
     assert_eq!(c.admin(&["status", "--check"]).code, 6);

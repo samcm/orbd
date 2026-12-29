@@ -835,8 +835,9 @@ With `wake_room_orbs`, the agents that orbs were moved to keep room to wake thos
 take no new orbs for it (`agent_keeps_room`) until the host is back. The closed one keeps none:
 only its own orbs use its room.
 
-With `wake:`, a new orb that only closed agents could take still runs the wake command, and is
-refused only after `timeout_secs`. `sleep_command` still runs for a closed idle host.
+With `wake:`, a new orb is refused at once while every agent is connected and closed. If another
+one is away, the wake command runs, and the orb is refused only after `timeout_secs`; so it is if a
+closed one is away. `sleep_command` still runs for a closed idle host.
 
 `orbd status` shows closed agents (metric: `orbd_fleet_closed_agents`). A coordinator database
 restored from before the close has the agent open again: close it once more.

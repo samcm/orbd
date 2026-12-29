@@ -472,7 +472,15 @@ impl Inner {
             reply,
         });
         match tokio::time::timeout(CORE_TIMEOUT, said.recv()).await {
-            Ok(Some(said)) => can.said = said,
+            Ok(Some(said)) => {
+                can.said = said.orbs;
+                // An id that only has a token never had any.
+                let enrolled = self.lock().agents.contains_key(agent);
+                if enrolled && !said.listed && can.unknown.is_none() {
+                    let why = "it has not said yet, since the coordinator started, which it has";
+                    can.unknown = Some(why.into());
+                }
+            }
             _ => can.unknown = Some("the coordinator does not say what is on it".into()),
         }
         can

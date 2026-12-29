@@ -142,7 +142,7 @@ fn an_orb_that_never_started_does_not_start_on_a_closed_agent() {
     c.wait_connected(1);
     assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0, "no room");
     let said = close(&c, A);
-    let clear = "amp-1: never started: nothing of it is there. `orbd orb delete --force amp-1`";
+    let clear = "amp-1: never started: no work of it is there. `orbd orb delete --force amp-1`";
     assert!(said.contains(clear), "{said}");
 
     let j = c.dispatch("spawn", "amp-1", &[]);
@@ -220,6 +220,42 @@ fn an_agent_is_not_said_to_be_empty_too_early() {
     let j = c.admin(&["agent", "open", A]);
     assert_ok(&j, "open");
     assert!(j.stdout.contains("not connected"), "{}", j.stdout);
+}
+
+/// An agent that has connected has not yet said what it has: until its list is in, asked for again
+/// if need be, it is not called empty, nor removed unless forced. Here the database is older than
+/// the orb.
+#[test]
+fn an_agent_that_has_not_listed_its_orbs_is_not_called_empty() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_coordinator();
+    let forget = "PRAGMA foreign_keys = OFF; DELETE FROM commands; DELETE FROM orbs;
+                  DELETE FROM reservations;";
+    sql(&c, "coordinator", forget);
+    c.start_coordinator("coordinator::list_orbs=3*return->off");
+    c.wait_connected(1);
+    let said = close(&c, A);
+    let unknown = "it has not said yet, since the coordinator started, which it has";
+    assert!(said.contains(unknown), "{said}");
+    assert!(!said.contains("nothing is on it"), "{said}");
+    let j = c.admin(&["agent", "remove", A]);
+    assert!(j.code != 0 && j.stderr.contains(unknown), "{}", j.stderr);
+    assert!(
+        j.stderr.contains("try again a moment later"),
+        "{}",
+        j.stderr
+    );
+
+    let has = "it has this orb, which is not known in this database";
+    wait_until(Duration::from_secs(60), "the list", || {
+        close(&c, A).contains(has)
+    });
+    assert!(!close(&c, A).contains(unknown));
+    let j = c.admin(&["agent", "remove", A]);
+    assert!(j.code != 0 && j.stderr.contains(has), "{}", j.stderr);
 }
 
 /// It cannot be opened any more, so nobody is told to.

@@ -210,7 +210,7 @@ pub enum BackendEvent {
     /// said, each with its name (see `coordinator::removal`)?
     Removing {
         location: Location,
-        reply: tokio::sync::mpsc::UnboundedSender<Vec<(String, String)>>,
+        reply: tokio::sync::mpsc::UnboundedSender<OrbsSaid>,
     },
     /// A host's answer to a [`MoveOrder`](crate::model::MoveOrder), or what it still
     /// holds of a move as it connects.
@@ -266,6 +266,15 @@ impl std::fmt::Display for Closed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "closed since {}", crate::cli::utc(self.since_ms))
     }
+}
+
+/// The answer to [`BackendEvent::Removing`].
+#[derive(Debug)]
+pub struct OrbsSaid {
+    /// Name of each orb, and what is said of it.
+    pub orbs: Vec<(String, String)>,
+    /// The host has listed all it has since this process started: there are no others.
+    pub listed: bool,
 }
 
 /// A host as a party to a move of an orb (see `coordinator::moves`).
