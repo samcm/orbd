@@ -576,16 +576,7 @@ pub async fn run(
         i.allow = allow.clone();
         i.sandbox = config.agent.image_sandbox;
     }
-    if let Some(d) = config.runtime.docker.as_mut() {
-        d.prewarm_images.retain(|r| match allow.check(r) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(image_ref = %r, "not prewarming: {e}");
-                false
-            }
-        });
-    }
-    let capacity = detect::capacity(&config).await?;
+    let capacity = detect::capacity(&config)?;
     let disk_reserve = match config.agent.capacity.disk_reserve_gib {
         Some(g) => g.saturating_mul(GIB),
         None => crate::model::disk_reserve(disk_stats(&config).1),
@@ -615,12 +606,6 @@ pub async fn run(
                 fake,
             )),
         );
-    }
-    if let Some(docker) = &config.runtime.docker {
-        let rt = crate::runtime::docker::DockerRuntime::connect(docker.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("docker runtime: {e}"))?;
-        runtimes.insert(RuntimeKind::Docker, Arc::new(rt));
     }
     // One image source for every VM runtime (one build lock, one cache).
     let mut image_store = None;

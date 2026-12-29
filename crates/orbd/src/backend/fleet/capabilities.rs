@@ -18,12 +18,6 @@ pub fn ceiling(runtime: RuntimeKind) -> BackendCapabilities {
             },
             Support::Supported,
         ),
-        RuntimeKind::Docker => (
-            SleepCapability::DiskOnly {
-                compute: SleepingCompute::Released,
-            },
-            Support::Unsupported,
-        ),
         RuntimeKind::Qemu => (
             SleepCapability::MemoryPreserving {
                 compute: SleepingCompute::Released,
@@ -41,15 +35,11 @@ pub fn ceiling(runtime: RuntimeKind) -> BackendCapabilities {
     };
     // Orbs in orbd's network namespaces (Linux VMs); agents that cannot (macOS QEMU)
     // say so. The fake runtime enforces nothing; it advertises what its config says.
-    let egress_policy = match runtime {
-        RuntimeKind::Docker => Support::Unsupported,
-        RuntimeKind::Fake | RuntimeKind::Qemu | RuntimeKind::Firecracker => Support::Supported,
-    };
     BackendCapabilities {
         arch: None,
         sleep,
         nested_kvm,
-        egress_policy,
+        egress_policy: Support::Supported,
         project_snapshots: SnapshotCapability::Supported {
             scope: SnapshotScope::RecordedLocation,
         },

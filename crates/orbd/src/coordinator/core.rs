@@ -3504,12 +3504,7 @@ fn no_host_message(
     } else if cands.is_empty()
         && let ExecutionTarget::Fleet { runtime } = &spec.target
     {
-        reasons.push(match runtime {
-            RuntimeKind::Docker => format!(
-                "no agent{within} runs docker orbs (agents run them only with ORBD_VM_ONLY=false)"
-            ),
-            r => format!("no agent{within} runs {} orbs", r.as_str()),
-        });
+        reasons.push(format!("no agent{within} runs {} orbs", runtime.as_str()));
     } else if cands.is_empty() && pool.is_some() {
         reasons.push(format!("Boat is not{within}"));
     }
@@ -4327,11 +4322,6 @@ mod tests {
             no_host_message(&kvm, &[], None, &[]),
             "no available host can run this offering (no agent runs qemu orbs)"
         );
-        let mut docker = spec(false, Arch::Amd64);
-        docker.target = ExecutionTarget::Fleet {
-            runtime: RuntimeKind::Docker,
-        };
-        assert!(no_host_message(&docker, &[], None, &[]).contains("ORBD_VM_ONLY=false"));
     }
 
     /// The current policy of a restricted orb's type goes with its commands: an edited

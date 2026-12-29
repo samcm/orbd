@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 pub enum RuntimeKind {
     /// Test runtime with durable fake state and failpoints.
     Fake,
-    /// Systemd container; routing tests only (pause loses processes).
-    Docker,
     /// QEMU q35 VM with nested KVM and memory-preserving sleep.
     Qemu,
     /// Firecracker microVM; fast wake, no nested KVM.
@@ -22,7 +20,6 @@ impl RuntimeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fake => "fake",
-            Self::Docker => "docker",
             Self::Qemu => "qemu",
             Self::Firecracker => "firecracker",
         }

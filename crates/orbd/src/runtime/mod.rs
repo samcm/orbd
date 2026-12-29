@@ -8,7 +8,6 @@
 //! again after a crash (inspect first, then act). Runtimes never receive shell
 //! commands, host paths or free-form VMM arguments from the coordinator.
 
-pub mod docker;
 mod export;
 pub mod fake;
 pub mod firecracker;
@@ -63,7 +62,7 @@ pub(crate) const EGRESS_REFUSED: &str = "this agent cannot enforce restricted eg
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeCapabilities {
     pub kind: RuntimeKind,
-    /// Exact runtime version (VMM binary version, docker engine version, ...).
+    /// Exact runtime version (the VMM binary's).
     pub version: String,
     pub memory_preserving_sleep: bool,
     pub nested_kvm: bool,
@@ -365,7 +364,7 @@ pub trait Runtime: Send + Sync {
     /// for one that never became one here. Idempotent.
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError>;
 
-    /// Guest control adapter for this runtime (Docker: exec; VMs: vsock).
+    /// Guest control adapter for this runtime (vsock).
     fn guest(&self) -> &dyn GuestControl;
 }
 

@@ -32,7 +32,6 @@ impl From<RuntimeKind> for pb::RuntimeKind {
     fn from(k: RuntimeKind) -> Self {
         match k {
             RuntimeKind::Fake => Self::Fake,
-            RuntimeKind::Docker => Self::Docker,
             RuntimeKind::Qemu => Self::Qemu,
             RuntimeKind::Firecracker => Self::Firecracker,
         }
@@ -42,7 +41,6 @@ impl From<RuntimeKind> for pb::RuntimeKind {
 pub fn runtime_kind(v: i32) -> Result<RuntimeKind, WireError> {
     Ok(match pb::RuntimeKind::try_from(v) {
         Ok(pb::RuntimeKind::Fake) => RuntimeKind::Fake,
-        Ok(pb::RuntimeKind::Docker) => RuntimeKind::Docker,
         Ok(pb::RuntimeKind::Qemu) => RuntimeKind::Qemu,
         Ok(pb::RuntimeKind::Firecracker) => RuntimeKind::Firecracker,
         _ => return err(format!("runtime kind {v}")),
