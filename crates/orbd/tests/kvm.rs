@@ -2093,15 +2093,16 @@ fn orbs_move_between_agents() {
 
     // A message for the orb while its memory is being written: the orb wakes where it is,
     // once Firecracker is done (it cannot stop a write), with its processes.
+    let mark = agent_log(&c).len();
     let bg = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
         .args(["orb", "move", "amp-1", "--to", "agent-b", "--config"])
         .arg(c.root().join("coordinator.yaml"))
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // What `orb show` says of a move is up to a second old: a fast disk is done by then.
     wait_until(Duration::from_secs(20), "the move to begin", || {
-        let shown = c.admin(&["orb", "show", "amp-1", "--json"]).stdout;
-        shown.contains(r#""phase": "fencing""#)
+        since(&agent_log(&c), mark).contains("writing memory checkpoint")
     });
     let t = Instant::now();
     let job = c.dispatch("spawn", "amp-1", &[]);
