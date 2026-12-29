@@ -16,7 +16,7 @@ use crate::model::{
 use crate::model::{OperationId, OrbId, SleepCheckpointRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -620,6 +620,12 @@ pub fn fetches(conn: &Connection) -> rusqlite::Result<Vec<OrbDefinition>> {
     let mut st = conn.prepare("SELECT orb_json FROM fetches")?;
     st.query_map([], |r| from_json(&r.get::<_, String>(0)?))?
         .collect()
+}
+
+/// The orbs whose files here are accounted for.
+pub fn recorded_orbs(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut st = conn.prepare("SELECT orb_id FROM orbs UNION SELECT orb_id FROM fetches")?;
+    st.query_map([], |r| r.get(0))?.collect()
 }
 
 /// They are a copy, all of it; or (None) nothing of them is left.

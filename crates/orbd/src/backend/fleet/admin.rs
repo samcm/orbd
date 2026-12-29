@@ -126,6 +126,13 @@ impl Admin for AdminService {
                         Some(_) => s.no_store(),
                         None => String::new(),
                     },
+                    no_record: s.heartbeat.as_ref().map_or_else(Vec::new, |(hb, _)| {
+                        hb.orb_disk
+                            .iter()
+                            .filter(|o| o.no_record)
+                            .cloned()
+                            .collect()
+                    }),
                 }
             })
             .collect();

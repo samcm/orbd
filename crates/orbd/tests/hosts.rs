@@ -784,6 +784,9 @@ fn of_two_that_have_an_orb_an_operator_chooses() {
         assert_eq!(j.code, 4, "{}", j.stderr);
         let why = format!("{other} has it too");
         assert!(j.stderr.contains(&why), "{}", j.stderr);
+        let j = c.admin(&["orb", "locate", "--all", "--on", on]);
+        assert_eq!(j.code, 4, "{}", j.stderr);
+        assert!(j.stdout.contains(&why), "{}", j.stdout);
     }
     assert!(c.orb_rows().is_empty());
     assert_ok(&locate(&c, A, true), "locate");
@@ -792,6 +795,61 @@ fn of_two_that_have_an_orb_an_operator_chooses() {
     assert!(has_work(&c, A, id));
     let what = wait_problem(&c, "orbs_elsewhere");
     assert!(what.contains("agent-b has orbs"), "{what}");
+}
+
+/// The coordinator lost its database: one command takes over all that an agent has.
+#[test]
+fn all_orbs_of_an_agent_are_taken_over() {
+    let mut c = asleep_on_a("", "");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    let before = c.orb_rows();
+    assert_eq!(before.len(), 2);
+    c.kill_coordinator();
+    let forget = "PRAGMA foreign_keys = OFF; DELETE FROM commands; DELETE FROM reservations;
+                  DELETE FROM orbs;";
+    sql(&c, "coordinator", forget);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    wait_problem(&c, "orbs_unknown");
+    let all = |on: &str| c.admin(&["orb", "locate", "--all", "--on", on]);
+    for a in [A, B] {
+        wait_until(Duration::from_secs(20), "all of the agent's", || {
+            let j = all(a);
+            // At first the coordinator may not know yet whose they are.
+            let early = j.code == 4 && j.stdout.contains("has not said whose orb it is");
+            assert!(j.code == 0 || early, "{}{}", j.stdout, j.stderr);
+            j.stdout
+                .contains("has no orb that the coordinator does not know")
+        });
+    }
+    let sorted = |mut rows: Vec<_>| {
+        rows.sort();
+        rows
+    };
+    assert_eq!(sorted(c.orb_rows()), sorted(before));
+    assert!(!kinds(&c).contains(&"orbs_unknown".to_owned()));
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+}
+
+/// Files of an orb that its agent has no record of are shown, and neither used nor deleted.
+#[test]
+fn files_without_a_record_stay() {
+    let mut c = asleep_on_a("", "");
+    let dir = state_dir(&c, A).join("orbs");
+    let id = OrbId::generate();
+    let left = dir.join(id.to_string()).join("disk.raw");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, WORK).unwrap();
+    c.kill_agent(A);
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    let what = wait_problem(&c, "orb_files_unrecorded");
+    let says = format!("agent-a has files of orbs that it has no record of: {id} (");
+    assert!(what.starts_with(&says) && !what.contains("amp-1"), "{what}");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(std::fs::read(&left).unwrap(), WORK);
 }
 
 /// While the orb's agent is away, or removed, only an operator's order follows the claim. What

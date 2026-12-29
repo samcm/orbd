@@ -55,6 +55,14 @@ pub struct AgentJson {
     pub closed_since_unix_ms: Option<u64>,
     /// Why its orbs do not use the coordinator's store, if there is one: they stay on it.
     pub no_store: Option<String>,
+    /// Orbs (orbd's ids) it has files of and no record.
+    pub orbs_without_record: Vec<FilesJson>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FilesJson {
+    pub orb_id: String,
+    pub allocated_bytes: u64,
 }
 
 impl AgentJson {
@@ -103,6 +111,14 @@ impl AgentJson {
             heard: a.heard,
             missing_start: a.missing_start,
             no_store: Some(a.no_store.clone()).filter(|w| !w.is_empty()),
+            orbs_without_record: a
+                .no_record
+                .iter()
+                .map(|o| FilesJson {
+                    orb_id: o.orb_id.clone(),
+                    allocated_bytes: o.allocated_bytes,
+                })
+                .collect(),
             closed_since_unix_ms: Some(a.closed_since_unix_ms).filter(|ms| *ms > 0),
         }
     }
@@ -634,6 +650,8 @@ Problem kinds (stable; `kind` in --json), worst first:
                       are back (error)
   orbs_unknown        agents have orbs that the coordinator does not know
   orbs_elsewhere      agents have orbs that the coordinator has elsewhere
+  orb_files_unrecorded
+                      an agent has files of orbs that it has no record of
   orb_move_slow       an orb has been on its way to another agent for a long time
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
@@ -1301,7 +1319,8 @@ fn unknown_orbs(unknown: &[pb::UnknownOrb], orbs: &[OrbJson]) -> Vec<Problem> {
             false => (
                 format!("{at} has orbs that the coordinator does not know: {list}"),
                 format!(
-                    "once every host is connected, `orbd orb locate <orb> --on {at}` takes one over"
+                    "once every host is connected, `orbd orb locate <orb> --on {at}` takes one \
+                     over, and `orbd orb locate --all --on {at}` all of them"
                 ),
             ),
             true => (
@@ -1323,6 +1342,33 @@ fn unknown_orbs(unknown: &[pb::UnknownOrb], orbs: &[OrbJson]) -> Vec<Problem> {
             .hint(hint)
     };
     by.into_iter().map(problem).collect()
+}
+
+/// Files of orbs that agents have no record of: their database was lost, or is an older one.
+fn files_without_record(agents: &[AgentJson], orbs: &[OrbJson]) -> Vec<Problem> {
+    let all = agents.iter().filter(|a| !a.orbs_without_record.is_empty());
+    let problem = |a: &AgentJson| {
+        let at = &a.agent_id;
+        let of = |f: &FilesJson| orbs.iter().find(|o| o.orb_id == f.orb_id);
+        let line = |f: &FilesJson| {
+            let size = gib_short(f.allocated_bytes);
+            match of(f) {
+                Some(o) => format!("{} ({}, {size})", f.orb_id, o.amp_orb_id),
+                None => format!("{} ({size})", f.orb_id),
+            }
+        };
+        let files = &a.orbs_without_record;
+        let list = files.iter().map(line).collect::<Vec<_>>().join(", ");
+        let what = format!("{at} has files of orbs that it has no record of: {list}");
+        Problem::new(Severity::Warning, "orb_files_unrecorded", what)
+            .agent(at)
+            .orbs(files.iter().filter_map(of).map(|o| &*o.amp_orb_id))
+            .hint(format!(
+                "they are neither used nor deleted: delete `orbs/<id>` in the state directory of \
+                 {at} once nothing there is needed"
+            ))
+    };
+    all.map(problem).collect()
 }
 
 /// How the backups are, in one line.
@@ -1480,6 +1526,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         );
     }
     problems.extend(unknown_orbs(&listed.unknown, &orbs));
+    problems.extend(files_without_record(agents, &orbs));
     if let Some(b) = listed.backups.as_ref().filter(|b| !b.problem.is_empty()) {
         problems.push(Problem::new(
             Severity::Error,
@@ -1787,6 +1834,7 @@ mod tests {
             missing_start: false,
             closed_since_unix_ms: None,
             no_store: None,
+            orbs_without_record: vec![],
         }
     }
 

@@ -1042,6 +1042,46 @@ pub async fn locate(
     done(orb, "located", r.into_inner().message, json)
 }
 
+/// Takes over every orb that the agent `on` has and the coordinator does not know, and says what
+/// came of each; false if one was not taken over.
+pub async fn locate_all(socket: &Path, on: &str, json: bool) -> Result<(String, bool), CliError> {
+    let listed = fetch(socket).await?;
+    let its = |u: &&pb::UnknownOrb| u.agent_id == on && u.recorded.is_empty();
+    let (mut out, mut lines, mut all) = (String::new(), Vec::new(), true);
+    for u in listed.unknown.iter().filter(its) {
+        let orb = match &*u.amp_orb_id {
+            "" => &u.orb_id,
+            amp => amp,
+        };
+        let r = match u.amp_orb_id.is_empty() {
+            true => Err(format!("{on} has not said whose orb it is")),
+            false => locate(socket, orb, on, false, false)
+                .await
+                .map_err(|e| e.message),
+        };
+        all &= r.is_ok();
+        let (result, message) = match r {
+            Ok(m) => ("located", m),
+            Err(m) => ("refused", m + "\n"),
+        };
+        out += &message;
+        lines.push(serde_json::json!({
+            "orb": orb, "result": result, "message": message.trim_end(),
+        }));
+    }
+    if json {
+        return Ok((to_json(&lines), all));
+    }
+    if lines.is_empty() {
+        out = format!("{on} has no orb that the coordinator does not know\n");
+    }
+    Ok((out, all))
+}
+
+pub fn not_all_located() -> CliError {
+    CliError::new(Exit::Refused, "some were not taken over (see above)")
+}
+
 pub async fn move_to(
     socket: &Path,
     orb: &str,

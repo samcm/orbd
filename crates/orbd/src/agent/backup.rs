@@ -416,7 +416,6 @@ async fn report_check(sh: &Shared, said: pb::CheckReport) {
 
 /// Fetches a backup into `files`, a new directory. If something of it is damaged, the
 /// coordinator hears of it.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch(
     sh: &Shared,
     rt: &Arc<dyn Runtime>,
@@ -440,10 +439,9 @@ pub(super) async fn fetch(
     r
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_all(
     sh: &Shared,
-    rt: &Arc<dyn crate::runtime::Runtime>,
+    rt: &Arc<dyn Runtime>,
     orb: &OrbDefinition,
     f: &Fetch,
     files: &Path,

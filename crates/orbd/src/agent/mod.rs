@@ -516,11 +516,20 @@ async fn measure_disk(sh: &Arc<Shared>) {
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
     sh.archive_restore_max
         .store(used.archive_restore_max, Ordering::Relaxed);
+    // Asked after that: an orb is recorded before it has files.
+    let recorded = sh.db.call(|c| db::recorded_orbs(c)).await.ok();
+    let orbs = sh.config.agent.state_dir.join("orbs");
+    let no_record = |id: &str| {
+        crate::model::OrbId::parse(id).is_ok()
+            && recorded.as_ref().is_some_and(|r| !r.contains(id))
+            && orbs.join(id).exists()
+    };
     *sh.orb_disk.lock().unwrap() = used
         .orbs
         .into_iter()
         .map(
             |(orb_id, allocated_bytes, checkpoint_bytes, archived)| pb::OrbDiskUsage {
+                no_record: no_record(&orb_id),
                 orb_id,
                 allocated_bytes,
                 checkpoint_bytes,

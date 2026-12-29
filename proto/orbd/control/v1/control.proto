@@ -644,6 +644,8 @@ message OrbDiskUsage {
   // Its disk is archived (compressed until its next wake); allocated_bytes is the
   // archive's.
   bool archived = 4;
+  // The agent has no record of the orb: it neither uses nor deletes these files.
+  bool no_record = 5;
 }
 
 message CommandAccepted {
@@ -934,6 +936,8 @@ message AgentInfo {
   string pool = 24;
   // The coordinator has a store, and this agent's orbs do not use it: why. They stay on it.
   string no_store = 21;
+  // Orbs it has files of and no record.
+  repeated OrbDiskUsage no_record = 23;
 }
 
 message ListAgentsResponse {

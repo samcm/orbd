@@ -349,6 +349,10 @@ impl Core {
             .await?;
         if taken.is_ok() {
             tracing::warn!(orb = %id, amp_orb_id = %amp, agent = %name(at), "took over an orb that this database did not know");
+            self.unknown_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|u| u.orb_id != id.to_string());
             // What others have of it is a copy.
             let mut copies = Vec::new();
             self.unknown_orbs.retain(|(l, o), u| {
@@ -458,6 +462,7 @@ impl Core {
             };
             return no(reply, why);
         };
+        let stores = self.backups.as_ref().is_some_and(|b| b.is_configured());
         match &said {
             // The store hears of it first, and then this is asked again.
             None => {
@@ -471,7 +476,10 @@ impl Core {
                 });
                 return Ok(());
             }
-            Some(Err(why)) if !force => return no(reply, why.clone() + SAID_LATER),
+            // Without a store none is told, unless there is one later: then of this too.
+            Some(Err(why)) if !force && stores => {
+                return no(reply, why.clone() + SAID_LATER);
+            }
             Some(_) => {}
         }
         let (id, told) = (orb.id, matches!(said, Some(Ok(_))));

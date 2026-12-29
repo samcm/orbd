@@ -324,10 +324,15 @@ enum OrbCommand {
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Locate {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
-        orb: String,
+        #[arg(required_unless_present = "all")]
+        orb: Option<String>,
         /// The agent that has the orb.
         #[arg(long, value_name = "AGENT")]
         on: String,
+        /// All that the agent has and the coordinator does not know. Those that may be old copies
+        /// are refused, saying why.
+        #[arg(long, conflicts_with_all = ["orb", "force"])]
+        all: bool,
         /// Even if that may be an old copy: the answer without it says why.
         #[arg(long)]
         force: bool,
@@ -791,9 +796,23 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(out)
         }),
-        Command::Orb(OrbCommand::Locate { orb, on, force, op }) => run_cli(&rt, op.json, async {
+        Command::Orb(OrbCommand::Locate {
+            orb,
+            on,
+            all: _,
+            force,
+            op,
+        }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            orbd::cli::orbs::locate(&socket, &orb, &on, force, op.json).await
+            if let Some(orb) = orb {
+                return orbd::cli::orbs::locate(&socket, &orb, &on, force, op.json).await;
+            }
+            let (out, all) = orbd::cli::orbs::locate_all(&socket, &on, op.json).await?;
+            if !all {
+                print!("{out}");
+                return Err(orbd::cli::orbs::not_all_located());
+            }
+            Ok(out)
         }),
         Command::Orb(OrbCommand::Delete {
             orb,
