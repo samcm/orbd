@@ -453,6 +453,30 @@ impl Core {
                 found.push((at.clone(), orb, u.generation, there));
             }
         }
+        // Or it is recorded there already, and the store has a later word of it.
+        let recorded = match found.is_empty() {
+            true => self.recorded_on(amp, agent).await?,
+            false => None,
+        };
+        let mut known_there = false;
+        if let Some(orb) = recorded {
+            let later = match &self.backups {
+                Some(store) => store.later(&orb).await?,
+                None => None,
+            };
+            if let Some(why) = later.as_ref().filter(|_| !force) {
+                let why = format!(
+                    "the store has {why}: {agent} may have an old copy. --force goes on with that"
+                );
+                return no(reply, why);
+            }
+            if later.is_some() || said.is_some() {
+                known_there = true;
+                let there = At::Agent(agent.to_string());
+                let generation = orb.last_issued_generation;
+                found.push((orb.location.clone(), orb, generation, there));
+            }
+        }
         let Some((at, orb, generation, there)) = found.pop().filter(|_| found.is_empty()) else {
             let why = match found.is_empty() {
                 true => {
@@ -483,13 +507,25 @@ impl Core {
             Some(_) => {}
         }
         let (id, told) = (orb.id, matches!(said, Some(Ok(_))));
-        let taken = self.take_over(&at, orb).await?;
+        let taken = match known_there {
+            true => Ok(()),
+            false => self.take_over(&at, orb).await?,
+        };
         if !told && taken.is_ok() {
             self.db.call(move |c| backup::overrule(c, id)).await?;
         }
         let taken = taken.map(|()| format!("{amp} is on {agent}: taken over from there"));
         let _ = reply.send(taken.map_err(GrpcStatus::failed_precondition));
         Ok(())
+    }
+
+    /// The thread's orb, if this database has it on `agent`.
+    async fn recorded_on(&self, amp: &AmpOrbId, agent: &AgentId) -> Result<Option<OrbRecord>> {
+        let Ok(orb) = self.orb_named(amp).await? else {
+            return Ok(None);
+        };
+        let gone = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
+        Ok(Some(orb).filter(|o| !gone && name(&o.location) == agent.as_str()))
     }
 
     /// The orb that the thread has somewhere, though this database knows none, and the way to

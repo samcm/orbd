@@ -1562,10 +1562,10 @@ fn two_coordinators() {
     assert_eq!(info(&c)["backup_current"], false);
     // Unless an operator says that it is the one, and which of the two orbs is.
     assert_ok(&c.admin(&["orb", "backups", "--use-bucket"]), "use it");
-    let newer = "the backup store says that the orb is on agent-b";
+    let newer = "this coordinator knows an older state of the orb than the store";
     refused(&c.dispatch("spawn", "amp-1", &[]), newer);
     let locate = ["orb", "locate", "amp-1", "--on", A];
-    refused(&c.admin(&locate), newer);
+    refused(&c.admin(&locate), "--force goes on with that");
     assert_ok(&c.admin(&[&locate[..], &["--force"]].concat()), "locate");
     wait_backup(&c);
     assert!(store.check(&n).len() > records.len());

@@ -982,14 +982,20 @@ impl Core {
         }
         Ok(match store.later(orb).await? {
             None => Latest::Yes,
-            Some(why) => Latest::No(refuse(
-                FailureCode::BackendUnavailable,
-                format!(
+            Some(why) => {
+                let amp = &orb.identity.amp_orb_id;
+                let mut m = format!(
                     "this coordinator knows an older state of the orb than the store, which has \
-                     {why}. `orbd orb restore {}` says what would be lost, and brings it back",
-                    orb.identity.amp_orb_id
-                ),
-            )),
+                     {why}. `orbd orb restore {amp}` says what would be lost, and brings it back"
+                );
+                if !stored {
+                    let at = name(&orb.location);
+                    m += &format!(
+                        "; `orbd orb locate {amp} --on {at} --force` goes on with what {at} has"
+                    );
+                }
+                Latest::No(refuse(FailureCode::BackendUnavailable, m))
+            }
         })
     }
 }
