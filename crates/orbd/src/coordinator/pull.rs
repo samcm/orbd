@@ -15,8 +15,8 @@ use super::core::{Core, Only, PlacementReport, Refusal, Step, demand, plus, refu
 use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
-use crate::backend::OrbHost;
 use crate::backend::fleet::backup::{Handle, Stored};
+use crate::backend::{CopyOrder, OrbHost};
 use crate::model::*;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -71,6 +71,8 @@ struct Trip {
     /// Since when the host is away.
     away: Option<Instant>,
     told: Option<Instant>,
+    /// If the host has something of the orb already: whether the store has shown it whole.
+    shown: Option<bool>,
 }
 
 /// What the trip `id` of `agent` is to fetch: of which orb, and which version.
@@ -155,6 +157,10 @@ impl Core {
             Ok(None) => return Ok(Ok(Step::Waiting)),
             Err(no) => return Ok(Err(also(r, &no.message))),
         };
+        let bytes = self.wake_headroom(orb) + s.bytes(memory);
+        if self.make_room(&to, Some(orb.id), bytes).await? {
+            return Ok(Ok(Step::Waiting));
+        }
         let mut m = format!("{} fetches the orb from the store", name(&to));
         if !memory && asleep(orb) {
             m += &format!(". {}", boots_from_disk(&s));
@@ -223,6 +229,7 @@ impl Core {
             ordered: None,
             away: None,
             told: None,
+            shown: None,
         };
         let (id, orb_id, agent, version) = (t.id, orb.id, name(&to), v.clone());
         self.db
@@ -287,6 +294,10 @@ impl Core {
         if let Err(r) = room.await? {
             return Ok(Err(r));
         }
+        let bytes = self.wake_headroom(orb) + bytes;
+        if self.make_room(to, Some(orb.id), bytes).await? {
+            return Ok(Ok(())); // tried again
+        }
         let v = v.clone();
         self.begin_trip(orb, &v, to.clone(), memory, "an operator moves it")
             .await?;
@@ -319,7 +330,11 @@ impl Core {
         disk_bytes: u64,
         pool: Option<PoolId>,
     ) -> Result<std::result::Result<Location, Refusal>> {
-        let only = Only { hosts, disk_bytes };
+        let only = Only {
+            orb: orb.id,
+            hosts,
+            disk_bytes,
+        };
         let offering = Offering {
             id: orb.offering_id.clone(),
             amp_endpoint: orb.identity.amp_endpoint.clone(),
@@ -518,6 +533,18 @@ impl Core {
             return Ok(());
         };
         let (id, at, version, memory) = (t.id, t.at.clone(), t.version.clone(), t.memory);
+        // What it has of the orb goes first, and only once this version was shown whole.
+        let has = self.backend_of(&at).and_then(|b| b.orb_disk(&at));
+        if t.shown.is_none() && has.is_none_or(|d| d.contains_key(&orb.id)) {
+            self.prove(orb, name(&at)).await?;
+            if let Some(t) = self.pulls.trips.get_mut(&orb.id) {
+                t.shown = Some(false);
+            }
+        }
+        let asked = self.pulls.trips.get(&orb.id).map(|t| t.shown);
+        if asked == Some(Some(false)) {
+            return Ok(());
+        }
         // Not open yet, perhaps.
         let Ok(s) = store.stored(orb.id, &version).await else {
             return Ok(());
@@ -529,13 +556,36 @@ impl Core {
             return Ok(());
         };
         let generation = orb.last_issued_generation;
-        let sent = backend.copy_order(&at, &definition, generation, Some(&version), Some(&fetch));
+        let order = CopyOrder::Fetch(&version, &fetch);
+        let sent = backend.copy_order(&at, &definition, generation, order);
         if sent.is_ok()
             && let Some(t) = self.pulls.trips.get_mut(&orb.id)
         {
             t.ordered = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// Whether the store has shown `orb` whole, for `at`, which is to fetch it over what it has.
+    pub(super) async fn trip_proven(
+        &mut self,
+        orb: &OrbRecord,
+        at: &Location,
+        shown: &std::result::Result<(), String>,
+    ) -> Result<()> {
+        let Some(t) = self.pulls.trips.get_mut(&orb.id) else {
+            return Ok(());
+        };
+        if t.at != *at || t.shown != Some(false) {
+            return Ok(());
+        }
+        match shown {
+            Ok(()) => {
+                t.shown = Some(true);
+                self.order_trip(orb).await
+            }
+            Err(why) => self.end_trip(orb.id, Some(why.clone())).await,
+        }
     }
 
     /// `at` said which copies it has; `failure`: why it does not have that of `only`.
@@ -551,7 +601,15 @@ impl Core {
             (t.at == *at && has).then_some(*orb)
         };
         let done: Vec<OrbId> = self.pulls.trips.iter().filter_map(there).collect();
+        let agent = name(at);
         for orb in done {
+            let (id, agent) = (orb.to_string(), agent.clone());
+            self.db
+                .call(move |c| {
+                    let sql = "UPDATE copies SET fetched = 1 WHERE orb_id = ?1 AND agent = ?2";
+                    Ok(c.execute(sql, [id, agent])?)
+                })
+                .await?;
             self.pulls.failed.remove(&orb);
             self.end_trip(orb, None).await?;
         }
@@ -629,6 +687,7 @@ impl Core {
                 ordered: None,
                 away: None,
                 told: None,
+                shown: None,
             };
             self.pulls.trips.insert(orb.id, t);
         }
@@ -655,7 +714,7 @@ impl Core {
             if host.removed {
                 self.end_trip(id, Some("it was removed".into())).await?;
             } else if !host.connected {
-                t.ordered = None;
+                (t.ordered, t.shown) = (None, None);
                 let since = t.away.get_or_insert_with(Instant::now).elapsed();
                 if since > GONE && !settling {
                     self.end_trip(id, Some("it went away".into())).await?;

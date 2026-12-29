@@ -755,16 +755,17 @@ message Copy {
   string version = 2;
 }
 
-// The orb is in the store, runs elsewhere or was deleted: the agent is to delete what it has of
-// it, and to fetch it if `fetch` is set. It does so only if it has taken no command for it later than `generation`, and what it has
-// is not a copy of `keep`. Answered with Copies, and safe to repeat.
+// The orb is in the store, runs elsewhere or was deleted: what the agent is to do about its copy.
+// It does so only if it has taken no command for it later than `generation`. Answered with
+// Copies, and safe to repeat.
 message CopyOrder {
   uint64 controller_epoch = 1;
   OrbDefinition orb = 2;
   uint64 generation = 3;
-  // The version it is stored as now, if it is.
-  string keep = 4;
-  // The agent is to have a copy of `keep`: where that is.
+  // The agent's copy of this version is to go; or, with `fetch`, it is to have one, in place of
+  // any other.
+  string version = 4;
+  // Where that is.
   optional Fetch fetch = 5;
 }
 
@@ -1190,6 +1191,10 @@ message BackupStatus {
   uint64 warn_bytes = 11;
   // Why nothing is deleted from the store that is not needed any more; empty if it is.
   string not_cleared = 12;
+  // Copies of orbs that should have gone from their hosts, and are still there because the store
+  // does not show the orb whole: how many, and why the first is.
+  uint32 copies_stay = 13;
+  string copies_stay_why = 14;
 }
 
 // An orb on its way to an agent, by way of the store.

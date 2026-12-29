@@ -157,6 +157,7 @@ impl AgentSlot {
 
 struct Session {
     id: Uuid,
+    opened: Instant,
     /// Announced by heartbeat; a new session (agent restart) starts not draining.
     draining: bool,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
@@ -417,6 +418,7 @@ impl Inner {
         });
         slot.session = Some(Session {
             id,
+            opened: Instant::now(),
             draining: false,
             tx,
             cancel: cancel.clone(),
@@ -1121,7 +1123,11 @@ impl ComputeBackend for FleetBackend {
     ) -> Option<HashMap<crate::model::OrbId, super::OrbDiskUse>> {
         let agent = self.inner.agent_of(location).ok()?;
         let st = self.inner.lock();
-        let (hb, _) = st.agents.get(&agent)?.heartbeat.as_ref()?;
+        let slot = st.agents.get(&agent)?;
+        let (hb, at) = slot.heartbeat.as_ref()?;
+        if slot.session.as_ref().is_some_and(|s| *at < s.opened) {
+            return None;
+        }
         Some(
             hb.orb_disk
                 .iter()
@@ -1200,20 +1206,32 @@ impl ComputeBackend for FleetBackend {
             .collect()
     }
 
+    fn disk(&self, location: &Location) -> Option<(crate::model::DiskReport, u64)> {
+        let agent = self.inner.agent_of(location).ok()?;
+        let st = self.inner.lock();
+        let slot = st.agents.get(&agent)?;
+        let capacity = slot.hello.as_ref()?.capacity.map(Resources::from)?;
+        let (hb, _) = slot.heartbeat.as_ref()?;
+        Some((disk_report(hb), capacity.disk_bytes))
+    }
+
     fn copy_order(
         &self,
         location: &Location,
         orb: &crate::model::OrbDefinition,
         generation: u64,
-        keep: Option<&crate::model::OrbVersion>,
-        fetch: Option<&crate::model::Fetch>,
+        order: super::CopyOrder<'_>,
     ) -> Result<(), BackendError> {
         let agent = self.inner.agent_of(location)?;
+        let (version, fetch) = match order {
+            super::CopyOrder::Delete(v) => (v, None),
+            super::CopyOrder::Fetch(v, f) => (v, Some(f)),
+        };
         let order = pb::CopyOrder {
             controller_epoch: self.inner.controller_epoch,
             orb: Some(orb.try_into().map_err(to_bytes_err)?),
             generation,
-            keep: keep.map(|v| v.0.clone()).unwrap_or_default(),
+            version: version.0.clone(),
             fetch: fetch.map(Into::into),
         };
         self.inner.send_to(

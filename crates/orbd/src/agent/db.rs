@@ -661,12 +661,13 @@ pub fn copies(conn: &Connection, orb: Option<OrbId>) -> rusqlite::Result<Vec<(St
 
 /// What this host has of `orb` is to be deleted, and is of no use from here to [`end_fetch`].
 /// False, changing nothing, if it took a command for it later than `generation`, or is at one, or
-/// has a copy of the version `keep`.
+/// it has anything but a copy of `version`; for `another`, a copy of that.
 pub fn give_up_copy(
     conn: &mut Connection,
     orb: &OrbDefinition,
     generation: u64,
-    keep: &str,
+    version: &str,
+    another: bool,
 ) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let id = orb.id.to_string();
@@ -675,8 +676,17 @@ pub fn give_up_copy(
         [&id],
         |r| r.get(0),
     )?;
-    let used = get_orb(&tx, orb.id)?.is_some_and(|r| r.highest_generation > generation);
-    if open || used || get_copy(&tx, orb.id)?.is_some_and(|h| h.version == keep) {
+    let has = get_orb(&tx, orb.id)?;
+    let used = has
+        .as_ref()
+        .is_some_and(|r| r.highest_generation > generation);
+    let other = match (get_copy(&tx, orb.id)?, another) {
+        (Some(h), another) => (h.version == version) == another,
+        // Left of one that was given up already.
+        (None, false) => has.is_some(),
+        (None, true) => false,
+    };
+    if open || used || other {
         return Ok(false);
     }
     tx.execute("DELETE FROM copies WHERE orb_id = ?1", [&id])?;
@@ -1111,10 +1121,12 @@ mod tests {
 
         // It goes only if nothing came after what whoever says so knows of.
         assert!(record_copy(&mut c, orb.id, 7, &copy("v2", "s")).unwrap());
-        assert!(!give_up_copy(&mut c, &orb, 6, "").unwrap());
-        assert!(!give_up_copy(&mut c, &orb, 7, "v2").unwrap());
+        assert!(!give_up_copy(&mut c, &orb, 6, "v2", false).unwrap());
+        assert!(!give_up_copy(&mut c, &orb, 7, "v3", false).unwrap());
+        assert!(!give_up_copy(&mut c, &orb, 7, "v2", true).unwrap());
         assert_eq!(copies(&c, None).unwrap().len(), 1);
-        assert!(give_up_copy(&mut c, &orb, 7, "v3").unwrap());
+        assert!(give_up_copy(&mut c, &orb, 7, "v2", false).unwrap());
+        assert!(give_up_copy(&mut c, &orb, 7, "v2", false).unwrap(), "again");
         assert_eq!(copies(&c, None).unwrap(), []);
         // To be cleared at the next start, if this one does not get to it; never "deleted".
         assert_eq!(fetches(&c).unwrap(), std::slice::from_ref(&orb));

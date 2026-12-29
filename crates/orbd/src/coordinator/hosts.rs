@@ -73,7 +73,7 @@ impl Core {
             project_snapshot: None,
         };
         let cand = self
-            .candidates(backend, request)
+            .candidates(backend, request, Some(orb.id))
             .await
             .and_then(|v| v.into_iter().find(|c| c.location == *target));
         let Some(cand) = cand else {

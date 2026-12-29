@@ -206,6 +206,9 @@ CREATE TABLE copies (
     orb_id TEXT NOT NULL,
     agent TEXT NOT NULL,
     version TEXT NOT NULL,
+    -- Since when, and whether it was fetched there.
+    since_ms INTEGER NOT NULL,
+    fetched INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (orb_id, agent)
 );
 -- Orbs that hosts fetch from the store: who may read which version of what.

@@ -391,6 +391,8 @@ struct Now {
     no_delete: Option<String>,
     /// Why the last try to clear the store failed, if it did.
     not_cleared: Option<String>,
+    /// How many copies stay on hosts past their time, and why the first does.
+    copies_stay: (usize, String),
     /// Orbs that are stored before any other, as soon as they are at rest.
     hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
@@ -403,6 +405,7 @@ pub struct Backups {
     /// Once the store is open.
     master: std::sync::OnceLock<crypto::Key>,
     after: Duration,
+    keep_copy: Duration,
     /// Bytes: more in the store is worth a warning. 0: never.
     warn: u64,
     /// PEM, for the agents too.
@@ -865,6 +868,9 @@ fn later_than(c: &mut Connection, orb: &OrbRecord) -> Result<Option<String>> {
         return Ok(None); // the store has yet to hear what its own agent said
     }
     if word.at == at {
+        if at == At::Deleted {
+            return Ok(None);
+        }
         let last = last_backups(c)?.remove(&orb).and_then(|r| r.used_ms);
         return Ok(last.map(|t| format!("that it was used after that, {}", ago(t))));
     }
@@ -994,6 +1000,7 @@ impl Backups {
                 .unwrap_or_else(|| state_dir.join("backup.key")),
             master: Default::default(),
             after: Duration::from_secs(c.after_secs),
+            keep_copy: Duration::from_secs(c.keep_copy_secs),
             warn: c.warn_gib.saturating_mul(1 << 30),
             ca,
             upload: c.upload_mbit.saturating_mul(1_000_000 / 8),
@@ -1349,9 +1356,8 @@ impl Backups {
         complete: bool,
     ) -> Result<Manifest, Status> {
         let (orb, agent, scope) = (t.orb.id, &t.agent, &t.scope);
-        let keys = ScopeKeys::new(scope, key);
-        let m = match get::load(&self.remote, scope, &keys, manifest).await {
-            Ok(m) if m.complete == complete => m,
+        let (m, missing) = match self.shown(scope, key, manifest).await {
+            Ok((m, missing)) if m.complete == complete => (m, missing),
             Ok(_) => return Err(Status::invalid_argument("not what the manifest says")),
             Err(e) if orbd_store::is_damage(&e) => {
                 tracing::error!(%orb, %agent, error = %format!("{e:#}"), "a new backup cannot be read back");
@@ -1359,7 +1365,6 @@ impl Backups {
             }
             Err(e) => return Err(fine(e)),
         };
-        let missing = self.absent(scope, manifest, &m.packs).await.map_err(fine)?;
         if !missing.is_empty() {
             let n = missing.len();
             tracing::error!(%orb, %agent, ?missing, "an agent says that it stored what is not in the store");
@@ -1368,6 +1373,61 @@ impl Backups {
             )));
         }
         Ok(m)
+    }
+
+    /// A manifest as the store has it now, by its hash, and which of the objects it names are not
+    /// there in full size.
+    async fn shown(
+        &self,
+        scope: &str,
+        key: &crypto::Key,
+        manifest: &Ref,
+    ) -> Result<(Manifest, Vec<String>)> {
+        let keys = ScopeKeys::new(scope, key);
+        let m = get::load(&self.remote, scope, &keys, manifest).await?;
+        let missing = self.absent(scope, manifest, &m.packs).await?;
+        Ok((m, missing))
+    }
+
+    /// Has the store show now that `orb`, which is not deleted, can be brought back from it as it
+    /// was last stored: that it is still this coordinator's, that the record is there, and all
+    /// that it names. With its memory, unless that was used. What is in the packs was read back
+    /// when they were stored ([`Self::read_back`]), or as they were fetched.
+    async fn prove(&self, db: &Db, orb: &OrbRecord) -> Result<()> {
+        self.owns().await?;
+        let id = orb.id;
+        let row = db.call(move |c| Ok(last_backups(c)?.remove(&id))).await?;
+        let row = row.context("the store has no record of it")?;
+        let stored = orb.location.stored();
+        ensure!(
+            stored.is_none_or(|v| *v == row.version),
+            "the store's last record of it is of another version"
+        );
+        ensure!(row.damaged_ms.is_none(), "it is damaged in the store");
+        let (scope, ..) = parse_name(&row.name).context("a record without a name")?;
+        let there = self.remote.list(&format!("records/{scope}/")).await?;
+        ensure!(
+            there.iter().any(|(n, _)| *n == row.name),
+            "its record is not in the store any more"
+        );
+        let s = self.stored(db, id, &row.version).await?;
+        let key = &s.access.key;
+        let mut all = vec![(key, &s.record.disk().manifest)];
+        if let Some(m) = &s.record.memory
+            && stored.is_some()
+        {
+            let key = s.key.as_ref().context("its memory cannot be read")?;
+            all.push((key, &m.manifest));
+        }
+        for (key, manifest) in all {
+            let (_, missing) = self.shown(scope, key, manifest).await?;
+            ensure!(
+                missing.is_empty(),
+                "{} objects of it are not in the store",
+                missing.len()
+            );
+        }
+        Ok(())
     }
 
     fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
@@ -1408,6 +1468,8 @@ impl Backups {
             unreadable: now.unreadable.clone(),
             stored_bytes: now.bytes,
             warn_bytes: self.warn,
+            copies_stay: now.copies_stay.0 as u32,
+            copies_stay_why: now.copies_stay.1.clone(),
             not_cleared: (now.no_delete.as_ref().or(now.not_cleared.as_ref()))
                 .cloned()
                 .unwrap_or_default(),
@@ -2489,6 +2551,23 @@ impl Handle {
             bail!("it is not open: {why}");
         }
         b.stored(&self.0.db, orb, v).await
+    }
+
+    /// How long hosts keep their copies of orbs that are in the store.
+    pub fn keep_copy(&self) -> Duration {
+        self.get().map_or(Duration::MAX, |b| b.keep_copy)
+    }
+    /// Copies that should have gone are still there: how many, and why the first is.
+    pub fn copies_stay(&self, n: usize, why: Option<String>) {
+        if let Some(b) = self.get() {
+            b.now().copies_stay = (n, why.unwrap_or_default());
+        }
+    }
+    /// See [`Backups::prove`].
+    pub async fn prove(&self, orb: &OrbRecord) -> Result<()> {
+        let b = self.get().filter(|b| b.is_open());
+        let b = b.context("the store is not open")?;
+        b.prove(&self.0.db, orb).await
     }
 
     /// What a host needs to fetch it; `orb` as it is now, and the room it needs to wake.

@@ -153,6 +153,11 @@ pub struct BackupConfig {
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
+    /// How long a host keeps its copy of an orb that is in the store: a wake there then fetches
+    /// nothing. It goes earlier if its room is needed, and never before the store has shown that
+    /// it has all of the orb. 0: as soon as the orb is stored.
+    #[serde(default = "default_keep_copy")]
+    pub keep_copy_secs: u64,
     /// `orbd status` warns when the store holds more: it cannot say how much room it has left.
     /// Default 0: it does not.
     #[serde(default)]
@@ -165,6 +170,10 @@ fn default_region() -> String {
 
 fn default_backup_after() -> u64 {
     120
+}
+
+fn default_keep_copy() -> u64 {
+    3600
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

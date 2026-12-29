@@ -4,8 +4,8 @@
 //! longer drives.
 
 use super::core::{
-    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, demand, kept_shortfalls, outside_pool,
-    shortfalls, state_label, wake_demand, wake_room,
+    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, WouldWake, demand, kept_shortfalls,
+    outside_pool, shortfalls, state_label, wake_demand, wake_room,
 };
 use super::db::Db;
 use super::store::{self, CmdHistory, DeleteLeft};
@@ -110,7 +110,7 @@ impl Orbs for OrbsService {
                 let all = self.given_up().await.map_err(internal)?;
                 all.into_iter().map(|(_, o)| o).collect()
             },
-            wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
+            wake_rooms: self.wake_rooms(&snap, &records).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
                 let down = down.unwrap_or_else(|e| e.into_inner());
@@ -668,7 +668,10 @@ impl OrbsService {
         let mut out = Vec::with_capacity(orbs.len());
         let records: Vec<OrbRecord> = orbs.iter().map(|(o, ..)| o.clone()).collect();
         let without = self.backups.status(&records, &snap.backups).0;
-        let mut stored = self.stored_that_would_not_wake(&records).await;
+        let WouldWake {
+            mut refused,
+            droppable,
+        } = self.would_wake(&records).await;
         for (orb, created, tombstoned) in orbs {
             let backup = snap.backups.get(&orb.id).map(|b| pb::OrbBackup {
                 unix_ms: b.rest_ms,
@@ -696,7 +699,10 @@ impl OrbsService {
             if let Some(backend) = backend
                 && !hosts.contains_key(&at.location)
             {
-                let h = self.host(backend, &at).await;
+                let mut h = self.host(backend, &at).await;
+                if let Ok(c) = &mut h {
+                    c.gains(droppable.get(&at.location).copied().unwrap_or_default());
+                }
                 hosts.insert(at.location.clone(), h);
             }
             let host = hosts.get(&at.location);
@@ -724,7 +730,8 @@ impl OrbsService {
                     _ if placed_anew.is_some() => {}
                     // Where it wakes is not decided before it does.
                     _ if orb.location.stored().is_some() => {
-                        wake_blockers.extend(stored.remove(&orb.id));
+                        let why = refused.remove(&orb.id);
+                        wake_blockers.extend(why.map(|r| blocker(r.code, r.message)));
                     }
                     (None, _) => wake_blockers.push(blocker(
                         FailureCode::BackendUnavailable,
@@ -880,26 +887,21 @@ impl OrbsService {
         out
     }
 
-    /// Which of `orbs` are in the store and would not wake now, and why, as the core decides it.
-    async fn stored_that_would_not_wake(
-        &self,
-        orbs: &[OrbRecord],
-    ) -> HashMap<OrbId, pb::CommandFailure> {
+    /// Which of `orbs` are in the store and would not wake now, as the core decides it, and what
+    /// it may free where.
+    async fn would_wake(&self, orbs: &[OrbRecord]) -> WouldWake {
+        if !self.backups.is_configured() {
+            return WouldWake::default();
+        }
         let stored = orbs.iter().filter(|o| o.location.stored().is_some());
         let orbs: Vec<OrbId> = stored.map(|o| o.id).collect();
-        if orbs.is_empty() {
-            return HashMap::new();
-        }
         let (reply, answer) = tokio::sync::oneshot::channel();
         let asked = async {
             self.core.send(Msg::WouldWake { orbs, reply }).await.ok()?;
             answer.await.ok()
         };
         let found = tokio::time::timeout(BACKEND_CALL_TIMEOUT, asked).await;
-        let found = found.ok().flatten().unwrap_or_default().into_iter();
-        found
-            .map(|(o, r)| (o, blocker(r.code, r.message)))
-            .collect()
+        found.ok().flatten().unwrap_or_default()
     }
 
     /// Why `orb`, which never started, does not start on its host, as [`Core`](super::core::Core)
@@ -1008,7 +1010,12 @@ impl OrbsService {
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
     /// new orb for it, as placement decides it. Of the agents that can run an orb type of
     /// their pool, and are not closed: those take none anyway.
-    async fn wake_rooms(&self, snap: &Snapshot) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
+    async fn wake_rooms(
+        &self,
+        snap: &Snapshot,
+        orbs: &[OrbRecord],
+    ) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
+        let droppable = self.would_wake(orbs).await.droppable;
         let mut offerings: Vec<&Offering> = self.offerings.values().collect();
         offerings.sort_by_key(|o| {
             let r = o.spec.resources;
@@ -1027,7 +1034,8 @@ impl OrbsService {
                 project_snapshot: None,
             };
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
-            for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
+            for mut cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
+                cand.gains(droppable.get(&cand.location).copied().unwrap_or_default());
                 if cand.pool.as_ref() == Some(&o.pool)
                     && backend.closed(&cand.location).is_none()
                     && cand.availability == Availability::Available

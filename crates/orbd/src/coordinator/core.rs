@@ -95,10 +95,17 @@ pub enum Msg {
         amp_orb_id: AmpOrbId,
         reply: super::hosts::OrbReply,
     },
-    /// Which of these orbs, all in the store, would not wake now, and why.
+    /// What only this knows of what would start where; `orbs`: in the store.
     WouldWake {
         orbs: Vec<OrbId>,
-        reply: oneshot::Sender<HashMap<OrbId, Refusal>>,
+        reply: oneshot::Sender<WouldWake>,
+    },
+    /// Whether the store has just shown the last version of `orb` whole, for `agent` (see
+    /// `super::freeing`).
+    Proven {
+        orb: Box<OrbRecord>,
+        agent: String,
+        shown: std::result::Result<(), String>,
     },
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
@@ -154,7 +161,7 @@ pub struct Core {
     ticks: u64,
     started_ms: u64,
     waker: Option<Waker>,
-    pub(super) copy_orders: super::stored::CopyOrders,
+    pub(super) freeing: super::freeing::Freeing,
     pub(super) pulls: super::pull::Pulls,
     pub(super) errands: HashMap<OrbId, super::errand::Errand>,
     /// Orbs that agents list and this database does not know, or has elsewhere.
@@ -271,7 +278,7 @@ impl Core {
     ) -> Self {
         Self {
             waker: None,
-            copy_orders: HashMap::new(),
+            freeing: Default::default(),
             pulls: Default::default(),
             errands: HashMap::new(),
             unknown_orbs: HashMap::new(),
@@ -465,13 +472,24 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
             }
+            Msg::Proven { orb, agent, shown } => {
+                if let Err(err) = self.proven(*orb, agent, shown).await {
+                    tracing::error!(error = %format!("{err:#}"), "deleting a copy failed");
+                }
+            }
             Msg::WouldWake { orbs, reply } => {
-                let mut out = HashMap::new();
+                let mut out = WouldWake::default();
+                match self.all_droppable().await {
+                    Ok(d) => out.droppable = d,
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "copies not counted as free space");
+                    }
+                }
                 for id in orbs {
                     match self.would_wake(id).await {
                         Ok(Ok(())) => {}
                         Ok(Err(why)) => {
-                            out.insert(id, why);
+                            out.refused.insert(id, why);
                         }
                         Err(e) => {
                             tracing::warn!(orb = %id, error = %format!("{e:#}"), "not known whether an orb would wake");
@@ -1153,6 +1171,18 @@ impl Core {
                 return self.finish_refused(head, orb.as_ref(), r).await;
             }
         };
+        if let Some((.., need)) = &plan.reservation {
+            let (at, known) = match (&plan.to, &plan.new_orb, &orb) {
+                (Some(at), ..) => (Some(at), Some(plan.orb_id)),
+                (_, Some(new), _) => (Some(&new.location), None),
+                (_, _, o) => (o.as_ref().map(|o| &o.location), Some(plan.orb_id)),
+            };
+            if let Some(at) = at.cloned()
+                && self.make_room(&at, known, need.disk_bytes).await?
+            {
+                return Ok(Step::Waiting);
+            }
+        }
         if let Some(w) = &mut self.waker {
             w.forget(head.invocation_id);
         }
@@ -1448,6 +1478,7 @@ impl Core {
                         existing: Some(orb.location.clone()),
                         project_snapshot: None,
                     },
+                    None,
                 )
                 .await;
             let available = cands.is_some_and(|v| {
@@ -1545,13 +1576,25 @@ impl Core {
         }
     }
 
+    /// `orb`: what they are for, if it is not new. Copies of others that may go count as free.
     pub(super) async fn candidates(
         &self,
         backend: &Arc<dyn ComputeBackend>,
         req: PlacementRequest,
+        orb: Option<OrbId>,
     ) -> Option<Vec<PlacementCandidate>> {
         match tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await {
-            Ok(Ok(v)) => Some(v),
+            Ok(Ok(mut v)) => {
+                for c in &mut v {
+                    match self.droppable(&c.location, orb).await {
+                        Ok(n) => c.gains(n),
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "copies not counted as free space");
+                        }
+                    }
+                }
+                Some(v)
+            }
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "placement candidates failed");
                 None
@@ -1838,6 +1881,7 @@ impl Core {
                     existing: Some(at.clone()),
                     project_snapshot: None,
                 },
+                Some(orb.id),
             )
             .await;
         let cand = cands.and_then(|v| {
@@ -1935,6 +1979,7 @@ impl Core {
                     existing: None,
                     project_snapshot: snap_key.cloned(),
                 },
+                only.map(|o| o.orb),
             )
             .await;
         let Some(cands) = cands else {
@@ -3858,8 +3903,18 @@ pub(super) struct Seen {
 
 /// Where an orb that is not new may go, and the room it needs there besides that to run.
 pub(super) struct Only {
+    pub orb: OrbId,
     pub hosts: Vec<Location>,
     pub disk_bytes: u64,
+}
+
+/// See [`Msg::WouldWake`].
+#[derive(Default)]
+pub struct WouldWake {
+    /// Those that would not wake now, and why.
+    pub refused: HashMap<OrbId, Refusal>,
+    /// What each host has in copies that may go.
+    pub droppable: HashMap<Location, u64>,
 }
 
 /// What to report of a plan.

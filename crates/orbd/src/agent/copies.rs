@@ -27,8 +27,8 @@ const DELETE_BUDGET: Duration = Duration::from_secs(900);
 pub(crate) struct Order {
     orb: OrbDefinition,
     generation: u64,
-    keep: String,
-    /// To have a copy of `keep`, and what ends that.
+    version: String,
+    /// To have a copy of that, and what ends it; else it is to go.
     fetch: Option<(Fetch, CancellationToken)>,
 }
 
@@ -129,10 +129,7 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
         let orb = OrbDefinition::try_from(o.orb.as_ref().context("no orb")?)?;
         let fetch = o.fetch.as_ref().map(|f| wire::fetch(f, o.generation));
         let fetch = fetch.transpose()?;
-        ensure!(
-            fetch.is_none() || !o.keep.is_empty(),
-            "a fetch of no version"
-        );
+        ensure!(!o.version.is_empty(), "no version");
         anyhow::Ok((orb, fetch))
     };
     let (orb, fetch) = match read() {
@@ -142,10 +139,10 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
             return Ok(());
         }
     };
-    let (id, generation, keep) = (orb.id, o.generation, o.keep);
+    let (id, generation, version) = (orb.id, o.generation, o.version);
     let fetch = {
         let mut now = sh.fetching.lock().unwrap_or_else(|e| e.into_inner());
-        if fetch.is_some() && now.get(&id).is_some_and(|(v, _)| *v == keep) {
+        if fetch.is_some() && now.get(&id).is_some_and(|(v, _)| *v == version) {
             return Ok(()); // said again
         }
         if let Some((_, cancel)) = now.remove(&id) {
@@ -153,14 +150,14 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
         }
         fetch.map(|f| {
             let cancel = sh.draining.child_token();
-            now.insert(id, (keep.clone(), cancel.clone()));
+            now.insert(id, (version.clone(), cancel.clone()));
             (f, cancel)
         })
     };
     let order = Box::new(Order {
         orb,
         generation,
-        keep,
+        version,
         fetch,
     });
     executor::enqueue_work(sh, id, executor::Work::Copy(order));
@@ -185,7 +182,7 @@ pub(super) async fn run(sh: &Arc<Shared>, o: &Order) {
                 Ok(())
             }
             Ok(false) => {
-                tracing::warn!(orb = %id, "told to delete a copy of an orb that this host used since, or that is the last version: kept");
+                tracing::warn!(orb = %id, "told to delete a copy of an orb that this host does not have, or used since");
                 Ok(())
             }
             // Told again.
@@ -198,12 +195,15 @@ pub(super) async fn run(sh: &Arc<Shared>, o: &Order) {
     if let Err(e) = &r {
         tracing::warn!(orb = %id, error = %e.message, "fetching an orb from the store");
     }
+    // First what is free now: a wake that waited for this is placed by it.
+    super::measure_disk(sh).await;
+    sh.send_control_wait(super::session::heartbeat(sh)).await;
     if let Err(e) = report_with(sh, Some(id), r.err()).await {
         tracing::warn!(orb = %id, error = %format!("{e:#}"), "reading which copies are here");
     }
 }
 
-/// Sees to it that this host has a copy of the orb as `o.keep`.
+/// Sees to it that this host has a copy of the orb as `o.version`.
 async fn have(
     sh: &Arc<Shared>,
     o: &Order,
@@ -212,7 +212,7 @@ async fn have(
 ) -> Result<(), CommandFailure> {
     let (orb, id) = (&o.orb, o.orb.id);
     let there = sh.db.call(move |c| db::copies(c, Some(id))).await;
-    if there.map_err(failed)?.iter().any(|(_, v)| *v == o.keep) {
+    if there.map_err(failed)?.iter().any(|(_, v)| *v == o.version) {
         return Ok(());
     }
     if !give_up(sh, o).await.map_err(|e| failed(format!("{e:#}")))? {
@@ -230,7 +230,6 @@ async fn have(
     }
     // Empty, or of no use.
     let _ = remove_dir(sh, Some(f.id)).await;
-    super::remeasure(sh);
     r
 }
 
@@ -276,7 +275,7 @@ async fn fetch(
         .call(move |c| db::put_fetched(c, &d, generation, checkpoint.as_ref(), next, now))
         .await
         .map_err(failed)?;
-    let version = o.keep.clone();
+    let version = o.version.clone();
     let stamp = stamp(sh, orb).await.map_err(|e| failed(format!("{e:#}")))?;
     let (id, generation) = (orb.id, o.generation);
     let is = sh
@@ -291,7 +290,7 @@ async fn fetch(
     // Every chunk of it was checked against its hash as it was written.
     tracing::info!(
         orb = %id,
-        version = %o.keep,
+        version = %o.version,
         mib = written.load(std::sync::atomic::Ordering::Relaxed) >> 20,
         secs = started.elapsed().as_secs(),
         memory = cp.is_some(),
@@ -324,19 +323,19 @@ pub(super) async fn recover(sh: &Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-/// Deletes all this host has of the orb, unless it may be more than a copy.
+/// Deletes what this host has of the orb, as `o` says, unless it may be more than a copy.
 async fn give_up(sh: &Arc<Shared>, o: &Order) -> Result<bool> {
-    let (orb, generation, keep) = (o.orb.clone(), o.generation, o.keep.clone());
+    let (orb, generation, version) = (o.orb.clone(), o.generation, o.version.clone());
+    let all = o.fetch.is_some();
     // First, so that what a crash leaves half deleted is known as no copy.
     let gives = sh
         .db
-        .call(move |c| db::give_up_copy(c, &orb, generation, &keep));
+        .call(move |c| db::give_up_copy(c, &orb, generation, &version, all));
     if !gives.await? {
         return Ok(false);
     }
     crate::crash_point!("agent::copy::given_up");
     clear(sh, &o.orb).await?;
     sh.orb_deleted.notify_one();
-    super::remeasure(sh);
     Ok(true)
 }

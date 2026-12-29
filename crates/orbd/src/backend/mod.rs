@@ -99,6 +99,24 @@ pub struct PlacementCandidate {
     pub pool: Option<PoolId>,
 }
 
+impl PlacementCandidate {
+    /// `bytes` of what its disk holds count as free.
+    pub fn gains(&mut self, bytes: u64) {
+        if let Some(d) = &mut self.disk {
+            d.free_bytes = d.free_bytes.saturating_add(bytes);
+            d.allocated_bytes = d.allocated_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+/// What a host is to do about its copy of an orb.
+pub enum CopyOrder<'a> {
+    /// Delete the one of this version.
+    Delete(&'a crate::model::OrbVersion),
+    /// Have one of this version, in place of any other.
+    Fetch(&'a crate::model::OrbVersion, &'a crate::model::Fetch),
+}
+
 /// Domain form of a delivery. `secrets` is secret-bearing: never logged.
 #[derive(Clone, Debug)]
 pub struct CommandDelivery {
@@ -376,8 +394,8 @@ pub trait ComputeBackend: Send + Sync {
         key: CommandKey,
     ) -> Result<(), BackendError>;
 
-    /// Disk use of each orb at `location`, by orb id, as the location last reported it
-    /// (for operators). None when the backend does not measure it.
+    /// Disk use of each orb at `location`, by orb id, as the location last reported it.
+    /// None when the backend does not measure it, or the host has yet to say after it connected.
     fn orb_disk(
         &self,
         _location: &Location,
@@ -417,16 +435,19 @@ pub trait ComputeBackend: Send + Sync {
         Vec::new()
     }
 
-    /// Tells a host to delete what it has of `orb`, unless it took a command for it later than
-    /// `generation`, or has a copy of the version `keep`; and to fetch that, if `fetch` is set.
-    /// It answers with [`BackendEvent::Copies`].
+    /// `location`'s disk as it last reported it, and the most that orbs may take of it.
+    fn disk(&self, _location: &Location) -> Option<(crate::model::DiskReport, u64)> {
+        None
+    }
+
+    /// Tells a host what to do about its copy of `orb`, unless it took a command for it later than
+    /// `generation`. It answers with [`BackendEvent::Copies`].
     fn copy_order(
         &self,
         _location: &Location,
         _orb: &crate::model::OrbDefinition,
         _generation: u64,
-        _keep: Option<&crate::model::OrbVersion>,
-        _fetch: Option<&crate::model::Fetch>,
+        _order: CopyOrder<'_>,
     ) -> Result<(), BackendError> {
         Err(BackendError::Invalid("no copies of orbs here".into()))
     }

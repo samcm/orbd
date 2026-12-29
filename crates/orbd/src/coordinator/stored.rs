@@ -3,8 +3,8 @@
 //!
 //! A copy is no orb: an agent starts it only when told which version it is, and only if it still
 //! is that one. Which hosts have one is what they say ([`BackendEvent::Copies`]). That may be
-//! out of date, so nothing rests on it but the choice of a host. A copy of anything but the
-//! version an orb is stored as is of no use any more, and its host is told to delete it.
+//! out of date, so nothing rests on it but the choice of a host. How long they stay is decided in
+//! [`super::freeing`].
 //!
 //! [`BackendEvent::Copies`]: crate::backend::BackendEvent::Copies
 
@@ -17,16 +17,20 @@ use crate::model::*;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
-/// How often a host is told again to delete a copy.
-const RESEND: Duration = Duration::from_secs(60);
 
 /// `at` has this copy of `orb`.
 pub(crate) fn add_copy(c: &Connection, orb: OrbId, at: &Location, v: &OrbVersion) -> Result<()> {
     c.execute(
-        "INSERT OR REPLACE INTO copies(orb_id, agent, version) VALUES (?1, ?2, ?3)",
-        params![orb.to_string(), super::hosts::name(at), v.0],
+        "INSERT INTO copies(orb_id, agent, version, since_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(orb_id, agent) DO UPDATE
+            SET version = excluded.version, since_ms = excluded.since_ms, fetched = 0
+            WHERE version <> excluded.version",
+        params![
+            orb.to_string(),
+            super::hosts::name(at),
+            v.0,
+            unix_ms_now() as i64
+        ],
     )?;
     Ok(())
 }
@@ -67,9 +71,15 @@ fn replace(
     copies: &[(OrbId, OrbVersion)],
 ) -> Result<()> {
     let tx = c.transaction()?;
+    let there: Vec<String> = copies.iter().map(|(o, _)| o.to_string()).collect();
     tx.execute(
-        "DELETE FROM copies WHERE agent = ?1 AND (?2 IS NULL OR orb_id = ?2)",
-        params![super::hosts::name(at), only.map(|o| o.to_string())],
+        "DELETE FROM copies WHERE agent = ?1 AND (?2 IS NULL OR orb_id = ?2)
+            AND orb_id NOT IN (SELECT value FROM json_each(?3))",
+        params![
+            super::hosts::name(at),
+            only.map(|o| o.to_string()),
+            serde_json::to_string(&there)?
+        ],
     )?;
     for (orb, v) in copies {
         add_copy(&tx, *orb, at, v)?;
@@ -112,35 +122,6 @@ fn as_stored(c: &Connection, sql: &str) -> Result<HashMap<OrbId, Vec<String>>> {
         let orb = store::get_orb(c, id)?;
         if orb.is_some_and(|o| o.location.stored().is_some_and(|v| v.0 == version)) {
             out.entry(id).or_default().push(agent);
-        }
-    }
-    Ok(out)
-}
-
-struct Useless {
-    orb: OrbRecord,
-    agent: String,
-    /// The version it is stored as.
-    keep: Option<OrbVersion>,
-}
-
-/// Copies nobody needs: of an orb that is deleted, or stored as another version by now. Not of
-/// one that runs elsewhere: until it sleeps, that is its last version. Nor of one that is not
-/// known here.
-fn useless(c: &Connection) -> Result<Vec<Useless>> {
-    let mut st = c.prepare("SELECT orb_id, agent, version FROM copies")?;
-    let rows: Vec<(String, String, String)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::new();
-    for (orb, agent, version) in rows {
-        let Some(orb) = store::get_orb(c, OrbId::parse(&orb)?)? else {
-            continue;
-        };
-        let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
-        let keep = orb.location.stored().filter(|_| !deleted).cloned();
-        if deleted || keep.as_ref().is_some_and(|v| v.0 != version) {
-            out.push(Useless { orb, agent, keep });
         }
     }
     Ok(out)
@@ -195,20 +176,17 @@ impl Core {
     ) -> Result<()> {
         let (l, v) = (at.clone(), copies.clone());
         self.db.call(move |c| replace(c, &l, only, &v)).await?;
-        // Answered: the next one need not wait.
-        let agent = super::hosts::name(&at);
-        self.copy_orders
-            .retain(|(o, a), _| *a != agent || only.is_some_and(|only| only != *o));
+        self.copies_said(&at, only);
         self.trips_reported(&at, only, &copies, failure).await
     }
 
-    /// Where a copy of `orb` as `v` is.
+    /// Where a copy of `orb` as `v` is that is to stay.
     pub(super) async fn copies_of(&self, orb: &OrbRecord, v: &OrbVersion) -> Result<Vec<Location>> {
         let (id, version) = (orb.id, v.clone());
         let agents = self.db.call(move |c| holders(c, id, &version)).await?;
         let backend_id = orb.location.backend_id();
-        Ok(agents
-            .into_iter()
+        let stay = agents.into_iter().filter(|a| !self.goes(orb.id, a));
+        Ok(stay
             .map(|a| Location::Fleet {
                 backend_id: backend_id.clone(),
                 agent_id: AgentId::new(a),
@@ -302,35 +280,4 @@ impl Core {
             )
         })))
     }
-
-    /// Has the copies deleted that nobody needs.
-    pub(super) async fn tick_copies(&mut self) -> Result<()> {
-        self.copy_orders.retain(|_, t| t.elapsed() < RESEND);
-        for u in self.db.call(|c| useless(c)).await? {
-            let Useless { orb, agent, keep } = u;
-            let key = (orb.id, agent.clone());
-            if self.copy_orders.contains_key(&key) {
-                continue;
-            }
-            let at = Location::Fleet {
-                backend_id: orb.location.backend_id().clone(),
-                agent_id: AgentId::new(agent),
-            };
-            let Some(backend) = self.backend_of(&at) else {
-                continue;
-            };
-            let (definition, generation) = (self.definition(&orb), orb.last_issued_generation);
-            // One that is away is told when it is back.
-            if backend
-                .copy_order(&at, &definition, generation, keep.as_ref(), None)
-                .is_ok()
-            {
-                self.copy_orders.insert(key, Instant::now());
-            }
-        }
-        Ok(())
-    }
 }
-
-/// Orders to delete a copy, and when each was sent.
-pub(super) type CopyOrders = HashMap<(OrbId, String), Instant>;

@@ -2787,6 +2787,162 @@ fn a_copy_without_memory() {
     }
 }
 
+const AGAIN: &str = "coordinator::freeing::again=return(2)";
+
+/// After its time a host's copy goes, and the store has the only one. One that a host fetched
+/// stays until it was of use, however short that time is.
+#[test]
+fn a_copy_goes_after_a_while() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A, B], 6, "  keep_copy_secs: 0\n");
+    let was = std::fs::read(disk(&c, A)).unwrap();
+    let id = c.orb_id("amp-1");
+    let gone = |c: &Cluster| {
+        wait_until(LONG, "no copy to be left", || {
+            info(c)["stored"] == true && !has_orb(c, A, id) && !has_orb(c, B, id)
+        });
+        assert_eq!(info(c)["copies_on"], serde_json::json!([]));
+    };
+    gone(&c);
+    store.check(&c);
+    let to = c.admin(&["orb", "move", "amp-1", "--to", B]);
+    assert_ok(&to, "sent to agent-b while it sleeps");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(info(&c)["copies_on"], serde_json::json!([B]));
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn");
+    assert!(!said(&j).contains("fetches the orb"), "{}", said(&j));
+    assert_eq!(info(&c)["agent_id"], B);
+    assert!(std::fs::read(disk(&c, B)).unwrap() == was, "the same disk");
+    // The same for one that is fetched for a wake; its agent is stopped at the worst time.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.kill_agent(B);
+    c.start_agent(B, "agent::copy::given_up=return");
+    c.wait_agent_crash(B, LONG);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    gone(&c);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn from the store alone");
+    assert!(said(&j).contains("restoring from memory checkpoint"));
+}
+
+/// The store lacks something of the orb, or does not answer: the host's copy stays past its time,
+/// and status says so. The orb still wakes from it.
+#[test]
+fn a_copy_stays_if_the_store_has_less() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 6);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    // It would be stored again at once.
+    s.with(|s| s.fail_data = true);
+    let lost = store.names("data/").pop().unwrap();
+    let was = s.with(|s| s.objects.remove(&lost)).unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{yaml}  keep_copy_secs: 0\n")).unwrap();
+    restart(&mut c, AGAIN, 1);
+    let status = |c: &Cluster| c.admin(&["status"]).stdout;
+    let says = "copies of orbs stay on their hosts";
+    wait_until(LONG, "status to say so", || status(&c).contains(says));
+    s.with(|s| s.fail = Some(503));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(status(&c).contains(says), "{}", status(&c));
+    assert!(has_orb(&c, A, c.orb_id("amp-1")));
+    s.with(|s| {
+        s.objects.insert(lost, was);
+        (s.fail, s.fail_data) = (None, false);
+    });
+    wait_until(LONG, "the copy to go once the store has all", || {
+        info(&c)["stored"] == true && !has_orb(&c, A, c.orb_id("amp-1"))
+    });
+    wait_until(LONG, "nothing more to say", || !status(&c).contains(says));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// Where a test may put what counts as `amp-1`'s files on `agent`.
+fn other_file(c: &Cluster, agent: &str) -> PathBuf {
+    let id = c.orb_id("amp-1").to_string();
+    let dir = state_dir(c, agent).join("orbs").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("file")
+}
+
+/// A host that has files of an orb, and nobody knows why, deletes them only for a copy from the
+/// store, and once that has shown that it has all of the orb.
+#[test]
+fn files_go_for_what_the_store_has() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    let file = other_file(&c, B);
+    std::fs::write(&file, "older").unwrap();
+    c.kill_agent(B);
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_data = true);
+    let lost = store.names("data/").pop().unwrap();
+    let was = s.with(|s| s.objects.remove(&lost)).unwrap();
+    let to = || c.admin(&["orb", "move", "amp-1", "--to", B]);
+    let j = to();
+    assert_ne!(j.code, 0, "{}", said(&j));
+    assert!(said(&j).contains("not in the store"), "{}", said(&j));
+    assert!(file.exists());
+    s.with(|s| {
+        s.objects.insert(lost, was);
+        s.fail_data = false;
+    });
+    wait_until(LONG, "the orb on agent-b", || to().code == 0);
+    assert!(!file.exists());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// Copies count as free space: a new orb that needs it gets it, if the store shows that it has all
+/// of theirs; else the orb is refused, and no copy goes.
+#[test]
+fn copies_make_room() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 4);
+    c.agent_env
+        .push(("ORBD_CAPACITY_DISK_GIB".into(), "9".into()));
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    make_disk(&disk(&c, A), 6);
+    let file = other_file(&c, A);
+    // Blocks that hold nothing.
+    let mut large = std::process::Command::new("fallocate");
+    large.args(["-l", "6500MiB"]).arg(&file);
+    assert!(large.status().unwrap().success());
+    c.kill_agent(A);
+    c.start_agent(A, "");
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    refused(&c.dispatch("spawn", "amp-2", &[]), "disk");
+    c.kill_coordinator();
+    store.configure(&c, "");
+    c.start_coordinator(AGAIN);
+    c.wait_connected(1);
+    begin(&c);
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    refused(&c.dispatch("spawn", "amp-2", &[]), "disk");
+    assert!(has_orb(&c, A, id));
+    s.with(|s| s.fail = None);
+    wait_until(LONG, "a new orb", || {
+        c.dispatch("spawn", "amp-2", &[]).code == 0
+    });
+    assert!(!has_orb(&c, A, id) && !file.exists());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "from the store");
+}
+
 const OFF: [(&str, &str); 1] = [("ORBD_STORE", "off")];
 
 fn stored_on(c: &Cluster, agent: &str) {

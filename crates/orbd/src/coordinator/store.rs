@@ -631,6 +631,15 @@ pub fn open_commands(c: &Connection) -> Result<Vec<(CmdRow, OrbRecord)>> {
     Ok(out)
 }
 
+/// Whether a job waits for the orb, or is at it.
+pub fn has_job(c: &Connection, orb: &OrbRecord) -> Result<bool> {
+    let sql = "SELECT 1 FROM requests
+               WHERE amp_endpoint = ?1 AND amp_orb_id = ?2 AND status <> 'finished'";
+    let i = &orb.identity;
+    Ok(c.prepare_cached(sql)?
+        .exists([i.amp_endpoint.as_str(), i.amp_orb_id.as_str()])?)
+}
+
 /// Orbs asleep (or stopped) since before `cutoff_ms` with no open command, no pending
 /// deletion and no request since the cutoff: what an idle reclaim deletes.
 pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {

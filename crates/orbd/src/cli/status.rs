@@ -656,6 +656,7 @@ Problem kinds (stable; `kind` in --json), worst first:
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
   backups_damaged     a backup is missing something in the store, or damaged there
+  copies_stay         copies of stored orbs stay on hosts: the store does not show them whole
   store_not_cleared   what is not needed any more is not deleted from the store
   store_large         the store holds more than `backup.warn_gib`
   backup_records_unreadable
@@ -1553,6 +1554,20 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 .hint("`backup.access_key_id` has to be allowed to delete".into()),
             );
         }
+        if b.copies_stay > 0 {
+            problems.push(
+                Problem::new(
+                    Severity::Warning,
+                    "copies_stay",
+                    format!(
+                        "{} copies of orbs stay on their hosts, and take room there: the store \
+                         does not show those orbs whole ({})",
+                        b.copies_stay, b.copies_stay_why
+                    ),
+                )
+                .hint("`orbd orb check-backup --all` says what is damaged".into()),
+            );
+        }
         if b.warn_bytes > 0 && b.stored_bytes > b.warn_bytes {
             problems.push(Problem::new(
                 Severity::Warning,
@@ -1680,6 +1695,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                     "not_covered": b.not_covered,
                     "waiting_since_unix_ms": since,
                     "stored_bytes": b.stored_bytes,
+                    "copies_stay": b.copies_stay,
                     "not_cleared": Some(&b.not_cleared).filter(|p| !p.is_empty()),
                     "problem": Some(&b.problem).filter(|p| !p.is_empty()),
                 })

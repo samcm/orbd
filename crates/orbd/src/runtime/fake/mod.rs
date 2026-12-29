@@ -13,7 +13,8 @@
 //!   persisted (crash point).
 //!
 //! An orb may have a payload, `<orb id>.disk`, which only tests write: it goes with the
-//! orb to another agent, as a VM's disk does.
+//! orb to another agent, as a VM's disk does. What tests put in `<state_dir>/orbs/<orb id>`
+//! counts as the orb's use of the disk, and goes when it is deleted.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
 //! `clone_disk`, `delete`, `bootstrap`, `resync`.
@@ -593,6 +594,7 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::delete", |a| Err(RuntimeError::Other(injected(a))));
         let _ = std::fs::remove_file(payload_file(&self.state_dir, orb));
         let _ = std::fs::remove_file(memory_file(&self.state_dir, orb));
+        let _ = std::fs::remove_dir_all(self.state_dir.join("orbs").join(orb.to_string()));
         self.update(orb, |st| {
             let existed = st.disk || st.running;
             st.disk = false;
