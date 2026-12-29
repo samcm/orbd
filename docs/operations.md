@@ -24,7 +24,7 @@ lacks disk needs you to delete sleeping orbs.
 | Update with another Firecracker, QEMU or guest kernel | kept | lost once |
 | Crash or power cut | kept, except the last writes | lost |
 | Host lost, orb in the [store](store.md) | kept | kept on a [like host](store.md#keep-programs-across-hosts) |
-| Host lost, orb used since it was stored | as it was stored | as it was stored |
+| Host lost, orb used since it was stored | as it was stored | same, if it woke less than a day ago |
 | Host lost, orb not in the store | lost | lost |
 | Coordinator lost without a copy, orb in the store | kept | lost |
 | Orb deleted, was in the store | for a day, by `orbd orb restore --deleted` | same |
@@ -65,8 +65,9 @@ Running orbs go on without it. None starts, wakes or sleeps until it is back.
    `provider:`.
 3. If its address changed, start the agents with `-e ORBD_COORDINATOR_URL=<url>`, and list it in
    `extra_urls`.
-4. Once all agents are connected, follow `orbd status`. Then put `provider:` back and restart. **Not
-   earlier:** a message to an orb that is newer than the copy starts an empty one.
+4. Once all agents are connected, follow `orbd status`. With a store, wait until it no longer says that
+   orbs are not backed up. Then put `provider:` back and restart. **Not earlier:** a message to an orb
+   that is newer than the copy starts an empty one, or an old state of it.
 
 **Without a copy:**
 
