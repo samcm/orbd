@@ -152,6 +152,8 @@ pub struct Core {
     pub(super) backups: Option<crate::backend::fleet::backup::Handle>,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
+    /// The unknown orbs, likewise.
+    pub unknown_views: super::found::Views,
 }
 
 /// Placement and lifecycle policy from the coordinator config.
@@ -258,6 +260,7 @@ impl Core {
             listing: HashMap::new(),
             backups: None,
             move_views: Default::default(),
+            unknown_views: Default::default(),
             db,
             key,
             epoch,
@@ -418,17 +421,24 @@ impl Core {
                 force,
                 reply,
             } => {
+                // Its thread may have another orb by now, which is known.
+                let unknown = match delete {
+                    true => Ok(false),
+                    false => self.has_unknown(&amp_orb_id, &agent).await,
+                };
                 let r = match self.orb_named(&amp_orb_id).await {
-                    Ok(Ok(orb)) => self.order_copy(orb, agent, delete, force, reply).await,
-                    Ok(Err(status)) if !delete && status.code() == tonic::Code::NotFound => {
-                        let taken = self.locate_found(&amp_orb_id, &agent).await;
+                    Ok(Ok(orb)) if matches!(unknown, Ok(false)) => {
+                        self.order_copy(orb, agent, delete, force, reply).await
+                    }
+                    Ok(Err(status)) if delete || status.code() != tonic::Code::NotFound => {
+                        let _ = reply.send(Err(status));
+                        Ok(())
+                    }
+                    Ok(_) => {
+                        let taken = self.locate_found(&amp_orb_id, &agent, force).await;
                         taken.map(|r| {
                             let _ = reply.send(r.map_err(GrpcStatus::failed_precondition));
                         })
-                    }
-                    Ok(Err(status)) => {
-                        let _ = reply.send(Err(status));
-                        Ok(())
                     }
                     Err(e) => Err(e),
                 };

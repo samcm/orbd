@@ -243,8 +243,13 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .map(|w| wake::Waker::start(w, core_tx.clone())),
     );
     core.backups = Some(admin.backups());
+    if config.backup.is_some() {
+        let begin = |c: &mut _| store::expect_hosts(c, crate::model::unix_ms_now());
+        db_for_admin.call(begin).await?;
+    }
     core.recover().await.context("recovering commands")?;
     let moves = core.move_views.clone();
+    let unknown = core.unknown_views.clone();
 
     let threads = match &config.amp_api_token_file {
         Some(f) => Some(crate::amp::threads::spawn(
@@ -267,6 +272,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         offerings: offerings_arc.clone(),
         threads,
         moves,
+        unknown,
         backups: admin.backups(),
     });
     // The admin socket first: once the dispatch socket exists, both accept.

@@ -73,8 +73,10 @@ CREATE TABLE IF NOT EXISTS backups (
     -- and found right.
     damaged_ms INTEGER,
     checked_ms INTEGER,
-    -- The agent that restored the orb from it, and so has seen all of it.
+    -- The agent that restored the orb from it, and so has seen all of it; and when the store
+    -- came to say so.
     restored_on TEXT,
+    restored_ms INTEGER,
     -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
     orb_json TEXT NOT NULL
 );

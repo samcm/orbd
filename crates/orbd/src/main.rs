@@ -145,6 +145,14 @@ enum AgentCommand {
         #[command(flatten)]
         coordinator: CoordinatorArgs,
     },
+    /// Say that every host that has orbs is connected again, after the coordinator's state was
+    /// lost and a new one set up with the same backup store. Until then it makes no new orbs
+    /// (`orbd status` says so): a thread's orb may be on a host that is not back yet.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    ConfirmHosts {
+        #[command(flatten)]
+        coordinator: CoordinatorArgs,
+    },
     /// Open a closed agent again.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Open {
@@ -657,6 +665,12 @@ fn main() -> anyhow::Result<()> {
             ..
         } => run_cli(&rt, false, async {
             orbd::cli::status::agent_close(&socket(&coordinator)?, &agent_id).await
+        }),
+        Command::Agent {
+            manage: Some(AgentCommand::ConfirmHosts { coordinator }),
+            ..
+        } => run_cli(&rt, false, async {
+            orbd::cli::orbs::confirm_hosts(&socket(&coordinator)?).await
         }),
         Command::Agent {
             manage:

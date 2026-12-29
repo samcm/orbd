@@ -81,9 +81,9 @@ impl Backups {
         Ok(all)
     }
 
-    /// Makes this coordinator the owner. `use_bucket`: though another one is
-    /// since it was.
-    pub(super) async fn claim(&self, db: &Db, use_bucket: bool) -> Result<()> {
+    /// Makes this coordinator the owner. `use_bucket`: though another one is since it was.
+    /// Whether any other ever was.
+    pub(super) async fn claim(&self, db: &Db, use_bucket: bool) -> Result<bool> {
         let new = hex::encode(crypto::random::<16>()?);
         let me: String = db
             .call(move |c| {
@@ -96,18 +96,23 @@ impl Backups {
             })
             .await?;
         let all = self.owners().await?;
+        let others = all.iter().any(|o| o.who != me);
         let mine = self.now().claimed.clone();
         if let Some(last) = all.last() {
             if mine.as_ref().is_some_and(|m| m.name == last.name) {
                 self.now().claim = mine;
-                return Ok(());
+                return Ok(others);
             }
             let was = mine.is_some() || (last.who != me && all.iter().any(|o| o.who == me));
             if was && !use_bucket {
                 return Err(displaced(last));
             }
         }
-        let number = all.last().map_or(0, |o| o.number) + 1;
+        // The owners' objects may be lost: the records say, too, who was there.
+        let records = self.remote.list("records/").await?;
+        let seqs = records.iter().filter_map(|(n, _)| super::parse_name(n));
+        let wrote = seqs.map(|(_, seq, _)| seq / SPAN).max();
+        let number = all.last().map(|o| o.number).max(wrote).unwrap_or(0) + 1;
         let nonce = hex::encode(crypto::random::<8>()?);
         let name = format!("{PREFIX}{number:06}-{me}-{}-{nonce}", unix_ms_now());
         self.remote.put(&name, b"{}".as_slice().into()).await?;
@@ -122,7 +127,7 @@ impl Backups {
         }
         self.now().claim = Some(claim);
         tracing::info!(number, "this coordinator writes to the backup store");
-        Ok(())
+        Ok(others)
     }
 
     /// Whether the store is open, and this coordinator the one that writes to it as far as it

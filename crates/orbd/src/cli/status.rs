@@ -573,6 +573,9 @@ Problem kinds (stable; `kind` in --json), worst first:
   pool_unused         an agent is in a pool that no orb type uses, so it gets no new orbs
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
+  hosts_not_confirmed a new coordinator makes no new orbs until an operator says that all hosts
+                      are back (error)
+  orbs_unknown        agents have orbs that the coordinator does not know
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
   backups_damaged     a backup is missing something in the store, or damaged there
@@ -759,12 +762,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 Problem::new(
                     Severity::Warning,
                     "orb_copy",
-                    format!("{id} is on {host}; {at} also has a copy of it, which is never used"),
+                    format!(
+                        "{id} is on {host}; {at} also has a copy of it, which is not used and may \
+                         have work that the orb does not"
+                    ),
                 )
                 .agent(at)
                 .orbs([id])
                 .hint(format!(
-                    "see that the orb on {host} is the one you want, then delete the other: `orbd orb delete-copy {id} --on {at}` (it asks {host} first)"
+                    "`orbd orb locate {id} --on {host}` prints what each agent has, and when it \
+                     was last used; README, \"Restored backups\", says how a copy goes"
                 )),
             );
         }
@@ -1257,6 +1264,32 @@ fn left_behind(agents: &[AgentJson], orbs: &[OrbJson], now: u64) -> Vec<Problem>
     .collect()
 }
 
+/// What a new coordinator, or one on an old database, does not know, by agent.
+fn unknown_orbs(unknown: &[pb::UnknownOrb], orbs: &[OrbJson]) -> Vec<Problem> {
+    let mut by: BTreeMap<&str, Vec<&pb::UnknownOrb>> = BTreeMap::new();
+    for u in unknown {
+        by.entry(&u.agent_id).or_default().push(u);
+    }
+    let problem = |(at, all): (&str, Vec<&pb::UnknownOrb>)| {
+        let line = |u: &&pb::UnknownOrb| match &*u.amp_orb_id {
+            "" => u.orb_id.clone(),
+            amp if orbs.iter().any(|o| o.amp_orb_id == amp) => {
+                format!("{amp} (whose thread has another orb by now)")
+            }
+            amp => amp.to_owned(),
+        };
+        let list = all.iter().map(line).collect::<Vec<_>>().join(", ");
+        let message = format!("{at} has orbs that the coordinator does not know: {list}");
+        Problem::new(Severity::Warning, "orbs_unknown", message)
+            .agent(at)
+            .orbs(all.iter().map(|u| &*u.amp_orb_id).filter(|a| !a.is_empty()))
+            .hint(format!(
+                "once every host is connected, `orbd orb locate <orb> --on {at}` takes one over"
+            ))
+    };
+    by.into_iter().map(problem).collect()
+}
+
 /// How the backups are, in one line.
 fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
     let mut out = format!(
@@ -1328,6 +1361,16 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .map(|b| not_configured(b, &orbs)),
     );
     problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
+    if listed.hosts_unconfirmed_since_unix_ms > 0 {
+        let what = "this coordinator is new, and orbs may be on hosts that are not back yet: it \
+                    makes no new orbs";
+        problems.push(
+            Problem::new(Severity::Error, "hosts_not_confirmed", what.into()).hint(
+                "`orbd agent confirm-hosts` once every host that has orbs is connected".into(),
+            ),
+        );
+    }
+    problems.extend(unknown_orbs(&listed.unknown, &orbs));
     if let Some(b) = listed.backups.as_ref().filter(|b| !b.problem.is_empty()) {
         problems.push(Problem::new(
             Severity::Error,
@@ -1978,7 +2021,7 @@ mod tests {
         );
         let hint = p[0].hint.as_ref().unwrap();
         assert!(
-            hint.contains("`orbd orb delete-copy amp-1 --on agent-b`"),
+            hint.contains("`orbd orb locate amp-1 --on agent-a`") && !hint.contains("delete"),
             "{hint}"
         );
     }

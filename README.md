@@ -618,7 +618,8 @@ and before you remove an agent: each says what it has as it connects.
   makes that agent's the orb. It wants `--force` when another agent has a newer copy or cannot
   be asked (it is away, or its orbd is too old; agents that do not run such orbs do not count),
   and refuses while another agent runs the orb. Start all agents first.
-- Other copies stay, unused; `orbd status` shows them. `orbd orb delete-copy <amp orb id> --on
+- Other copies stay, unused; `orbd status` shows them. One may have work that the orb does not:
+  see first what `locate` prints. `orbd orb delete-copy <amp orb id> --on
   <agent>` deletes one once the orb's own agent confirms that it has the orb, at least as
   recent. If there is no copy, it says so, and it leaves files that the agent's records do not
   explain. It wants `--force` unless the two agents or the coordinator know of the move by
@@ -905,6 +906,7 @@ used otherwise, there are no backups and `orbd status` says why.
 **First use.** An empty bucket may be a mistyped name, so orbd begins with one only when told
 to: `orbd orb backups --use-bucket`. The same goes for a bucket that has none of the backups
 made so far. A new coordinator, which knows no orb yet, creates none before it has read the bucket.
+If the bucket was never used, it then does; if it was, see "A lost coordinator" below.
 
 **Keep a copy of the key file somewhere else.** It is made at the first use, which prints where
 it is. Everything in the bucket is encrypted with it, and without it nothing there can be read.
@@ -968,17 +970,22 @@ names the orbs that were on a removed agent.
    what the store has.
 4. For each host that is left, `orbd join-token <agent>` with the name it had, and restart its agent
    with that as `ORBD_JOIN`. It enrolls with the new coordinator and keeps its orbs.
-   Connect all of them: an orb without a backup is not known until its host is there.
-5. An orb whose last backup was made on the host that has it is taken over by itself, within
-   seconds. For any other, a message to its thread fails and says which agent has the orb;
-   `orbd orb locate <orb> --on <agent>` takes it over.
-6. Restore the orbs of hosts that are gone: `orbd orb restore <orb> --to <agent>
+   Connect all of them: an orb without a backup is not known until its host is there. Until step
+   6 the new coordinator therefore makes no new orbs, and `orbd status` says so.
+5. An orb whose last backup was made on the host that has it, or that was restored there, is taken
+   over by itself, within seconds, unless it was used since and the host does not know of it.
+   `orbd status` lists the others that hosts have, and a message to such a thread fails and says
+   which agent has the orb; `orbd orb locate <orb> --on <agent>` takes it over. It wants `--force`
+   if that may be an old copy.
+6. `orbd agent confirm-hosts`, once every host that has orbs is connected. New orbs are made from
+   then on; a thread whose orb is on a host that you left out gets a new, empty one.
+7. Restore the orbs of hosts that are gone: `orbd orb restore <orb> --to <agent>
    --old-host-off --lose-changes`. The first flag says that every host which could have the
    orb and is not connected is off. The second is always needed here: the store says when an
    orb was used after its backup, but if it says nothing, that may only not have got there.
 
-A thread that has an orb on some agent or in the store never gets a new one by itself.
-`orbd orb delete --force <orb>` lets it start over.
+A thread that has an orb on a connected agent or in the store never gets a new one by itself.
+`orbd orb delete --force <orb>` lets it start over, after step 6.
 
 ### Swapping an orb
 

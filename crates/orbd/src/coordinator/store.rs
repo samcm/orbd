@@ -377,10 +377,28 @@ pub fn reserve_running(c: &Connection, orb: OrbId, r: Resources) -> Result<()> {
     Ok(())
 }
 
-/// Whether this database has never known an orb.
-pub fn is_blank(c: &Connection) -> Result<bool> {
-    let get = "SELECT NOT EXISTS (SELECT 1 FROM orbs)";
-    Ok(c.query_row(get, [], |r| r.get(0))?)
+/// Since when this new coordinator has to do with orbs it does not know; 0: it has not.
+const HOSTS: &str = "hosts_unconfirmed_ms";
+
+/// At the start, where there is a backup store: in a database that never knew an orb, no new
+/// ones are made ([`hosts_unconfirmed`]) until the store turns out never to have been used, or an
+/// operator says that all hosts are back ([`confirm_hosts`]).
+pub fn expect_hosts(c: &Connection, now: u64) -> Result<()> {
+    let sql = "INSERT OR IGNORE INTO meta(key, value)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM orbs)";
+    c.execute(sql, params![HOSTS, now as i64])?;
+    Ok(())
+}
+
+pub fn confirm_hosts(c: &Connection) -> Result<()> {
+    c.execute("UPDATE meta SET value = 0 WHERE key = ?1", [HOSTS])?;
+    Ok(())
+}
+
+pub fn hosts_unconfirmed(c: &Connection) -> Result<Option<u64>> {
+    let get = "SELECT value FROM meta WHERE key = ?1 AND value > 0";
+    let since: Option<i64> = c.query_row(get, [HOSTS], |r| r.get(0)).optional()?;
+    Ok(since.map(|t| t as u64))
 }
 
 pub fn get_command(c: &Connection, op: OperationId) -> Result<Option<CmdRow>> {

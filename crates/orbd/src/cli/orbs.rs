@@ -1232,6 +1232,16 @@ pub async fn backups(socket: &Path, json: bool) -> Result<String, CliError> {
     Ok(out)
 }
 
+/// `orbd agent confirm-hosts`.
+pub async fn confirm_hosts(socket: &Path) -> Result<String, CliError> {
+    orbs_client(socket)
+        .await?
+        .confirm_hosts(pb::ConfirmHostsRequest {})
+        .await
+        .map_err(|s| CliError::from_status(&s, None))?;
+    Ok("all hosts are back: new orbs are made from now on\n".into())
+}
+
 /// `orbd orb backups --use-bucket`.
 pub async fn use_bucket(socket: &Path, json: bool) -> Result<String, CliError> {
     let r = orbs_client(socket)

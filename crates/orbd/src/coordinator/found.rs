@@ -1,19 +1,29 @@
 //! Orbs that an agent has and this database does not know: it is a new coordinator's, or an
 //! older copy.
 //!
-//! One whose last record in the backup store names that agent is taken over by itself. Any
-//! other takes an operator's word (`orbd orb locate <orb> --on <agent>`): the agent may have
-//! an old copy, and which orbs it has is all it is trusted with. Until then, and while the
-//! store has a backup of a thread's orb that no agent reported, a spawn for the thread is
-//! refused: a new orb would hide the one it has.
+//! One that the backup store places on that agent is taken over by itself, unless the store
+//! knows of a use that the agent does not ([`doubt`]). Any other takes an operator's word
+//! (`orbd orb locate <orb> --on <agent>`): the agent may have an old copy, and which orbs it has
+//! is all it is trusted with. Until then, and while the store has a backup of a thread's orb
+//! that no agent reported, a spawn for the thread is refused: a new orb would hide the one it
+//! has.
+//!
+//! Nor does a new coordinator make any new orb until an operator says that all hosts are back
+//! ([`store::hosts_unconfirmed`]): an orb without a backup is not known before its host is.
 
 use super::core::{Core, demand};
 use super::moves::{self, name};
 use super::store;
 use crate::backend::fleet::backup;
+use crate::backend::fleet::backup::Known;
 use crate::model::*;
 use anyhow::Result;
+use orbd_proto::control::v1 as pb;
 use rusqlite::TransactionBehavior;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+pub type Views = Arc<Mutex<Vec<pb::UnknownOrb>>>;
 
 /// What an agent said of an orb that is not known here.
 #[derive(Clone, Debug)]
@@ -25,19 +35,71 @@ pub(super) struct Unknown {
     pub definition: Option<OrbDefinition>,
 }
 
+/// Why what `at` has may be older than the orb, by what the store says of that.
+fn doubt(k: &Known, at: &Location, u: &Unknown) -> Option<String> {
+    if k.restored && k.home != name(at) {
+        let on = match &*k.home {
+            "" => "another agent",
+            home => home,
+        };
+        return Some(format!("the orb was restored on {on} after it was there"));
+    }
+    if k.used_after.is_some_and(|g| u.generation <= g) {
+        return Some("the orb was used after what that agent knows of".into());
+    }
+    (u.generation < k.orb.observation.generation)
+        .then(|| "the orb's last backup is newer than that".into())
+}
+
 impl Core {
-    /// Takes over the orbs that the store's records place where they are.
+    /// The agents other than `at` that say they have the orb, and may have it as it is.
+    fn others(&self, at: &Location, id: OrbId, k: Option<&Known>) -> Vec<String> {
+        let all = self.unknown_orbs.iter();
+        let others = all.filter(|((l, o), u)| {
+            *o == id && l != at && k.is_none_or(|k| doubt(k, l, u).is_none())
+        });
+        others.map(|((l, _), _)| name(l)).collect()
+    }
+
+    /// The thread's orbs among those that are not known here.
+    fn unknown_of<'a>(
+        &'a self,
+        amp: &AmpOrbId,
+        known: &HashMap<OrbId, Known>,
+    ) -> Vec<(&'a Location, OrbId, &'a Unknown)> {
+        let all = self.unknown_orbs.iter();
+        let ours = all.filter(|((_, id), u)| {
+            let said = |d: &OrbDefinition| d.identity.amp_orb_id == *amp;
+            known.contains_key(id) || u.definition.as_ref().is_some_and(said)
+        });
+        ours.map(|((at, id), u)| (at, *id, u)).collect()
+    }
+
+    /// Whether `agent` says that it has an orb of the thread which is not known here.
+    pub(super) async fn has_unknown(&self, amp: &AmpOrbId, agent: &AgentId) -> Result<bool> {
+        let thread = amp.as_str().to_owned();
+        let known = move |c: &mut _| backup::unknown(c, Some(&thread));
+        let known = self.db.call(known).await?;
+        let mut found = self.unknown_of(amp, &known).into_iter();
+        Ok(found.any(|(at, ..)| name(at) == agent.as_str()))
+    }
+
+    /// Takes over the orbs that the store's records place where they are, and tells the
+    /// operators' API of the others.
     pub(super) async fn take_over_found(&mut self) -> Result<()> {
         if self.unknown_orbs.is_empty() {
+            self.unknown_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             return Ok(());
         }
         let known = self.db.call(|c| backup::unknown(c, None)).await?;
         let mut due = Vec::new();
         for ((at, id), u) in &self.unknown_orbs {
             let Some(k) = known.get(id) else { continue };
-            let alone = self.unknown_orbs.keys().filter(|(_, o)| o == id).count() == 1;
-            let old = u.generation < k.orb.observation.generation;
-            if k.orb.location == *at && !k.deleted && !u.saved && alone && !old {
+            let sure = doubt(k, at, u).is_none() && self.others(at, *id, Some(k)).is_empty();
+            if k.home == name(at) && !k.deleted && !u.saved && sure {
                 due.push((at.clone(), k.orb.clone()));
             }
         }
@@ -46,6 +108,18 @@ impl Core {
                 tracing::debug!(%why, "an orb is not taken over");
             }
         }
+        let left = self.unknown_orbs.iter().map(|((at, id), u)| {
+            let said = u.definition.as_ref().map(|d| &d.identity);
+            let amp = known.get(id).map(|k| &k.orb.identity).or(said);
+            pb::UnknownOrb {
+                agent_id: name(at),
+                orb_id: id.to_string(),
+                amp_orb_id: amp.map_or_else(String::new, |i| i.amp_orb_id.to_string()),
+            }
+        });
+        let mut left: Vec<_> = left.collect();
+        left.sort_by(|a, b| (&a.agent_id, &a.amp_orb_id).cmp(&(&b.agent_id, &b.amp_orb_id)));
+        *self.unknown_views.lock().unwrap_or_else(|e| e.into_inner()) = left;
         Ok(())
     }
 
@@ -82,7 +156,12 @@ impl Core {
                 let (ep, amp) = (i.amp_endpoint.as_str(), i.amp_orb_id.as_str());
                 if let Some(o) = store::get_orb_by_identity(&tx, ep, amp)? {
                     if !matches!(o.observation.state.last_known(), StableOrbState::Deleted) {
-                        return Ok(Err(format!("the thread has another orb, {}", o.id)));
+                        return Ok(Err(format!(
+                            "the thread has another orb by now, {} on {}. If that one is not \
+                             needed, `orbd orb delete --force {amp}` it first",
+                            o.id,
+                            name(&o.location)
+                        )));
                     }
                     store::retire_orb(&tx, o.id)?;
                 }
@@ -118,6 +197,7 @@ impl Core {
         &mut self,
         amp: &AmpOrbId,
         agent: &AgentId,
+        force: bool,
     ) -> Result<std::result::Result<String, String>> {
         let thread = amp.as_str().to_owned();
         let known = self
@@ -125,14 +205,25 @@ impl Core {
             .call(move |c| backup::unknown(c, Some(&thread)))
             .await?;
         let mut found = Vec::new();
-        for ((at, id), u) in &self.unknown_orbs {
+        for (at, id, u) in self.unknown_of(amp, &known) {
             if name(at) != agent.as_str() {
                 continue;
             }
-            let d = u.definition.as_ref();
-            if let Some(k) = known.get(id) {
+            let k = known.get(&id);
+            let others = self.others(at, id, k).join(", ");
+            let why = match others.is_empty() {
+                true => k.and_then(|k| doubt(k, at, u)),
+                false => Some(format!("{others} has it too, by what is said there")),
+            };
+            if let Some(why) = why.filter(|_| !force) {
+                return Ok(Err(format!(
+                    "{agent} may have an old copy: {why}. Connect every host that may have the \
+                     orb first; --force takes the one on {agent}"
+                )));
+            }
+            if let Some(k) = k {
                 found.push((at.clone(), k.orb.clone()));
-            } else if let Some(d) = d.filter(|d| d.identity.amp_orb_id == *amp) {
+            } else if let Some(d) = &u.definition {
                 let orb = OrbRecord {
                     id: d.id,
                     identity: d.identity.clone(),
@@ -164,20 +255,37 @@ impl Core {
     /// it.
     pub(super) async fn found_of(&self, amp: &AmpOrbId) -> Result<Option<String>> {
         let thread = amp.as_str().to_owned();
-        let (known, blank) = self
+        let (known, unconfirmed) = self
             .db
-            .call(move |c| Ok((backup::unknown(c, Some(&thread))?, store::is_blank(c)?)))
+            .call(move |c| {
+                let known = backup::unknown(c, Some(&thread))?;
+                Ok((known, store::hosts_unconfirmed(c)?.is_some()))
+            })
             .await?;
-        for ((at, id), u) in &self.unknown_orbs {
-            let of_it = |d: &OrbDefinition| d.identity.amp_orb_id == *amp;
-            let ours = known.contains_key(id) || u.definition.as_ref().is_some_and(of_it);
-            if ours && !known.get(id).is_some_and(|k| k.deleted) {
-                let at = name(at);
+        let mut found = Vec::new();
+        for (at, id, u) in self.unknown_of(amp, &known) {
+            let k = known.get(&id);
+            if !k.is_some_and(|k| k.deleted) {
+                found.push((k.and_then(|k| doubt(k, at, u)), name(at)));
+            }
+        }
+        // First those that may well be the orb.
+        found.sort();
+        match found.into_iter().next() {
+            Some((None, at)) => {
                 return Ok(Some(format!(
                     "{at} has an orb of this thread, which this coordinator does not know: \
                      `orbd orb locate {amp} --on {at}` takes it over"
                 )));
             }
+            Some((Some(why), at)) => {
+                return Ok(Some(format!(
+                    "{at} has an orb of this thread, but it may be an old copy: {why}. Connect \
+                     every host that may have the orb; `orbd orb locate {amp} --on <agent>` takes \
+                     one over"
+                )));
+            }
+            None => {}
         }
         if let Some(k) = known.values().find(|k| !k.deleted) {
             let ago = crate::cli::age(unix_ms_now().saturating_sub(k.rest_ms));
@@ -186,14 +294,20 @@ impl Core {
                  agent, or bring the orb back from its backup, made {ago} ago (`orbd orb restore \
                  {amp} --to <agent>`), or let the thread start over (`orbd orb delete --force \
                  {amp}`)",
-                name(&k.orb.location)
+                k.home
             )));
         }
-        let reads = self.backups.as_ref().is_some_and(|b| !b.is_ready());
-        Ok((blank && reads).then(|| {
-            "this coordinator is new, and has yet to read in the backup store which orbs there \
-             are (see `orbd status`)"
-                .into()
+        let Some(b) = self.backups.as_ref().filter(|b| b.is_configured()) else {
+            return Ok(None);
+        };
+        Ok(unconfirmed.then(|| match b.is_ready() {
+            false => "this coordinator is new, and has yet to read in the backup store which orbs \
+                 there are (see `orbd status`)"
+                .into(),
+            true => "this coordinator is new, and the thread may have an orb on a host that is \
+                 not back yet: there are no new orbs until an operator says that all are \
+                 (`orbd agent confirm-hosts`)"
+                .into(),
         }))
     }
 

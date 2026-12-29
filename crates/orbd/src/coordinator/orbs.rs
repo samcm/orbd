@@ -37,6 +37,7 @@ pub struct OrbsService {
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
     pub(super) providers_down: crate::amp::provider::Down,
+    pub(super) unknown: super::found::Views,
     pub(super) backups: crate::backend::fleet::backup::Handle,
 }
 
@@ -89,6 +90,10 @@ impl Orbs for OrbsService {
         let records: Vec<OrbRecord> = live.iter().map(|(o, ..)| o.clone()).collect();
         let orbs = self.infos(&snap, &live).await;
         let missing = super::on_missing_backends(&live, |b| self.backends.contains_key(b));
+        let unconfirmed = match self.backups.is_configured() {
+            true => self.db.call(|c| store::hosts_unconfirmed(c)).await,
+            false => Ok(None),
+        };
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             missing_backends: missing.into_keys().collect(),
@@ -110,6 +115,12 @@ impl Orbs for OrbsService {
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
             backups: self.backups.status(&records, &snap.backups).1,
+            unknown: self
+                .unknown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            hosts_unconfirmed_since_unix_ms: unconfirmed.map_err(internal)?.unwrap_or(0),
         }))
     }
 
@@ -287,6 +298,20 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::UseBucketResponse>, Status> {
         let key_file = self.backups.use_bucket().await?;
         Ok(Response::new(pb::UseBucketResponse { key_file }))
+    }
+
+    async fn confirm_hosts(
+        &self,
+        _: Request<pb::ConfirmHostsRequest>,
+    ) -> Result<Response<pb::ConfirmHostsResponse>, Status> {
+        // It may name orbs that no agent has.
+        if self.backups.is_configured() {
+            self.backups.read()?;
+        }
+        let confirm = |c: &mut _| store::confirm_hosts(c);
+        self.db.call(confirm).await.map_err(internal)?;
+        tracing::warn!("an operator says that all hosts are back: new orbs are made again");
+        Ok(Response::new(pb::ConfirmHostsResponse {}))
     }
 
     async fn list_backups(

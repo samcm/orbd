@@ -135,6 +135,8 @@ pub struct Record {
 struct Mark {
     version: u32,
     at_ms: u64,
+    /// The one that restored the orb from it.
+    agent: Option<String>,
 }
 
 /// A whole backup, and what became of the orb since, as far as the store says.
@@ -247,6 +249,9 @@ pub struct Row {
     pub damaged_ms: Option<u64>,
     /// When all of it was last read and found right.
     pub checked_ms: Option<u64>,
+    /// The agent that restored the orb from it, and when the store came to say so.
+    restored_on: Option<String>,
+    restored_ms: Option<u64>,
 }
 
 impl Row {
@@ -262,7 +267,7 @@ impl Row {
 }
 
 const ROW: &str = "name, orb_id, amp_orb_id, agent, generation, rest_ms, used_bytes, used_ms, \
-     deleted_ms, damaged_ms, checked_ms";
+     deleted_ms, damaged_ms, checked_ms, restored_on, restored_ms";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
@@ -282,6 +287,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         deleted_ms: when(8)?,
         damaged_ms: when(9)?,
         checked_ms: when(10)?,
+        restored_on: r.get(11)?,
+        restored_ms: when(12)?,
     })
 }
 
@@ -308,7 +315,7 @@ fn last_record(
                 AND (?3 IS NULL OR agent = ?3 OR restored_on = ?3)
              ORDER BY seq DESC LIMIT 1"
         );
-        let get = |r: &rusqlite::Row| Ok((row(r)?, r.get(11)?));
+        let get = |r: &rusqlite::Row| Ok((row(r)?, r.get("sealed")?));
         let by = by.as_ref().map(AgentId::as_str);
         Ok(
             c.query_row(&sql, params![orb.to_string(), complete, by], get)
@@ -332,34 +339,42 @@ pub(crate) struct Known {
     pub orb: OrbRecord,
     pub rest_ms: u64,
     pub deleted: bool,
+    /// The agent that has it by the store: the last to restore it or to back it up.
+    pub home: String,
+    pub restored: bool,
+    /// It was used after this command.
+    pub used_after: Option<u64>,
 }
 
 /// Of these orbs, or of the thread `amp`: those that this database has backups of, but does
 /// not know.
 pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId, Known>> {
     let mut st = c.prepare_cached(
-        "SELECT orb_json, rest_ms, (SELECT d.deleted_ms FROM backups d
-             WHERE d.orb_id = b.orb_id ORDER BY complete DESC, seq DESC LIMIT 1) IS NOT NULL
-         FROM backups b WHERE (?1 IS NULL OR amp_orb_id = ?1)
+        // What became of the orb is said of its last whole one.
+        "SELECT b.orb_json, b.rest_ms, w.deleted_ms IS NOT NULL, coalesce(w.restored_on, b.agent),
+            w.restored_on IS NOT NULL, iif(w.used_ms IS NULL, NULL, w.generation)
+         FROM backups b JOIN backups w ON w.name = (SELECT name FROM backups d
+             WHERE d.orb_id = b.orb_id ORDER BY complete DESC, seq DESC LIMIT 1)
+         WHERE (?1 IS NULL OR b.amp_orb_id = ?1)
             AND NOT EXISTS (SELECT 1 FROM orbs o WHERE o.id = b.orb_id)
-         ORDER BY seq",
+         ORDER BY b.seq",
     )?;
     let rows = st.query_map([amp], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?))
+        let used: Option<i64> = r.get(5)?;
+        let known = |orb| Known {
+            orb,
+            rest_ms: r.get::<_, i64>(1).unwrap_or_default() as u64,
+            deleted: r.get(2).unwrap_or_default(),
+            home: r.get(3).unwrap_or_default(),
+            restored: r.get(4).unwrap_or_default(),
+            used_after: used.map(|n| n as u64),
+        };
+        Ok(serde_json::from_str(&r.get::<_, String>(0)?).map(known))
     })?;
     let mut out = HashMap::new();
     for r in rows {
-        let (orb, rest_ms, deleted) = r?;
-        let orb: OrbRecord = serde_json::from_str(&orb)?;
-        let rest_ms = rest_ms as u64;
-        out.insert(
-            orb.id,
-            Known {
-                orb,
-                rest_ms,
-                deleted,
-            },
-        );
+        let known = r??;
+        out.insert(known.orb.id, known);
     }
     Ok(out)
 }
@@ -449,6 +464,7 @@ enum Kind {
     Part,
     Used,
     Deleted,
+    Restored,
 }
 
 /// `records/<scope>/<seq>-<id>-<kind>`: its scope, number and kind.
@@ -461,20 +477,30 @@ fn parse_name(name: &str) -> Option<(&str, u64, Kind)> {
         "part" => Kind::Part,
         "used" => Kind::Used,
         "deleted" => Kind::Deleted,
+        "restored" => Kind::Restored,
         _ => return None,
     };
     (parts.next().is_none()).then_some((scope, seq.parse().ok()?, kind))
 }
 
 /// The name of what is said of the whole record `full`.
-fn mark_name(full: &str, deleted: bool) -> String {
-    let kind = if deleted { "deleted" } else { "used" };
+fn mark_name(full: &str, kind: Kind) -> String {
+    let kind = match kind {
+        Kind::Deleted => "deleted",
+        Kind::Restored => "restored",
+        _ => "used",
+    };
     format!("{}-{kind}", full.strip_suffix("-full").unwrap_or(full))
 }
 
-/// What the store does not say yet of orbs that have a backup: its name, whether the orb was
-/// deleted (else used), and when.
-fn unmarked(c: &Connection) -> Result<Vec<(String, bool, u64)>> {
+/// What the store does not say yet of orbs that have a backup: its name and what became of the
+/// orb.
+fn unmarked(c: &Connection) -> Result<Vec<(String, Kind, Mark)>> {
+    let mark = |at_ms, agent| Mark {
+        version: RECORD,
+        at_ms,
+        agent,
+    };
     let mut out = Vec::new();
     for (id, row) in last_backups(c)? {
         if row.deleted_ms.is_some() {
@@ -484,22 +510,33 @@ fn unmarked(c: &Connection) -> Result<Vec<(String, bool, u64)>> {
             continue;
         };
         let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
+        if row.restored_on.is_some() && row.restored_ms.is_none() {
+            let m = mark(unix_ms_now(), row.restored_on);
+            out.push((row.name.clone(), Kind::Restored, m));
+        }
         if row.used_ms.is_none()
             && let Some(at) = store::used_since(c, id, row.generation)?
         {
-            out.push((row.name.clone(), false, at));
+            out.push((row.name.clone(), Kind::Used, mark(at, None)));
         }
         if deleted {
-            out.push((row.name, true, orb.observation.observed_at_unix_ms));
+            let m = mark(orb.observation.observed_at_unix_ms, None);
+            out.push((row.name, Kind::Deleted, m));
         }
     }
     Ok(out)
 }
 
-fn remember_mark(c: &Connection, full: &str, deleted: bool, at_ms: u64) -> Result<()> {
-    let column = if deleted { "deleted_ms" } else { "used_ms" };
-    let sql = format!("UPDATE backups SET {column} = ?2 WHERE name = ?1");
-    c.execute(&sql, params![full, at_ms as i64])?;
+fn remember_mark(c: &Connection, full: &str, kind: Kind, m: &Mark) -> Result<()> {
+    let column = match kind {
+        Kind::Deleted => "deleted_ms",
+        Kind::Restored => "restored_ms",
+        _ => "used_ms",
+    };
+    let sql = format!(
+        "UPDATE backups SET {column} = ?2, restored_on = coalesce(?3, restored_on) WHERE name = ?1"
+    );
+    c.execute(&sql, params![full, m.at_ms as i64, m.agent])?;
     Ok(())
 }
 
@@ -587,10 +624,14 @@ impl Backups {
         let master = self.find_key(db, use_bucket).await?;
         let _ = self.master.set(master);
         // Not before the key fits: one that can do nothing there leaves it to the others.
-        self.claim(db, use_bucket).await?;
+        let others = self.claim(db, use_bucket).await?;
         // What there is now that nobody else adds to it.
         let listed = self.remote.list("records/").await?;
+        let first = !others && listed.is_empty();
         self.sync(db, listed).await?;
+        if first {
+            db.call(|c| store::confirm_hosts(c)).await?;
+        }
         self.now().open = true;
         tracing::info!(uploads_bound_by = ?by, "backup store open");
         Ok(())
@@ -730,23 +771,31 @@ impl Backups {
         }
         let rows = db.call(|c| last_backups(c)).await?;
         for (orb, row) in rows {
-            for (deleted, known) in [(false, row.used_ms), (true, row.deleted_ms)] {
-                let name = mark_name(&row.name, deleted);
+            for (kind, known) in [
+                (Kind::Used, row.used_ms),
+                (Kind::Deleted, row.deleted_ms),
+                (Kind::Restored, row.restored_ms),
+            ] {
+                let name = mark_name(&row.name, kind);
                 if known.is_some() || !listed.iter().any(|(n, _)| *n == name) {
                     continue;
                 }
                 let sealed = self.remote.read(&name, 1 << 16).await?;
-                let at_ms = match self.open_mark(&name, &sealed) {
-                    Ok(at) => at,
+                let mark = match self.open_mark(&name, &sealed) {
+                    Ok(m) => m,
                     // That it is there says enough.
                     Err(e) => {
                         tracing::error!(%orb, error = %format!("{e:#}"), "a record in the store cannot be read");
                         unreadable.push(name);
-                        row.rest_ms
+                        Mark {
+                            version: RECORD,
+                            at_ms: row.rest_ms,
+                            agent: (kind == Kind::Restored).then(String::new),
+                        }
                     }
                 };
                 let full = row.name.clone();
-                db.call(move |c| remember_mark(c, &full, deleted, at_ms))
+                db.call(move |c| remember_mark(c, &full, kind, &mark))
                     .await?;
             }
         }
@@ -764,11 +813,11 @@ impl Backups {
         others.any(|(s, n, k)| s == scope && n > seq && matches!(k, Kind::Full | Kind::Part))
     }
 
-    fn open_mark(&self, name: &str, sealed: &[u8]) -> Result<u64> {
+    fn open_mark(&self, name: &str, sealed: &[u8]) -> Result<Mark> {
         let plain = crypto::open_record(self.master()?, name, sealed)?;
         let m: Mark = serde_json::from_slice(&plain)?;
         ensure!(m.version == RECORD, "of version {}", m.version);
-        Ok(m.at_ms)
+        Ok(m)
     }
 
     /// Writes to the store what became of orbs since their backups.
@@ -777,13 +826,12 @@ impl Backups {
         if !todo.is_empty() {
             self.owns().await?;
         }
-        for (full, deleted, at_ms) in todo {
-            let name = mark_name(&full, deleted);
-            let version = RECORD;
-            let plain = serde_json::to_vec(&Mark { version, at_ms })?;
+        for (full, kind, mark) in todo {
+            let name = mark_name(&full, kind);
+            let plain = serde_json::to_vec(&mark)?;
             let sealed = crypto::seal_record(self.master()?, &name, &plain)?;
             self.remote.put(&name, sealed.into()).await?;
-            db.call(move |c| remember_mark(c, &full, deleted, at_ms))
+            db.call(move |c| remember_mark(c, &full, kind, &mark))
                 .await?;
         }
         Ok(())
@@ -1597,6 +1645,10 @@ impl Handle {
             Ok(Err(why)) => Err(Status::unavailable(why)),
             Err(_) => Err(Status::aborted("the coordinator stops")),
         }
+    }
+    /// Fails, and says why, while the store's records have not been read.
+    pub fn read(&self) -> Result<(), Status> {
+        self.open().map(|_| ())
     }
     /// The last whole backup of `orb`.
     pub async fn find(&self, orb: OrbId) -> Result<Found, Status> {

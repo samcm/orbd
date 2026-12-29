@@ -1053,6 +1053,9 @@ service Orbs {
   // empty one, or though another coordinator writes to it, or the backups this one made are
   // not there.
   rpc UseBucket(UseBucketRequest) returns (UseBucketResponse);
+  // Says that all hosts that have orbs are connected to this new coordinator: it makes new
+  // orbs from now on.
+  rpc ConfirmHosts(ConfirmHostsRequest) returns (ConfirmHostsResponse);
   // One orb in detail: its recent commands and Amp requests. NOT_FOUND for no match,
   // INVALID_ARGUMENT for a prefix that matches several orbs.
   rpc GetOrb(GetOrbRequest) returns (GetOrbResponse);
@@ -1162,6 +1165,9 @@ message CheckBackupResponse {
   repeated string damaged = 3;
   uint64 bytes = 4;
 }
+
+message ConfirmHostsRequest {}
+message ConfirmHostsResponse {}
 
 message UseBucketRequest {}
 message UseBucketResponse {
@@ -1305,6 +1311,17 @@ message ListOrbsResponse {
   map<string, string> broken_backends = 8;
   // Unset: no store is configured.
   optional BackupStatus backups = 9;
+  // Those that agents have and the coordinator does not know.
+  repeated UnknownOrb unknown = 10;
+  // Since when a new coordinator makes no new orbs, as hosts that it does not know may have
+  // the threads' orbs (ConfirmHosts); 0: it makes them.
+  uint64 hosts_unconfirmed_since_unix_ms = 11;
+}
+message UnknownOrb {
+  string agent_id = 1;
+  string orb_id = 2;
+  // Empty if not known.
+  string amp_orb_id = 3;
 }
 message ProviderDown {
   string provider_id = 1;
