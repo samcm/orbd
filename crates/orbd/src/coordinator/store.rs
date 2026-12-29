@@ -875,6 +875,18 @@ pub fn forget_operators_delete(c: &Connection, orb: OrbId) -> Result<()> {
     Ok(())
 }
 
+/// An orb that is deleted by this database is there after all.
+pub fn undelete(c: &Connection, id: OrbId) -> Result<()> {
+    let orb = get_orb(c, id)?;
+    let gone = |o: &OrbRecord| *o.observation.state.last_known() == StableOrbState::Deleted;
+    if let Some(orb) = orb.filter(gone) {
+        let sql = "DELETE FROM delete_tombstones WHERE orb_id = ?1";
+        c.execute(sql, [id.to_string()])?;
+        reserve_stopped(c, &orb)?;
+    }
+    Ok(())
+}
+
 /// The delete that the spawn `req` started of its orb's old incarnation ([`by_spawn`]):
 /// Some(whether it succeeded).
 pub fn deleted_first(c: &Connection, req: &Req) -> Result<Option<bool>> {

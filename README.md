@@ -988,6 +988,10 @@ names the orbs that were on a removed agent.
 A thread that has an orb on a connected agent or in the store never gets a new one by itself.
 `orbd orb delete --force <orb>` lets it start over, after step 6.
 
+**An old coordinator database** put back: if the store has a newer word of where an orb is, the
+orb gets no commands, and `orbd status` names both hosts, until `orbd orb locate <orb> --on <agent>`
+says where it is. Before the coordinator has read the store it cannot know that.
+
 ### Swapping an orb
 
 A thread's owner can move it to another orb type, or to another provider or Amp's own

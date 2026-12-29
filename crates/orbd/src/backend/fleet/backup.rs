@@ -29,6 +29,8 @@
 //! * Where an older copy of the orb may be left on an agent, the statement comes first: a
 //!   restore gets nothing, and `orbd orb locate` without `--force` changes nothing, before the store says where
 //!   the orb will be. If nothing comes of it, the next one says where it still is.
+//! * Whatever the store says that this database did not have is newer than it: an old database
+//!   was put back. If they differ on where an orb is, nothing is written of it ([`newer`]).
 //! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
 //!   longest first.
 //! * Nothing is ever deleted from the store.
@@ -214,6 +216,9 @@ struct Now {
     checks: HashMap<String, check::Check>,
     /// Of these orbs the store says where they will be ([`Told`]): how often.
     settling: HashMap<OrbId, usize>,
+    /// The last number of a record or statement of each orb, whether or not it got there: one
+    /// without an answer may get there later.
+    numbers: HashMap<OrbId, u64>,
     /// None: the store is not open, or not this coordinator's.
     claim: Option<owner::Claim>,
     /// With it, this coordinator has read what the store has.
@@ -335,6 +340,7 @@ fn last_record(
 /// `at` has restored `orb` from the backup with this manifest (JSON), and so has checked it.
 pub(crate) fn restored(c: &Connection, orb: OrbId, manifest: &str, at: &Location) -> Result<()> {
     let m: Ref = serde_json::from_str(manifest)?;
+    settled(c, orb)?;
     c.execute(
         "UPDATE backups SET restored_on = ?3 WHERE orb_id = ?1 AND name LIKE '%-' || ?2 || '-full'",
         params![orb.to_string(), hex::encode(m.id), host(at)],
@@ -493,6 +499,118 @@ fn used_after(c: &Connection, orb: OrbId, whole: Option<&Row>) -> Result<Option<
     }
 }
 
+/// Where an orb is by the store.
+struct Stored {
+    orb: OrbId,
+    /// What says so: the newest statement, or a record that is newer.
+    name: String,
+    agent: Option<String>,
+    used: bool,
+    /// Of the newest statement.
+    seq: Option<u64>,
+}
+
+/// Of all orbs with a record.
+fn stored(c: &Connection) -> Result<Vec<Stored>> {
+    let mut st = c.prepare_cached(
+        "SELECT b.orb_id, iif(p.seq > max(b.seq), p.name, b.name),
+            iif(p.seq > max(b.seq), p.agent, b.agent), p.used_ms IS NOT NULL, p.seq
+         FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id GROUP BY b.orb_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let seq: Option<i64> = r.get(4)?;
+        Ok((id, r.get(1)?, r.get(2)?, r.get(3)?, seq))
+    })?;
+    rows.map(|r| {
+        let (id, name, agent, used, seq) = r?;
+        Ok(Stored {
+            orb: OrbId::parse(&id)?,
+            name,
+            agent,
+            used,
+            seq: seq.map(|s| s as u64),
+        })
+    })
+    .collect()
+}
+
+/// The agent of the orb by this database; None: deleted.
+fn agent_of(orb: &OrbRecord) -> Option<String> {
+    let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
+    (!deleted).then(|| host(&orb.location))
+}
+
+/// What the store says of where an orb is.
+pub(crate) fn store_says(agent: Option<&str>) -> String {
+    match agent {
+        None => "the backup store says that the orb was deleted".into(),
+        Some("") => "what the backup store says of where the orb is cannot be read".into(),
+        Some(on) => format!("the backup store says that the orb is on {on}"),
+    }
+}
+
+/// The store knew better than this database where an orb is, as it does if an old database was
+/// put back: nothing is said there of the orb, and it gets no commands, until an operator says
+/// where it is.
+pub(crate) struct Newer {
+    /// By the store; None: deleted.
+    pub agent: Option<String>,
+    pub why: String,
+}
+
+pub(crate) fn newer(c: &Connection, orb: OrbId) -> Result<Option<Newer>> {
+    let get = "SELECT agent FROM newer_places WHERE orb_id = ?1";
+    let mut st = c.prepare_cached(get)?;
+    let agent: Option<Option<String>> = st.query_row([orb.to_string()], |r| r.get(0)).optional()?;
+    let (Some(agent), Some(orb)) = (agent, store::get_orb(c, orb)?) else {
+        return Ok(None);
+    };
+    let here = agent_of(&orb);
+    if here == agent {
+        return Ok(None);
+    }
+    let here = here.map_or_else(|| "was deleted".into(), |on| format!("is on {on}"));
+    let why = format!(
+        "{}, and this database, which may be an old one, that it {here}. `orbd orb locate <orb> \
+         --on <agent>` settles where the orb is",
+        store_says(agent.as_deref())
+    );
+    Ok(Some(Newer { agent, why }))
+}
+
+/// All orbs of which the store knew better.
+pub(crate) fn all_newer(c: &Connection) -> Result<Vec<OrbId>> {
+    let mut st = c.prepare_cached("SELECT orb_id FROM newer_places")?;
+    let ids = st.query_map([], |r| r.get::<_, String>(0))?;
+    ids.map(|id| Ok(OrbId::parse(&id?)?)).collect()
+}
+
+/// An operator said where the orb is.
+pub(crate) fn settled(c: &Connection, orb: OrbId) -> Result<()> {
+    let sql = "DELETE FROM newer_places WHERE orb_id = ?1";
+    c.execute(sql, [orb.to_string()])?;
+    Ok(())
+}
+
+/// Compares this database with what was just read in the store and is not among `had`.
+fn find_newer(c: &mut Connection, had: &HashSet<String>) -> Result<()> {
+    let tx = c.transaction()?;
+    for s in stored(&tx)?.iter().filter(|s| !had.contains(&s.name)) {
+        let Some(orb) = store::get_orb(&tx, s.orb)? else {
+            continue;
+        };
+        settled(&tx, s.orb)?;
+        if agent_of(&orb) != s.agent {
+            tx.execute(
+                "INSERT INTO newer_places(orb_id, agent) VALUES (?1, ?2)",
+                params![s.orb.to_string(), s.agent],
+            )?;
+        }
+    }
+    Ok(tx.commit()?)
+}
+
 /// What the store does not say yet of an orb that it has records of.
 struct Unsaid {
     orb: OrbId,
@@ -504,37 +622,26 @@ struct Unsaid {
 }
 
 fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
-    // By the store: the newest statement, or the newest record's agent.
-    let mut said = c.prepare_cached(
-        "SELECT b.orb_id, iif(p.seq > max(b.seq), p.agent, b.agent), p.used_ms IS NOT NULL, p.seq
-         FROM backups b LEFT JOIN places p ON p.orb_id = b.orb_id GROUP BY b.orb_id",
-    )?;
     // Where these are is not decided.
     let mut busy = c.prepare_cached(
         "SELECT 1 FROM moves WHERE orb_id = ?1 AND phase IN ('fencing', 'copying')",
     )?;
     let whole = last_backups(c)?;
-    let rows = said.query_map([], |r| {
-        let id: String = r.get(0)?;
-        let at: Option<String> = r.get(1)?;
-        Ok((id, at, r.get::<_, bool>(2)?, r.get::<_, Option<i64>>(3)?))
-    })?;
     let mut out = Vec::new();
-    for r in rows {
-        let (id, at, used, seq) = r?;
-        let id = OrbId::parse(&id)?;
+    for s in stored(c)? {
+        let id = s.orb;
         let Some(orb) = store::get_orb(c, id)? else {
             continue;
         };
-        if busy.exists([id.to_string()])? {
+        if busy.exists([id.to_string()])? || newer(c, id)?.is_some() {
             continue;
         }
-        let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
-        let agent = (!deleted).then(|| host(&orb.location));
-        let elsewhere = at != agent;
+        let agent = agent_of(&orb);
+        let deleted = agent.is_none();
+        let elsewhere = s.agent != agent;
         // What was said before the last whole one is not of a use after it.
         let whole = whole.get(&id);
-        let used = used && seq.map(|s| s as u64) > whole.and_then(|w| seq_of(&w.name));
+        let used = s.used && s.seq > whole.and_then(|w| seq_of(&w.name));
         if elsewhere || (!used && !deleted && used_after(c, id, whole)?.is_some()) {
             let at_ms = match deleted {
                 true => orb.observation.observed_at_unix_ms,
@@ -849,7 +956,7 @@ impl Backups {
                 .await?;
         }
         self.now().unreadable = unreadable;
-        Ok(())
+        db.call(move |c| find_newer(c, &have)).await
     }
 
     /// Whether the store has a later record of the orb than this one, which cannot be read.
@@ -910,7 +1017,7 @@ impl Backups {
         let prefix = format!("records/orb-{orb}/");
         let there = self.remote.list(&prefix).await?;
         let last = there.iter().filter_map(|(n, _)| seq_of(n)).max();
-        let seq = self.next_seq(last.unwrap_or(0))?;
+        let seq = self.next_seq(orb, last.unwrap_or(0))?;
         let id = hex::encode(crypto::random::<16>()?);
         let name = format!("{prefix}{seq:012}-{id}-place");
         let place = Place {
@@ -1087,7 +1194,8 @@ fn resting(c: &Connection, id: OrbId) -> Result<Option<OrbRecord>> {
     };
     let busy = store::open_command(c, id)?.is_some()
         || store::is_tombstoned(c, id)?
-        || crate::coordinator::holding_move(c, id)?.is_some();
+        || crate::coordinator::holding_move(c, id)?.is_some()
+        || newer(c, id)?.is_some();
     Ok((!busy).then_some(orb))
 }
 
@@ -1573,6 +1681,9 @@ impl Inner {
             .db
             .call(move |c| {
                 // A record would say that the orb is on this agent.
+                if newer(c, orb)?.is_some() {
+                    return Ok(false);
+                }
                 let leaves = "SELECT 1 FROM places WHERE orb_id = ?1 AND agent IS NOT ?2";
                 if settling && c.prepare(leaves)?.exists([orb.to_string(), by])? {
                     return Ok(false);
@@ -1605,7 +1716,7 @@ impl Inner {
         let prefix = format!("records/{}/", t.scope);
         let there = b.remote.list(&prefix).await.map_err(fine)?;
         let seqs = there.iter().filter_map(|(n, _)| parse_name(n).map(|p| p.1));
-        let seq = b.next_seq(seqs.max().unwrap_or(0)).map_err(fine)?;
+        let seq = b.next_seq(orb, seqs.max().unwrap_or(0)).map_err(fine)?;
         let rest_ms = t.orb.observation.observed_at_unix_ms;
         let record = Record {
             version: RECORD,

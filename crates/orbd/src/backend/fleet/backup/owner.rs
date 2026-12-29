@@ -17,8 +17,9 @@
 
 use super::Backups;
 use crate::coordinator::db::Db;
+use crate::model::OrbId;
 use crate::model::unix_ms_now;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use orbd_store::crypto;
 use rusqlite::OptionalExtension;
 use std::time::{Duration, Instant};
@@ -168,12 +169,16 @@ impl Backups {
         }
     }
 
-    /// The number of the next record after `last`.
-    pub(super) fn next_seq(&self, last: u64) -> Result<u64> {
-        let number = self.now().claim.as_ref().map(|c| c.number);
+    /// The number of the next record of `orb`, whose last one in the store has `last`. None is
+    /// used twice.
+    pub(super) fn next_seq(&self, orb: OrbId, last: u64) -> Result<u64> {
+        let mut now = self.now();
+        let number = now.claim.as_ref().map(|c| c.number);
+        let last = last.max(now.numbers.get(&orb).copied().unwrap_or(0));
         let next = next(number.context("the store is not open")?, last);
-        ensure!(next.is_some(), "a later coordinator has written records");
-        Ok(next.expect("just checked"))
+        let next = next.context("a later coordinator has written records")?;
+        now.numbers.insert(orb, next);
+        Ok(next)
     }
 }
 

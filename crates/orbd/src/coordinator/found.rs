@@ -44,14 +44,8 @@ fn doubt(k: Option<&Known>, at: &Location, u: &Unknown) -> Option<String> {
         return Some(format!("it was moving to {peer}, which may have it"));
     }
     let k = k?;
-    if k.deleted {
-        return Some("the backup store says that the orb was deleted".into());
-    }
-    if k.home != name(at) {
-        return Some(match &*k.home {
-            "" => "what the backup store says of where the orb is cannot be read".into(),
-            home => format!("the backup store says that the orb is on {home}"),
-        });
+    if k.deleted || k.home != name(at) {
+        return Some(backup::store_says((!k.deleted).then_some(&k.home)));
     }
     if k.used_after.is_some_and(|g| u.generation <= g) {
         return Some("the orb was used after what that agent knows of".into());
@@ -116,6 +110,9 @@ impl Core {
     /// Takes over the orbs that the store's records place where they are, and tells the
     /// operators' API of the others.
     pub(super) async fn take_over_found(&mut self) -> Result<()> {
+        for id in self.db.call(|c| backup::all_newer(c)).await? {
+            self.newer_found(id).await?;
+        }
         if self.unknown_orbs.is_empty() {
             self.unknown_views
                 .lock()
