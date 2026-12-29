@@ -642,7 +642,7 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         "last active",
         format!("{} ago (last spawn or pause)", ago(o.last_active_unix_ms)),
     );
-    if o.asleep() || o.state == "uncreated" {
+    if o.asleep() || o.state == "uncreated" || o.placed_anew.is_some() {
         let starting = o.open_command.as_ref().is_some_and(|c| c.action == "spawn");
         kv(
             "wake check",
@@ -799,15 +799,19 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             age(t)
         ));
     }
-    if let Some(f) = o.failures.first()
+    if let Some(why) = o
+        .placed_anew
+        .as_ref()
+        .filter(|_| o.wake_blockers.is_empty())
+    {
+        h.push(format!(
+            "it never started, and does not start on {host}: {why}. Its thread's next message places it like a new orb, or is refused if no agent can take one (`orbd status`)"
+        ));
+    } else if let Some(f) = o.failures.first()
         && o.wake_blockers.is_empty()
         && o.fault.is_none()
     {
-        if let Some(why) = &o.placed_anew {
-            h.push(format!(
-                "it never started, and does not start on {host}: {why}. Its thread's next message places it like a new orb, or is refused if no agent can take one (`orbd status`)"
-            ));
-        } else if o.refused_but_fits_now() {
+        if o.refused_but_fits_now() {
             h.push("its last spawn was refused for room it has now: its thread's next message wakes it".into());
         } else if f.action == "pause" && f.code == "insufficient_disk" {
             h.push(format!(

@@ -92,7 +92,9 @@ fn stands(orb: &OrbRecord, deleting: bool, can: &Abilities) -> String {
     if deleting {
         return "being deleted: nothing of it is needed any more".into();
     }
-    if !has_disk(orb) {
+    // A faulted one that is "uncreated" may have run, unless its agent is sure that it did not.
+    let state_of = &orb.observation.state;
+    if !has_disk(orb) && (state_of.never_ran() || matches!(state_of, OrbState::Known { .. })) {
         return "never started: nothing is lost, its next spawn goes to another agent".into();
     }
     let movable = match &orb.spec.template.target {

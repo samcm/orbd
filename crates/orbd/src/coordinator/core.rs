@@ -3526,6 +3526,7 @@ mod tests {
             OrbState::known(StableOrbState::Uncreated),
             OrbState::known(StableOrbState::Running),
             OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Sleeping {
                     checkpoint: SleepCheckpointRef { generation: 9 },
                 },

@@ -344,6 +344,79 @@ fn an_unstarted_orb_does_not_start_outside_its_types_pool() {
     }
 }
 
+/// The same for one whose first start failed while its agent could not look at what is there. Its
+/// agent then says whether its guest may have worked: such an orb stays, whatever its pool.
+#[test]
+fn a_faulted_orb_is_placed_anew_only_if_nothing_of_it_ran() {
+    for ran in [false, true] {
+        let fails = if ran { "bootstrap" } else { "start" };
+        let looks = if ran { 1 } else { 2 };
+        let points =
+            format!("fake::{fails}=1*return(x);fake::inspect={looks}*off->1*return(busy)->off");
+        let mut c = cluster(&[]);
+        start(&mut c, "x", "", 8, &[("FAILPOINTS", &points)]);
+        c.wait_connected(1);
+        assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+        let shown = json(&c, &["orb", "show", "amp-1", "--json"]);
+        assert_eq!(shown["state"], "faulted (uncreated)", "{shown}");
+        assert!(shown["fault"].as_str().unwrap().contains("busy"), "{shown}");
+        c.terminate_agent("x", Duration::from_secs(30));
+        start(&mut c, "y", "", 4, &[]);
+        c.pools.insert("x".into(), "spot".into());
+        c.start_agent("x", "");
+        c.wait_connected(2);
+        let shown = json(&c, &["orb", "show", "amp-1", "--json"]);
+        assert_eq!(shown["placed_anew"].is_null(), ran, "{shown}");
+        let out = c.admin(&["orb", "show", "amp-1"]).stdout;
+        assert_eq!(
+            out.contains("it never started, and does not"),
+            !ran,
+            "{out}"
+        );
+        let removal = c.admin(&["agent", "remove", "x"]).stderr;
+        assert_eq!(removal.contains("never started"), !ran, "{removal}");
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+        assert_eq!(places(&c), [on("amp-1", if ran { "x" } else { "y" })]);
+        // Its old host is told to delete what it has of it.
+        let deleted = || {
+            let db = c.root().join("coordinator/coordinator.sqlite");
+            let db = rusqlite::Connection::open(db).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            let sql = "SELECT COUNT(*) FROM orbs WHERE retired_ms IS NOT NULL
+                       AND json_extract(observation_json, '$.state.state.kind') = 'deleted'";
+            db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        if !ran {
+            wait_until(Duration::from_secs(20), "the delete on x", || {
+                deleted() == 1
+            });
+        }
+        assert_eq!(c.fake_orbs("x").iter().any(|o| o.disk), ran);
+    }
+}
+
+/// Nor is it sure after a restart within the start, here right after the guest got its work.
+#[test]
+fn an_orb_whose_agent_died_while_starting_it_may_have_run() {
+    let mut c = cluster(&[("y", "", 4)]);
+    let dies = [("FAILPOINTS", "agent::spawn::after_bootstrap=return")];
+    start(&mut c, "x", "", 8, &dies);
+    c.wait_connected(2);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    let bootstrapped = |o: &orbd::runtime::fake::FakeOrbState| !o.bootstraps.is_empty();
+    wait_until(Duration::from_secs(30), "the bootstrap", || {
+        c.fake_orbs("x").iter().any(bootstrapped)
+    });
+    c.kill_agent("x");
+    c.pools.insert("x".into(), "spot".into());
+    c.start_agent("x", "fake::inspect=return(busy)");
+    assert_ne!(job.join().unwrap().code, 0);
+    let shown = json(&c, &["orb", "show", "amp-1", "--json"]);
+    assert_eq!(shown["state"], "faulted (uncreated)", "{shown}");
+    assert!(shown["placed_anew"].is_null(), "{shown}");
+    assert_eq!(places(&c), [on("amp-1", "x")]);
+}
+
 /// A project snapshot does not draw an orb into another pool; it counts as one that is
 /// elsewhere.
 #[test]

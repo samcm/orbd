@@ -240,6 +240,9 @@ message OrbState {
   string disk_only_reason = 3;
   // When set, the orb is faulted and `stable` is the last known state.
   optional string fault = 4;
+  // Only with `fault` and UNCREATED: the agent is sure that nothing of the orb ever ran there,
+  // so nothing is lost if it is deleted. Agents before this field never say so.
+  bool never_ran = 5;
 }
 
 message SpawnResult {
