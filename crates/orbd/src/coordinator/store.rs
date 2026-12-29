@@ -346,7 +346,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
 /// orb, less what `releases` reports its wake frees, for the checkpoint generation it
 /// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
 /// asleep or stopped (not faulted) since `since_ms` or later, not retired, no delete
-/// begun, and not `excluded` (archived).
+/// begun, and not `excluded` (archived). Nor one asleep only for its move that is to run
+/// again (`running_moves`): the room for that is kept already.
 pub fn recent_wakes(
     c: &Connection,
     backend: &str,
@@ -392,6 +393,7 @@ pub fn recent_wakes(
                    IN ('sleeping', 'disk_only_stopped')
                AND json_extract(o.observation_json, '$.observed_at_unix_ms') >= ?4
                AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
+               AND NOT EXISTS (SELECT 1 FROM running_moves k WHERE k.orb_id = o.id)
                AND o.id NOT IN (SELECT value FROM json_each(?6)))
          SELECT vcpus, mem, growth + ckpt - MIN(freed, ckpt) FROM w",
     )?;

@@ -318,12 +318,13 @@ cannot wake. `wake_room_orbs: 2` in the coordinator's configuration makes it a r
 always-on agent keeps room to wake the two largest of those orbs, for each resource apart,
 and takes no new orb that would need it. Such an orb goes to an overflow agent, or where
 its orb type spills (`arch`, `prefer`), as when the agents are full, and is refused if none
-of those takes it (`orbd_new_orbs_kept_out_total`, `diverted` or `refused`). With 1, one
-wake at a time is safe, and a second may find no room; with 0 (the default), it stays a
-preference, as it always does on overflow agents and on Boat.
+of those takes it (`orbd_new_orbs_kept_out_total`, `diverted` or `refused`). With 1, new
+orbs leave room for one wake at a time, and a second may find none; with 0 (the default), it
+stays a preference, as it always does on overflow agents and on Boat.
 
 - Only orbs that never ran are kept out: new ones, and ones refused at their first spawn
-  when they are spawned again. Wakes and moves are not.
+  when they are spawned again. Wakes and moves are not: a running orb that is moved to the
+  agent may take the room of a sleeper, and `orbd orb move` then names it.
 - Room is kept for no more than the agent can run at once: the largest wakes first,
   passing over each that no longer fits beside those before it. So of sleepers of 5, 4 and
   4 GiB on an agent of 8 GiB, only the first has its room.

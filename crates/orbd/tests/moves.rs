@@ -15,6 +15,8 @@ mod model;
 mod operator;
 #[path = "moves/recovery.rs"]
 mod recovery;
+#[path = "moves/room.rs"]
+mod room;
 #[path = "moves/running.rs"]
 mod running;
 use common::*;
