@@ -22,7 +22,7 @@ pub struct State {
     pub fail: Option<u16>,
     /// Takes no data (nothing under `data/`).
     pub fail_data: bool,
-    /// Takes no word of a restore (`records/...-restored`).
+    /// Takes no word of where an orb is (`records/...-place`).
     pub fail_marks: bool,
     /// Closes connections without an answer.
     pub cut: bool,
@@ -156,7 +156,7 @@ fn answer(
         return error(f, "Broken");
     }
     let refused =
-        s.fail_data && name.starts_with("data/") || s.fail_marks && name.ends_with("-restored");
+        s.fail_data && name.starts_with("data/") || s.fail_marks && name.ends_with("-place");
     if refused && method == "PUT" {
         return error(507, "InsufficientStorage");
     }

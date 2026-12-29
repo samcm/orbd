@@ -15,11 +15,12 @@
 //!   orb's agent has said that it has the orb. Anything else an operator deletes
 //!   (`orbd orb delete-copy`, [`delete`]).
 
-use super::core::Core;
+use super::core::{Core, Msg};
 use super::found::Unknown;
 use super::moves::{self, MoveRow, Phase, RESEND, RESEND_MAX, name, sane_generation};
 use super::store;
 use crate::backend::MoveHost;
+use crate::backend::fleet::backup::Said;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -80,6 +81,10 @@ struct Order {
     since: Instant,
     /// The agents to ask, and whether each can be.
     hosts: Vec<(Location, Reach)>,
+    /// The backup store hears where the orb will be before anything changes here: whether it
+    /// was asked to, and what came of it.
+    asked_store: bool,
+    said_there: Option<Said>,
     /// The agent was told, once.
     sent: bool,
     /// What the agents said, to go with the answer.
@@ -662,6 +667,7 @@ impl Core {
                     state: state.clone(),
                     saved,
                     definition: was.and_then(|u| u.definition),
+                    aside: self.aside.get(&key).cloned(),
                 };
                 self.unknown_orbs.insert(key, u);
             }
@@ -695,7 +701,18 @@ impl Core {
             })
             .await?;
         let Some((orb, rows)) = found else {
-            self.strays.remove(&id); // not known here: left alone
+            // Not known here: left alone, but for whether an agent was to give it away.
+            for (at, h) in self.strays.remove(&id).into_iter().flat_map(|s| s.held) {
+                let key = (at, id);
+                let to = matches!(h.holding, Holding::Fenced | Holding::Staged).then_some(h.peer);
+                if let Some(u) = self.unknown_orbs.get_mut(&key) {
+                    u.aside.clone_from(&to);
+                }
+                match to {
+                    Some(peer) => self.aside.insert(key, peer),
+                    None => self.aside.remove(&key),
+                };
+            }
             return Ok(());
         };
         let Some(s) = self.strays.get(&id) else {
@@ -802,7 +819,8 @@ impl Core {
         let o = s.order.as_ref().expect("has an order");
         let said = |at: &Location| s.held.get(at).is_some_and(|h| h.checked);
         let waiting = |(at, r): &(Location, Reach)| *r == Reach::Here && !said(at);
-        if o.sent || (o.hosts.iter().any(waiting) && o.since.elapsed() < ASK_TIMEOUT) {
+        let telling = o.asked_store && o.said_there.is_none();
+        if o.sent || telling || (o.hosts.iter().any(waiting) && o.since.elapsed() < ASK_TIMEOUT) {
             return Ok(());
         }
         // The orb may have been used, or moved, since the order was taken.
@@ -837,7 +855,26 @@ impl Core {
                 return Ok(());
             }
         };
+        if !delete_it && at != orb.location {
+            let force = s.order.as_ref().is_some_and(|o| o.force);
+            let o = s.order.as_mut().expect("has an order");
+            match &o.said_there {
+                None => {
+                    o.asked_store = true;
+                    let to = AgentId::new(name(&at));
+                    self.say_first(id, to, move |said| Msg::PlaceSaid { orb: id, said });
+                    return Ok(());
+                }
+                Some(Err(why)) if !force => {
+                    let why = format!("{why}{}", super::found::SAID_LATER);
+                    s.answer(Err(why));
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+        }
         if !delete_it {
+            let s = self.strays.get_mut(&id).expect("has an order");
             let h = s.held[&at].clone();
             tracing::warn!(orb = %id, recorded = %name(&orb.location), location = %name(&at), generation = h.generation, "an operator says where the orb is");
             let (to, now) = (at.clone(), unix_ms_now());
@@ -875,6 +912,15 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// The backup store was told where the orb will be: an operator's order goes on.
+    pub(super) async fn place_said(&mut self, orb: OrbId, said: Said) -> Result<()> {
+        let order = self.strays.get_mut(&orb).and_then(|s| s.order.as_mut());
+        if let Some(o) = order.filter(|o| o.asked_store) {
+            o.said_there = Some(said);
+        }
+        self.resolve_stray(orb).await
     }
 
     /// The orb's own agent has taken commands for it that this database does not know, or
@@ -1039,6 +1085,8 @@ impl Core {
             force,
             since: Instant::now(),
             hosts,
+            asked_store: false,
+            said_there: None,
             sent: false,
             said: String::new(),
             reply,
@@ -1112,6 +1160,8 @@ mod tests {
             moved: false,
             since: Instant::now(),
             hosts: hosts.iter().map(|(a, r)| (at(a), *r)).collect(),
+            asked_store: false,
+            said_there: None,
             sent: false,
             said: String::new(),
             reply: tokio::sync::oneshot::channel().0,

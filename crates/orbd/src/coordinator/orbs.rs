@@ -981,6 +981,7 @@ impl OrbsService {
             agent: crate::model::AgentId::new(r.agent_id),
             delete,
             force: r.force,
+            said: None,
             reply,
         })
         .await

@@ -11,17 +11,18 @@
 //! Nor does a new coordinator make any new orb until an operator says that all hosts are back
 //! ([`store::hosts_unconfirmed`]): an orb without a backup is not known before its host is.
 
-use super::core::{Core, demand};
+use super::core::{Core, Msg, demand};
 use super::moves::{self, name};
 use super::store;
 use crate::backend::fleet::backup;
-use crate::backend::fleet::backup::Known;
+use crate::backend::fleet::backup::{Known, Said, Told};
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use rusqlite::TransactionBehavior;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tonic::Status as GrpcStatus;
 
 pub type Views = Arc<Mutex<Vec<pb::UnknownOrb>>>;
 
@@ -33,16 +34,24 @@ pub(super) struct Unknown {
     /// It only saved the orb for its restart.
     pub saved: bool,
     pub definition: Option<OrbDefinition>,
+    /// It set the orb aside to move there, and that agent may have it by now.
+    pub aside: Option<String>,
 }
 
-/// Why what `at` has may be older than the orb, by what the store says of that.
-fn doubt(k: &Known, at: &Location, u: &Unknown) -> Option<String> {
-    if k.restored && k.home != name(at) {
-        let on = match &*k.home {
-            "" => "another agent",
-            home => home,
-        };
-        return Some(format!("the orb was restored on {on} after it was there"));
+/// Why what `at` has may be older than the orb, by its own word and what the store says.
+fn doubt(k: Option<&Known>, at: &Location, u: &Unknown) -> Option<String> {
+    if let Some(peer) = &u.aside {
+        return Some(format!("it was moving to {peer}, which may have it"));
+    }
+    let k = k?;
+    if k.deleted {
+        return Some("the backup store says that the orb was deleted".into());
+    }
+    if k.home != name(at) {
+        return Some(match &*k.home {
+            "" => "what the backup store says of where the orb is cannot be read".into(),
+            home => format!("the backup store says that the orb is on {home}"),
+        });
     }
     if k.used_after.is_some_and(|g| u.generation <= g) {
         return Some("the orb was used after what that agent knows of".into());
@@ -51,13 +60,33 @@ fn doubt(k: &Known, at: &Location, u: &Unknown) -> Option<String> {
         .then(|| "the orb's last backup is newer than that".into())
 }
 
+/// What `--force` does where the store cannot be told of an orb's place first.
+pub(super) const SAID_LATER: &str = ". Try again; --force goes ahead, and the store hears of it \
+     later: if this coordinator is lost before, a new one may take an old copy elsewhere for the orb";
+
 impl Core {
+    /// Has the store say that `orb` is on `agent`, then sends `next` what came of it. The
+    /// coordinator does not wait for it.
+    pub(super) fn say_first(
+        &self,
+        orb: OrbId,
+        agent: AgentId,
+        next: impl FnOnce(Said) -> Msg + Send + 'static,
+    ) {
+        let (backups, tx) = (self.backups.clone(), self.self_tx.clone());
+        tokio::spawn(async move {
+            let said = match backups {
+                Some(b) => b.will_be_on(orb, &agent).await,
+                None => Ok(Told::default()),
+            };
+            let _ = tx.send(next(said)).await;
+        });
+    }
+
     /// The agents other than `at` that say they have the orb, and may have it as it is.
     fn others(&self, at: &Location, id: OrbId, k: Option<&Known>) -> Vec<String> {
         let all = self.unknown_orbs.iter();
-        let others = all.filter(|((l, o), u)| {
-            *o == id && l != at && k.is_none_or(|k| doubt(k, l, u).is_none())
-        });
+        let others = all.filter(|((l, o), u)| *o == id && l != at && doubt(k, l, u).is_none());
         others.map(|((l, _), _)| name(l)).collect()
     }
 
@@ -98,8 +127,8 @@ impl Core {
         let mut due = Vec::new();
         for ((at, id), u) in &self.unknown_orbs {
             let Some(k) = known.get(id) else { continue };
-            let sure = doubt(k, at, u).is_none() && self.others(at, *id, Some(k)).is_empty();
-            if k.home == name(at) && !k.deleted && !u.saved && sure {
+            let sure = doubt(Some(k), at, u).is_none() && self.others(at, *id, Some(k)).is_empty();
+            if !u.saved && sure {
                 due.push((at.clone(), k.orb.clone()));
             }
         }
@@ -198,7 +227,13 @@ impl Core {
         amp: &AmpOrbId,
         agent: &AgentId,
         force: bool,
-    ) -> Result<std::result::Result<String, String>> {
+        said: Option<Said>,
+        reply: moves::MoveReply,
+    ) -> Result<()> {
+        let no = |reply: moves::MoveReply, why| {
+            let _ = reply.send(Err(GrpcStatus::failed_precondition(why)));
+            Ok(())
+        };
         let thread = amp.as_str().to_owned();
         let known = self
             .db
@@ -212,14 +247,15 @@ impl Core {
             let k = known.get(&id);
             let others = self.others(at, id, k).join(", ");
             let why = match others.is_empty() {
-                true => k.and_then(|k| doubt(k, at, u)),
+                true => doubt(k, at, u),
                 false => Some(format!("{others} has it too, by what is said there")),
             };
             if let Some(why) = why.filter(|_| !force) {
-                return Ok(Err(format!(
+                let why = format!(
                     "{agent} may have an old copy: {why}. Connect every host that may have the \
                      orb first; --force takes the one on {agent}"
-                )));
+                );
+                return no(reply, why);
             }
             if let Some(k) = k {
                 found.push((at.clone(), k.orb.clone()));
@@ -242,13 +278,33 @@ impl Core {
             }
         }
         let Some((at, orb)) = found.pop().filter(|_| found.is_empty()) else {
-            return Ok(Err(match found.is_empty() {
+            let why = match found.is_empty() {
                 true => format!("no orb {amp}: {agent} does not say that it has one either"),
                 false => format!("{agent} has several orbs of {amp}"),
-            }));
+            };
+            return no(reply, why);
         };
+        match said {
+            // The store hears of it first, and then this is asked again.
+            None => {
+                let (amp_orb_id, agent) = (amp.clone(), agent.clone());
+                self.say_first(orb.id, agent.clone(), move |said| Msg::Copy {
+                    amp_orb_id,
+                    agent,
+                    delete: false,
+                    force,
+                    said: Some(said),
+                    reply,
+                });
+                return Ok(());
+            }
+            Some(Err(why)) if !force => return no(reply, why + SAID_LATER),
+            Some(_) => {}
+        }
         let taken = self.take_over(&at, orb).await?;
-        Ok(taken.map(|()| format!("{amp} is on {agent}: taken over from there")))
+        let taken = taken.map(|()| format!("{amp} is on {agent}: taken over from there"));
+        let _ = reply.send(taken.map_err(GrpcStatus::failed_precondition));
+        Ok(())
     }
 
     /// The orb that the thread has somewhere, though this database knows none, and the way to
@@ -266,7 +322,7 @@ impl Core {
         for (at, id, u) in self.unknown_of(amp, &known) {
             let k = known.get(&id);
             if !k.is_some_and(|k| k.deleted) {
-                found.push((k.and_then(|k| doubt(k, at, u)), name(at)));
+                found.push((doubt(k, at, u), name(at)));
             }
         }
         // First those that may well be the orb.
@@ -294,7 +350,11 @@ impl Core {
                  agent, or bring the orb back from its backup, made {ago} ago (`orbd orb restore \
                  {amp} --to <agent>`), or let the thread start over (`orbd orb delete --force \
                  {amp}`)",
-                k.home
+                if k.home.is_empty() {
+                    "an agent whose name cannot be read"
+                } else {
+                    &k.home
+                }
             )));
         }
         let Some(b) = self.backups.as_ref().filter(|b| b.is_configured()) else {

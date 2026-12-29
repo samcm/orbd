@@ -972,8 +972,9 @@ names the orbs that were on a removed agent.
    with that as `ORBD_JOIN`. It enrolls with the new coordinator and keeps its orbs.
    Connect all of them: an orb without a backup is not known until its host is there. Until step
    6 the new coordinator therefore makes no new orbs, and `orbd status` says so.
-5. An orb whose last backup was made on the host that has it, or that was restored there, is taken
-   over by itself, within seconds, unless it was used since and the host does not know of it.
+5. The store says on which host each orb was last, and an orb that is there is taken over by
+   itself, within seconds, unless it was used since and the host does not know of it. What
+   happened while the store was away it does not say.
    `orbd status` lists the others that hosts have, and a message to such a thread fails and says
    which agent has the orb; `orbd orb locate <orb> --on <agent>` takes it over. It wants `--force`
    if that may be an old copy.

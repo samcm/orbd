@@ -65,22 +65,28 @@ CREATE TABLE IF NOT EXISTS backups (
     rest_ms INTEGER NOT NULL,
     used_bytes INTEGER NOT NULL,
     sealed BLOB NOT NULL,
-    -- Of a whole one: that the store says since when the orb was used after it, and when
-    -- the orb was deleted.
+    -- Of a whole one: since when the orb was used after it, by the store or an agent.
     used_ms INTEGER,
-    deleted_ms INTEGER,
     -- When one of its objects was found missing or damaged, and when all of it was last read
     -- and found right.
     damaged_ms INTEGER,
     checked_ms INTEGER,
     -- The agent that restored the orb from it, and so has seen all of it.
     restored_on TEXT,
-    -- The one that did or was to, as the store has it.
-    restored_to TEXT,
     -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
     orb_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
+-- The newest statement in the store of where an orb is, numbered with its records: which
+-- agent has it (NULL: it was deleted), and since when it was used after its last whole backup.
+CREATE TABLE IF NOT EXISTS places (
+    orb_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    agent TEXT,
+    at_ms INTEGER NOT NULL,
+    used_ms INTEGER
+);
 -- The backups under way.
 CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
 -- Objects in the backup store that are missing or damaged: nothing is built on them.

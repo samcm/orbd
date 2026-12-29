@@ -176,6 +176,26 @@ impl Store {
         })
     }
 
+    /// The newest statement of where the one orb is; null: there is none.
+    fn place(&self, c: &Cluster) -> serde_json::Value {
+        let names = self.check(c).into_iter();
+        // Numbers come first in the names of one orb's.
+        let Some(name) = names.filter(|n| n.ends_with("-place")).max() else {
+            return serde_json::Value::Null;
+        };
+        let key = std::fs::read_to_string(c.root().join("coordinator/backup.key")).unwrap();
+        let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
+        let remote = self.remote();
+        let sealed = self.rt.block_on(remote.read(&name, 1 << 16)).unwrap();
+        let plain = orbd_store::crypto::open_record(&key, &name, &sealed).unwrap();
+        serde_json::from_slice(&plain).unwrap()
+    }
+
+    fn deleted(&self, c: &Cluster) -> bool {
+        let p = self.place(c);
+        p.is_object() && p["agent"].is_null()
+    }
+
     /// `test`: the end of its bucket's name in a real store.
     fn new(test: &str) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -408,7 +428,7 @@ mod real_stores {
         // It runs when all is lost.
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
         wait_until(LONG, "that it is used, in the store", || {
-            store.check(&c).iter().any(|n| n.ends_with("-used"))
+            store.place(&c)["used_ms"].is_u64()
         });
         let key = c.root().join("coordinator/backup.key");
 
@@ -708,7 +728,7 @@ fn a_deleted_orb() {
     let (id, was) = (c.orb_id("amp-1"), std::fs::read(disk(&c, A)).unwrap());
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     wait_until(LONG, "that it is deleted, in the store", || {
-        store.check(&c).iter().any(|n| n.ends_with("-deleted"))
+        store.deleted(&c)
     });
     c.kill_coordinator();
     let n = new_coordinator(&store, &c, &[B]);
@@ -760,7 +780,9 @@ fn records_that_do_not_fit() {
     let stored = store.fake.as_ref().unwrap().names("data/").len();
     assert_ok(&c.admin(&["orb", "move", "amp-1", "--to", B]), "move");
     wait_until(LONG, "a second record", || {
-        info(&c)["backup_current"] == true && store.check(&c).len() == 2
+        let names = store.check(&c).into_iter();
+        let backups = names.filter(|n| !n.ends_with("-place")).count();
+        info(&c)["backup_current"] == true && backups == 2
     });
     let l = c.admin(&["orb", "backups"]).stdout;
     assert!(l.contains("on agent-b"), "{l}");
@@ -783,7 +805,8 @@ fn records_that_do_not_fit() {
     });
     let status = c.admin(&["status"]).stdout;
     assert!(status.contains("1 records in the backup store"), "{status}");
-    let names = s.names("records/");
+    let mut names = s.names("records/");
+    names.retain(|n| !n.ends_with("-place"));
     let last = |n: &String| n.split(['/', '-']).rev().nth(2).map(str::to_owned);
     assert!(last(&names[1]) < last(&names[2]), "{names:?}");
 }
@@ -1028,7 +1051,7 @@ fn an_old_database_and_a_used_orb() {
     store_open(&c);
     use_it(&c, 1);
     wait_until(LONG, "that it is used, in the store", || {
-        store.check(&c).iter().any(|n| n.ends_with("-used"))
+        store.place(&c)["used_ms"].is_u64()
     });
     c.kill_coordinator();
     c.kill_agent(A);
@@ -1302,7 +1325,7 @@ fn a_thread_starts_over() {
     assert_ok(&n.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_ne!(n.orb_id("amp-1"), c.orb_id("amp-1"));
     wait_until(LONG, "that it is deleted, in the store", || {
-        store.check(&n).iter().any(|n| n.ends_with("-deleted"))
+        store.deleted(&n)
     });
 }
 
@@ -1420,7 +1443,7 @@ fn a_stale_host_is_back(used: bool, at_once: bool) {
     if !at_once {
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
         wait_until(LONG, "that it is used, in the store", || {
-            store.check(&c).iter().any(|n| n.ends_with("-used"))
+            store.place(&c)["used_ms"].is_u64()
         });
     }
     new_state(&mut c, true); // agent-b does not get in with its old identity
@@ -1431,7 +1454,7 @@ fn a_stale_host_is_back(used: bool, at_once: bool) {
     wait_until(LONG, "what agent-a has", || {
         listed(&c).contains("agent-a has orbs that the coordinator does not know: amp-1")
     });
-    let old = "restored on agent-b after it was there";
+    let old = "the backup store says that the orb is on agent-b";
     refused(&c.dispatch("spawn", "amp-1", &[]), old);
     refused(&c.admin(&["orb", "locate", "amp-1", "--on", A]), old);
     assert!(c.orb_rows().is_empty() && runs(&c, B, id) != at_once);
@@ -1475,7 +1498,7 @@ fn restores_that_come_to_nothing() {
     s.with(|s| s.fail_marks = true);
     refused(
         &restore(&c, &[]),
-        "written to the store that the orb is restored",
+        "written to the backup store where the orb will be",
     );
     // It is noted, and then the data is no good.
     let good = s.with(|s| {
@@ -1487,21 +1510,18 @@ fn restores_that_come_to_nothing() {
         good
     });
     assert_ne!(restore(&c, &[]).code, 0);
-    let marks = |c: &Cluster| {
-        let names = store.check(c).into_iter();
-        names.filter(|n| n.ends_with("-restored")).count()
-    };
     s.with(|s| {
         let data = good.into_iter().filter(|(n, _)| n.starts_with("data/"));
         s.objects.extend(data);
     });
-    assert_eq!(marks(&c), 1);
+    assert_eq!(store.place(&c)["agent"], B);
     let to_c = c.admin(&["orb", "restore", "amp-1", "--to", C]);
     assert_ok(&to_c, "restore on another agent");
     assert!(std::fs::read(disk(&c, C)).unwrap() == was, "the same disk");
     let id = c.orb_id("amp-1");
 
-    // The mark names agent-c by now. Its next backup has none.
+    // By the store it is on agent-c, and then by its next backup.
+    assert_eq!(store.place(&c)["agent"], C);
     for backed_up in [false, true] {
         if backed_up {
             use_it(&c, 1);
@@ -1518,6 +1538,180 @@ fn restores_that_come_to_nothing() {
             (id, Some(C))
         );
     }
+}
+
+/// The coordinator is lost, and `first` is the first host to be back. It has a copy of the orb
+/// that is on `on` by the store: nothing runs, and nothing is taken over.
+fn an_old_copy_is_back(c: &mut Cluster, first: &str, on: &str) {
+    new_state(c, true);
+    store_open(c);
+    rejoin(c, first);
+    c.wait_connected(1);
+    wait_until(LONG, "what the first host has", || {
+        let has = format!("{first} has orbs that the coordinator does not know: amp-1");
+        c.admin(&["status"]).stdout.contains(&has)
+    });
+    let why = format!("the backup store says that the orb is on {on}");
+    refused(&c.dispatch("spawn", "amp-1", &[]), &why);
+    refused(&c.admin(&["orb", "locate", "amp-1", "--on", first]), &why);
+    assert!(c.orb_rows().is_empty());
+}
+
+/// Restored on agent-b, and from the same backup on agent-c.
+#[test]
+fn two_restores_of_one_backup() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B, C], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    lose(&mut c, A);
+    assert_ok(&restore(&c, &[]), "restore on agent-b");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    wait_until(LONG, "that it is used, in the store", || {
+        store.place(&c)["used_ms"].is_u64()
+    });
+    lose(&mut c, B);
+    let to_c = ["orb", "restore", "amp-1", "--to", C, "--lose-changes"];
+    assert_ok(&c.admin(&to_c), "restore on agent-c");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-c");
+    an_old_copy_is_back(&mut c, B, C);
+    rejoin(&mut c, C);
+    c.wait_connected(2);
+    wait_until(LONG, "agent-c's taken over", || c.orb_rows().len() == 1);
+    assert_eq!((c.orb_id("amp-1"), runs(&c, C, id)), (id, true));
+}
+
+/// Restored on agent-b, and then an operator settles for the copy that agent-a still has.
+#[test]
+fn back_to_the_first_host() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    c.kill_agent(A);
+    new_state(&mut c, true);
+    store_open(&c);
+    rejoin(&mut c, B);
+    c.wait_connected(1);
+    let flags = ["--old-host-off", "--lose-changes"];
+    assert_ok(&restore(&c, &flags), "restore on agent-b");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    rejoin(&mut c, A);
+    c.wait_connected(2);
+    c.kill_agent(B);
+    c.wait_connected(1);
+    let locate = ["orb", "locate", "amp-1", "--on", A, "--force"];
+    // `--force` goes ahead also where the store cannot be told first; it hears of it later.
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_marks = true);
+    assert_ok(&c.admin(&locate), "locate");
+    assert_eq!(store.place(&c)["agent"], B);
+    s.with(|s| s.fail_marks = false);
+    wait_until(LONG, "where it is, in the store", || {
+        store.place(&c)["agent"] == A
+    });
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-a");
+    assert!(runs(&c, A, id));
+    an_old_copy_is_back(&mut c, B, A);
+}
+
+/// Deleted, brought back and used: the store no longer says that it is deleted.
+#[test]
+fn a_deleted_orb_that_came_back() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    wait_until(LONG, "that it is deleted, in the store", || {
+        store.deleted(&c)
+    });
+    assert_ok(&restore(&c, &["--deleted"]), "restore");
+    assert_eq!(store.place(&c)["agent"], B);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    new_state(&mut c, true);
+    store_open(&c);
+    rejoin(&mut c, A);
+    c.wait_connected(1);
+    refused(&c.dispatch("spawn", "amp-1", &[]), "");
+    rejoin(&mut c, B);
+    c.wait_connected(2);
+    wait_until(LONG, "agent-b's taken over", || c.orb_rows().len() == 1);
+    assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!((c.orb_id("amp-1"), runs(&c, B, id)), (id, true));
+}
+
+/// A move waits for no store. If the coordinator is lost before the store hears of it, the next
+/// one asks; else it takes the orb over where it went.
+#[test]
+fn moves_and_the_store() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    assert_ok(&c.admin(&["orb", "move", "amp-1", "--to", B]), "move");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    c.kill_coordinator();
+    s.with(|s| s.fail = None);
+    an_old_copy_is_back(&mut c, B, A);
+    rejoin(&mut c, A);
+    c.wait_connected(2);
+    // Agent-a gave it away: it has none to take over.
+    refused(&c.dispatch("spawn", "amp-1", &[]), "");
+    assert!(c.orb_rows().is_empty() && !runs(&c, A, id));
+    let locate = ["orb", "locate", "amp-1", "--on", B, "--force"];
+    assert_ok(&c.admin(&locate), "locate");
+    assert_eq!(store.place(&c)["agent"], B);
+
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&c.admin(&["orb", "move", "amp-1", "--to", A]), "move back");
+    wait_backup(&c);
+    new_state(&mut c, true);
+    store_open(&c);
+    rejoin(&mut c, A);
+    c.wait_connected(1);
+    wait_until(LONG, "agent-a's taken over", || c.orb_rows().len() == 1);
+    assert_eq!(c.orb_id("amp-1"), id);
+}
+
+/// The same, and agent-a stopped before it gave its copy up: the store still has the orb there.
+#[test]
+fn a_copy_that_was_moved_away_is_back_first() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    wait_backup(&c);
+    let id = c.orb_id("amp-1");
+    c.kill_agent(A);
+    c.start_agent(A, "agent::move::releasing=return");
+    c.wait_connected(2);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    assert_ok(&c.admin(&["orb", "move", "amp-1", "--to", B]), "move");
+    c.wait_agent_crash(A, LONG);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    c.kill_coordinator();
+    s.with(|s| s.fail = None);
+    new_state(&mut c, true);
+    store_open(&c);
+    rejoin(&mut c, A);
+    c.wait_connected(1);
+    wait_until(LONG, "what agent-a has", || {
+        c.admin(&["status"]).stdout.contains("agent-a has orbs")
+    });
+    refused(&c.dispatch("spawn", "amp-1", &[]), "moving to agent-b");
+    let locate = |on| c.admin(&["orb", "locate", "amp-1", "--on", on]);
+    refused(&locate(A), "moving to agent-b");
+    assert!(c.orb_rows().is_empty());
+    rejoin(&mut c, B);
+    c.wait_connected(2);
+    let locate = ["orb", "locate", "amp-1", "--on", B, "--force"];
+    wait_until(LONG, "agent-b's taken over", || c.admin(&locate).code == 0);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!((runs(&c, A, id), runs(&c, B, id)), (false, true));
 }
 
 /// The key is not there yet and one orb is taken over: other threads still get no new orbs, nor
@@ -1540,7 +1734,9 @@ fn no_new_orbs_before_all_hosts_are_back() {
         let status = c.admin(&["status"]).stdout;
         status.contains("agent-a has orbs")
     });
-    assert_ok(&c.admin(&["orb", "locate", "amp-1", "--on", A]), "locate");
+    let locate = ["orb", "locate", "amp-1", "--on", A];
+    refused(&c.admin(&locate), "--force goes ahead");
+    assert_ok(&c.admin(&[&locate[..], &["--force"]].concat()), "locate");
     refused(&c.dispatch("spawn", "amp-3", &[]), "has yet to read");
     refused(&c.admin(&["agent", "confirm-hosts"]), "is not open");
 

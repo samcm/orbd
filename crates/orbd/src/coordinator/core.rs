@@ -104,7 +104,14 @@ pub enum Msg {
         agent: AgentId,
         delete: bool,
         force: bool,
+        /// Once the backup store was told that the unknown orb is there: what came of that.
+        said: Option<crate::backend::fleet::backup::Said>,
         reply: super::moves::MoveReply,
+    },
+    /// The backup store was told where an operator says that the orb is, or not.
+    PlaceSaid {
+        orb: OrbId,
+        said: crate::backend::fleet::backup::Said,
     },
     HookFinished {
         hook: Hook,
@@ -145,6 +152,9 @@ pub struct Core {
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
+    /// Of orbs that were not known here: the peer of the move that an agent has them in. It says
+    /// so before it lists its orbs.
+    pub(super) aside: HashMap<(Location, OrbId), String>,
     /// The hosts that have listed all their orbs since this process started.
     listed: HashSet<Location>,
     /// The hosts that are being asked for that list, now or again after a failure.
@@ -256,6 +266,7 @@ impl Core {
             moves: HashMap::new(),
             strays: HashMap::new(),
             unknown_orbs: HashMap::new(),
+            aside: HashMap::new(),
             listed: HashSet::new(),
             listing: HashMap::new(),
             backups: None,
@@ -419,6 +430,7 @@ impl Core {
                 agent,
                 delete,
                 force,
+                said,
                 reply,
             } => {
                 // Its thread may have another orb by now, which is known.
@@ -435,14 +447,17 @@ impl Core {
                         Ok(())
                     }
                     Ok(_) => {
-                        let taken = self.locate_found(&amp_orb_id, &agent, force).await;
-                        taken.map(|r| {
-                            let _ = reply.send(r.map_err(GrpcStatus::failed_precondition));
-                        })
+                        self.locate_found(&amp_orb_id, &agent, force, said, reply)
+                            .await
                     }
                     Err(e) => Err(e),
                 };
                 if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
+                }
+            }
+            Msg::PlaceSaid { orb, said } => {
+                if let Err(err) = self.place_said(orb, said).await {
                     tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
                 }
             }
@@ -2196,6 +2211,7 @@ impl Core {
             }
             BackendEvent::Removed { location } => {
                 self.unknown_orbs.retain(|(l, _), _| *l != location);
+                self.aside.retain(|(l, _), _| *l != location);
                 // Its host will never run, or answer for, what it was sent: those commands
                 // end failed, the orbs as last recorded, so a spawn of one that never
                 // started is placed anew on its next try.
