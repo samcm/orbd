@@ -140,10 +140,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         crate::telemetry::init_metrics(listen).context("starting metrics listener")?;
     }
 
-    let mut offerings: HashMap<OfferingId, Offering> = HashMap::new();
-    for o in &config.offerings {
-        offerings.insert(o.id.clone(), o.to_offering()?);
-    }
+    let offerings = config.offerings()?.into_iter();
+    let offerings: HashMap<OfferingId, Offering> = offerings.map(|o| (o.id.clone(), o)).collect();
 
     // Start the agent fleet.
     let (core_tx, core_rx) = mpsc::channel::<core::Msg>(4096);
@@ -293,13 +291,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
                 service::DispatchService {
                     core: core_tx,
                     offerings: offerings_arc,
-                    providers: Arc::new(
-                        config
-                            .providers
-                            .iter()
-                            .map(|p| (p.id.clone(), p.orb_types.clone()))
-                            .collect(),
-                    ),
+                    providers: config.providers().into_iter().map(|(id, _)| id).collect(),
+                    orb_types: config.orb_types.iter().map(|t| t.id.clone()).collect(),
                     key,
                 },
             ),

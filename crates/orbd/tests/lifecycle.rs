@@ -269,7 +269,7 @@ fn provider_orb_types_choose_the_offering() {
     assert_eq!(gpu.code, 1, "{}", gpu.stderr);
     assert!(
         gpu.stderr
-            .contains("orb type \"gpu\" is not one of provider homelab's"),
+            .contains("orb type \"gpu\" is not one of orb_types"),
         "{}",
         gpu.stderr
     );

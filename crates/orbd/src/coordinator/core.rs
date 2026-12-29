@@ -4349,14 +4349,11 @@ mod tests {
             )
         };
         let offerings = |egress: &str| -> HashMap<OfferingId, Offering> {
-            let mut c: crate::config::coordinator::CoordinatorConfig =
+            let c: crate::config::coordinator::CoordinatorConfig =
                 serde_saphyr::from_str(&yaml(egress)).unwrap();
-            c.normalize().unwrap();
             c.validate().unwrap();
-            c.offerings
-                .iter()
-                .map(|o| (o.id.clone(), o.to_offering().unwrap()))
-                .collect()
+            let all = c.offerings().unwrap().into_iter();
+            all.map(|o| (o.id.clone(), o)).collect()
         };
         let created = offerings(", egress: { domains: [a.example] }");
         let orb = |offering: &str, spec_from: &str| {

@@ -129,25 +129,17 @@ fn overflow_agents_take_new_orbs_only_when_the_others_are_full() {
     );
 }
 
-/// Agents report their architecture and orbs only go to agents of theirs. An amd64
-/// offering spilling to an arm64 one puts a new orb on the arm64 agent once the amd64
-/// one is full, and the orb stays there; an arm64 offering never uses an amd64 agent.
+/// Agents report their architecture and orbs only go to agents of theirs. An orb
+/// type with both puts a new orb on the arm64 agent once the amd64
+/// one is full, and the orb stays there; one for arm64 never uses an amd64 agent.
 #[test]
 fn new_orbs_spill_across_architectures_and_stay_on_theirs() {
     let mut c = Cluster::new(&["amd"], 1);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let head = yaml.split("offerings:").next().unwrap();
-    let fake = "runtime: fake\n    resources: { vcpus: 2, memory_mib: 2048, disk_gib: 4 }";
-    std::fs::write(
-        &path,
-        format!(
-            "{head}offerings:\n  - id: {OFFERING}\n    {fake}\n    spill_to: [{OFFERING}@arm64]\n\
-             \x20 - id: {OFFERING}@arm64\n    {fake}\n    arch: arm64\n\
-             \x20 - id: arm-only\n    {fake}\n    arch: arm64\n"
-        ),
-    )
-    .unwrap();
+    let types = [
+        fake_type(OFFERING, 2, 2048, "    arch: [amd64, arm64]\n"),
+        fake_type("arm-only", 2, 2048, "    arch: arm64\n"),
+    ];
+    c.set_orb_types("", &types);
     c.set_agent_yaml(
         "mac",
         "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
@@ -449,25 +441,19 @@ fn agents_refuse_images_their_allowlist_does_not_name() {
 }
 
 /// An orb type with restricted egress (`egress`) goes only to agents that enforce it
-/// (here a fake runtime with `egress_policy`), never to one that does not (as Docker and
-/// macOS agents, and fake runtimes by default), and an orb of it does not wake on its
+/// (here a fake runtime with `egress_policy`), never to one that does not (as macOS
+/// agents, and fake runtimes by default), and an orb of it does not wake on its
 /// host once that host no longer enforces it. Orb types without `egress` go anywhere.
 #[test]
 fn restricted_egress_goes_only_to_agents_that_enforce_it() {
     let mut c = Cluster::new(&["open"], 4);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let head = yaml.split("offerings:").next().unwrap();
-    let fake = "runtime: fake\n    resources: { vcpus: 2, memory_mib: 2048, disk_gib: 4 }";
-    std::fs::write(
-        &path,
-        format!(
-            "{head}offerings:\n  - id: {OFFERING}\n    {fake}\n    \
-             egress: {{ domains: [ampcode.com, \"*.ampcode.com\"], allow: [\"tcp:203.0.113.0/24:443\"] }}\n\
-             \x20 - id: plain\n    {fake}\n"
-        ),
-    )
-    .unwrap();
+    let egress = "    egress: { domains: [ampcode.com, \"*.ampcode.com\"], \
+                  allow: [\"tcp:203.0.113.0/24:443\"] }\n";
+    let types = [
+        fake_type(OFFERING, 2, 2048, egress),
+        fake_type("plain", 2, 2048, ""),
+    ];
+    c.set_orb_types("", &types);
     let agent_yaml = |enforces: bool| {
         format!(
             "runtime:\n  fake:\n    memory_preserving_sleep: true\n    egress_policy: {enforces}\n    \
@@ -591,18 +577,8 @@ fn project_snapshot_placements_are_counted() {
 #[test]
 fn snapshot_misses_count_overflow_and_other_architectures() {
     let mut c = Cluster::new(&["amd"], 1);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let head = yaml.split("offerings:").next().unwrap();
-    let fake = "runtime: fake\n    resources: { vcpus: 2, memory_mib: 2048, disk_gib: 4 }";
-    std::fs::write(
-        &path,
-        format!(
-            "{head}offerings:\n  - id: {OFFERING}\n    {fake}\n    spill_to: [{OFFERING}@arm64]\n\
-             \x20 - id: {OFFERING}@arm64\n    {fake}\n    arch: arm64\n"
-        ),
-    )
-    .unwrap();
+    let both = fake_type(OFFERING, 2, 2048, "    arch: [amd64, arm64]\n");
+    c.set_orb_types("", &[both]);
     c.set_agent_yaml(
         "mac",
         "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \

@@ -104,9 +104,8 @@ fn the_example_has_every_setting() {
         let known = known.lines().next().unwrap().replace(" or ", ", ");
         let known: Vec<&str> = known.trim_start_matches("one of ").split(", ").collect();
         for key in known {
-            // Of the old form of the file, or refused.
-            if ["offerings", "providers", "prefer"].contains(&key) {
-                continue;
+            if key == "fake" {
+                continue; // for tests
             }
             let has = |l: &str| {
                 let l = l.trim_start().trim_start_matches("- ");
