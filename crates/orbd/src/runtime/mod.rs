@@ -385,20 +385,9 @@ pub trait Runtime: Send + Sync {
         Err(RuntimeError::Unsupported("moving orbs".into()))
     }
 
-    /// Whether it does [`export_disk`](Self::export_disk), and takes such an export back.
+    /// Whether its exports can go to the store, and come back from there.
     fn backs_up(&self) -> bool {
         false
-    }
-
-    /// [`export`](Self::export) of an orb at rest without its memory, for a backup: of one
-    /// whose sleep is held in RAM, too, and never of an archive. It holds no lock when it
-    /// returns and changes nothing. The caller stops reading before the orb is started.
-    async fn export_disk(
-        &self,
-        _orb: &OrbDefinition,
-        _ctx: &OpContext,
-    ) -> Result<Export, RuntimeError> {
-        Err(RuntimeError::Unsupported("backups".into()))
     }
 
     /// Judges the header of an export received for `orb`, before any of its data is

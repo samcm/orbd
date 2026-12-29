@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NU
 CREATE TABLE IF NOT EXISTS bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
 -- What this database calls itself in the backup store.
 CREATE TABLE IF NOT EXISTS backup_owner (id TEXT NOT NULL);
+-- The memory of orbs asleep in the store, with its key: nowhere else. `backup`: the row in
+-- `backups` it belongs to, once it is there.
+CREATE TABLE IF NOT EXISTS memories (
+    task TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL,
+    backup TEXT,
+    sealed BLOB NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

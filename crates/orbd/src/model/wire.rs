@@ -679,6 +679,10 @@ pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireErr
             m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
                 store: Some((&r.store).into()),
                 manifest: serde_json::to_string(&r.manifest).expect("serializes"),
+                memory: r.memory.as_ref().map_or_else(String::new, |(m, _)| {
+                    serde_json::to_string(m).expect("serializes")
+                }),
+                memory_key: r.memory.as_ref().map_or_else(Vec::new, |(_, k)| k.to_vec()),
             });
         }
         MoveStep::Release { leftover } => {
@@ -733,7 +737,10 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
                     bytes: m.bytes,
                     spare: m.spare_bytes,
                     from: m.peer.clone(),
-                    restore: m.restore.as_ref().map(restore_source).transpose()?,
+                    restore: match &m.restore {
+                        Some(r) => Some(Box::new(restore_source(r)?)),
+                        None => None,
+                    },
                 }),
                 MoveStepKind::Activate => MoveStep::Activate,
                 MoveStepKind::Release => MoveStep::Release {
@@ -761,22 +768,30 @@ impl From<&StoreAccess> for pb::StoreAccess {
 pub fn store_access(k: Option<&pb::StoreAccess>) -> Result<StoreAccess, WireError> {
     let k = k.ok_or_else(|| WireError("no access to the store".into()))?;
     orbd_store::check_scope(&k.scope).map_err(|e| WireError(e.to_string()))?;
-    let key = <[u8; 32]>::try_from(k.key.as_slice())
-        .map_err(|_| WireError("a store key is 32 bytes".into()))?;
     Ok(StoreAccess {
         scope: k.scope.clone(),
-        key: key.into(),
+        key: store_key(&k.key)?,
         ca: k.ca.clone(),
         bytes_per_sec: k.bytes_per_sec,
     })
 }
 
 fn restore_source(r: &pb::RestoreSource) -> Result<RestoreSource, WireError> {
+    let manifest =
+        |m: &str| serde_json::from_str(m).map_err(|e| WireError(format!("manifest: {e}")));
     Ok(RestoreSource {
         store: store_access(r.store.as_ref())?,
-        manifest: serde_json::from_str(&r.manifest)
-            .map_err(|e| WireError(format!("manifest: {e}")))?,
+        manifest: manifest(&r.manifest)?,
+        memory: match r.memory.is_empty() {
+            true => None,
+            false => Some((manifest(&r.memory)?, store_key(&r.memory_key)?)),
+        },
     })
+}
+
+pub fn store_key(k: &[u8]) -> Result<orbd_store::crypto::Key, WireError> {
+    let k = <[u8; 32]>::try_from(k).map_err(|_| WireError("a store key is 32 bytes".into()))?;
+    Ok(k.into())
 }
 
 const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [

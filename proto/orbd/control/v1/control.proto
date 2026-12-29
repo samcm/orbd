@@ -456,6 +456,8 @@ message SaveBackupRequest {
   string manifest = 3;
   // The guest had written its files out before it went to sleep.
   bool synced = 4;
+  // As `manifest`, of the memory it sleeps with; empty: without it.
+  string memory = 5;
 }
 
 message SaveBackupResponse {}
@@ -501,6 +503,14 @@ message BackupOrder {
   string base = 6;
   // The base's packs, by id, that are missing or damaged: not to be built on.
   repeated string bad_packs = 7;
+  // Set if the orb sleeps: where its memory goes, beside the disk.
+  optional MemoryTask memory = 8;
+}
+
+message MemoryTask {
+  string task_id = 1;
+  // Of this memory alone.
+  bytes key = 2;
 }
 
 // Where in the store an orb's backups are, the key they are encrypted with, and how this one
@@ -859,6 +869,9 @@ message RestoreSource {
   StoreAccess store = 1;
   // JSON: `orbd_store::manifest::Ref`.
   string manifest = 2;
+  // The same of the memory that belongs to `checkpoint`, and its key; empty: without it.
+  string memory = 3;
+  bytes memory_key = 4;
 }
 
 // The answer to a MoveOrder.

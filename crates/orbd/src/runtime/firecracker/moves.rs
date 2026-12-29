@@ -187,7 +187,7 @@ impl FirecrackerRuntime {
             Observed::Stopped { checkpoint } => checkpoint,
             other => return Err(RuntimeError::Other(format!("the orb is {other}"))),
         };
-        let mut export = self.disk_files(orb, true)?;
+        let mut export = self.disk_files(orb)?;
         if let Some(cp) = checkpoint {
             if found != Some(cp.generation) {
                 return Err(RuntimeError::CheckpointIncompatible(format!(
@@ -206,8 +206,8 @@ impl FirecrackerRuntime {
         Ok(export)
     }
 
-    /// The export without memory; of an archive only if `archived`.
-    pub(super) fn disk_files(&self, orb: OrbId, archived: bool) -> Result<Export, RuntimeError> {
+    /// The export without memory.
+    fn disk_files(&self, orb: OrbId) -> Result<Export, RuntimeError> {
         let recipe = self.read_recipe(orb)?;
         let dir = self.orb_paths(orb).dir;
         let mut files = Vec::new();
@@ -219,7 +219,7 @@ impl FirecrackerRuntime {
         };
         if dir.join(DISK).is_file() {
             add(DISK);
-        } else if archived && self.archive_info(orb).is_some() {
+        } else if self.archive_info(orb).is_some() {
             add(ARCHIVE);
             add(ARCHIVE_META);
         } else {

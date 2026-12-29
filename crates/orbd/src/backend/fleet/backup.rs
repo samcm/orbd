@@ -33,6 +33,8 @@
 //!   was put back. If they differ on where an orb is, nothing is written of it ([`newer`]).
 //! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
 //!   longest first.
+//! * An orb that sleeps is stored with its memory ([`Memory`]), which only this coordinator can
+//!   read.
 //! * Nothing is ever deleted from the store.
 //!
 //! ```text
@@ -138,6 +140,9 @@ pub struct Record {
     packs: Vec<Pack>,
     pub disk_bytes: u64,
     pub used_bytes: u64,
+    /// Its memory was stored with it. The key of that is with the coordinator that wrote this,
+    /// and nowhere else: for any other the orb boots from its disk.
+    pub memory: bool,
 }
 
 /// Where an orb is, in the store, sealed as its records are.
@@ -170,6 +175,17 @@ struct Note {
     key: String,
 }
 
+/// The memory an orb sleeps with, in the store: under a task and with a key of its own, which is
+/// only here, sealed. It is of use for one wake, and goes from the store after it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Memory {
+    task: String,
+    #[serde(with = "key")]
+    key: crypto::Key,
+    /// Once all of it is there.
+    stored: Option<Ref>,
+}
+
 /// The backup an agent is at. Kept, sealed, so that a coordinator that restarts does not
 /// cost the agent what it has sent.
 #[derive(Clone, Serialize, Deserialize)]
@@ -185,6 +201,8 @@ struct Task {
     base: Option<Ref>,
     /// Its packs that must not be built on.
     bad: Vec<String>,
+    /// If the orb sleeps.
+    memory: Option<Memory>,
     began_ms: u64,
     /// The session the order went to.
     #[serde(skip)]
@@ -1052,6 +1070,44 @@ impl Backups {
         self.say_place(db, orb, to, unix_ms_now()).await
     }
 
+    fn seal_memory(&self, m: &Memory) -> Result<Vec<u8>> {
+        crypto::seal_record(self.master()?, &m.task, &serde_json::to_vec(m)?)
+    }
+
+    /// Reads a manifest that an agent says it stored, as a restore would, and looks for every
+    /// object it names; not one thing is taken from the agent.
+    async fn read_back(
+        &self,
+        t: &Task,
+        key: &crypto::Key,
+        manifest: &Ref,
+        complete: bool,
+    ) -> Result<Manifest, Status> {
+        let (orb, agent, scope) = (t.orb.id, &t.agent, &t.scope);
+        let keys = ScopeKeys::new(scope, key);
+        let m = match get::load(&self.remote, scope, &keys, manifest).await {
+            Ok(m) if m.complete == complete => m,
+            Ok(_) => return Err(Status::invalid_argument("not what the manifest says")),
+            Err(e) if orbd_store::is_damage(&e) => {
+                tracing::error!(%orb, %agent, error = %format!("{e:#}"), "a new backup cannot be read back");
+                return Err(Status::invalid_argument(format!("its manifest: {e:#}")));
+            }
+            Err(e) => return Err(fine(e)),
+        };
+        let missing = self
+            .missing(scope, manifest, &m.packs)
+            .await
+            .map_err(fine)?;
+        if !missing.is_empty() {
+            let n = missing.len();
+            tracing::error!(%orb, %agent, ?missing, "an agent says that it stored what is not in the store");
+            return Err(Status::invalid_argument(format!(
+                "{n} objects are not in the store"
+            )));
+        }
+        Ok(m)
+    }
+
     fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
         let mut now = self.now();
         let last = now.failed.get(&orb).filter(|b| !b.why.is_empty());
@@ -1178,9 +1234,29 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
         .then(|| "its disk was archived; it is backed up after its next use".into())
 }
 
-fn put_task(c: &Connection, id: &str, sealed: Vec<u8>) -> Result<()> {
+/// `memory`: the task of the orb's memory, and what is known of it.
+fn put_task(
+    c: &mut Connection,
+    id: &str,
+    sealed: Vec<u8>,
+    orb: OrbId,
+    memory: Option<(String, Vec<u8>)>,
+) -> Result<()> {
+    let tx = c.transaction()?;
     let sql = "INSERT INTO backup_tasks(id, sealed) VALUES (?1, ?2)";
-    c.execute(sql, params![id, sealed])?;
+    tx.execute(sql, params![id, sealed])?;
+    if let Some((task, sealed)) = memory {
+        let sql = "INSERT INTO memories(task, orb_id, backup, sealed) VALUES (?1, ?2, NULL, ?3)";
+        tx.execute(sql, params![task, orb.to_string(), sealed])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The memory `task` is all there, and belongs to the backup `name`.
+fn keep_memory(c: &Connection, task: &str, name: &str, sealed: &[u8]) -> Result<()> {
+    let sql = "UPDATE memories SET backup = ?2, sealed = ?3 WHERE task = ?1";
+    c.execute(sql, params![task, name, sealed])?;
     Ok(())
 }
 
@@ -1427,6 +1503,10 @@ impl Inner {
                 .map(|r| serde_json::to_string(r).expect("serializes"))
                 .unwrap_or_default(),
             bad_packs: t.bad.clone(),
+            memory: t.memory.as_ref().map(|m| pb::MemoryTask {
+                task_id: m.task.clone(),
+                key: m.key.to_vec(),
+            }),
         };
         let event = Some(pb::coordinator_event::Event::Backup(order));
         let session = {
@@ -1524,8 +1604,23 @@ impl Inner {
             key = r.key;
             base = Some(r.manifest).filter(|m| !known.contains(&m.name(&r.scope)));
         }
+        let asleep = matches!(
+            orb.observation.state,
+            OrbState::Known {
+                state: StableOrbState::Sleeping { .. }
+            }
+        );
+        let memory = match asleep {
+            true => Some(Memory {
+                task: hex::encode(crypto::random::<16>()?),
+                key: crypto::Key::from(crypto::random()?),
+                stored: None,
+            }),
+            false => None,
+        };
         let t = Task {
             id: hex::encode(crypto::random::<16>()?),
+            memory,
             scope: format!("orb-{id}"),
             agent: agent_id,
             boot,
@@ -1540,7 +1635,13 @@ impl Inner {
         };
         let sealed = crypto::seal_record(b.master()?, &t.id, &serde_json::to_vec(&t)?)?;
         let tid = t.id.clone();
-        self.db.call(move |c| put_task(c, &tid, sealed)).await?;
+        let memory = match &t.memory {
+            Some(m) => Some((m.task.clone(), b.seal_memory(m)?)),
+            None => None,
+        };
+        self.db
+            .call(move |c| put_task(c, &tid, sealed, id, memory))
+            .await?;
         b.now().tasks.push(t.clone());
         tracing::info!(orb = %id, agent = %t.agent, again = t.base.is_some(), "backing an orb up");
         self.order_backup(b, &t);
@@ -1608,12 +1709,14 @@ impl Inner {
                 let why = Some(r.trouble).filter(|w| !w.is_empty());
                 t.trouble = why.map(|w| w.chars().take(500).collect());
             }
+            let memory = t.memory.as_ref().map(|m| m.task.as_str());
+            let own = object(&r.name, &t.scope)
+                .is_some_and(|(task, _)| task == t.id || Some(task) == memory);
             match &r.store {
                 Some(d) => {
-                    let id = object(&r.name, &t.scope).filter(|(task, _)| *task == t.id);
                     let (md5, sha256) =
                         (d.md5.as_slice().try_into(), d.sha256.as_slice().try_into());
-                    let (Some(_), Ok(md5), Ok(sha256)) = (id, md5, sha256) else {
+                    let (true, Ok(md5), Ok(sha256)) = (own, md5, sha256) else {
                         return no("not for this backup");
                     };
                     if d.length > MAX_OBJECT {
@@ -1623,9 +1726,7 @@ impl Inner {
                     signer.put(&r.name, &Digests { len, md5, sha256 }).await
                 }
                 // What it stored it reads back.
-                None if t.base.is_some_and(|m| m.name(&t.scope) == r.name)
-                    || r.name.starts_with(&format!("data/{}/{}/", t.scope, t.id)) =>
-                {
+                None if own || t.base.is_some_and(|m| m.name(&t.scope) == r.name) => {
                     signer.get(&r.name).await
                 }
                 None => return no("not what this backup builds on"),
@@ -1651,23 +1752,37 @@ impl Inner {
         let _one = b.saving.lock().await;
         let bad = |e: serde_json::Error| Status::invalid_argument(e.to_string());
         let manifest: Ref = serde_json::from_str(&r.manifest).map_err(bad)?;
+        let memory: Option<Ref> = match r.memory.is_empty() {
+            true => None,
+            false => Some(serde_json::from_str(&r.memory).map_err(bad)?),
+        };
         let id = hex::encode(manifest.id);
         let ending = format!("-{id}-{}", if r.complete { "full" } else { "part" });
         let like = format!("%{ending}");
-        // It was, and the answer got lost.
-        let done = self
+        // It was, and the answer got lost, or this process ended before it was all written down.
+        let done: Option<String> = self
             .db
             .call(move |c| {
-                let sql = "SELECT 1 FROM backups WHERE name LIKE ?1";
-                Ok(c.prepare(sql)?.exists([like])?)
+                let sql = "SELECT name FROM backups WHERE name LIKE ?1";
+                Ok(c.query_row(sql, [like], |r| r.get(0)).optional()?)
             })
             .await
             .map_err(fine)?;
-        if done {
-            return Ok(());
-        }
-        let t = b.task_of(agent, &r.task_id)?;
-        if hex::encode(manifest.task) != t.id || !Manifest::plausible(manifest.bytes) {
+        let t = match b.task_of(agent, &r.task_id) {
+            Err(_) if done.is_some() => return Ok(()),
+            t => t?,
+        };
+        let not_its =
+            |m: &Ref, task: &str| hex::encode(m.task) != task || !Manifest::plausible(m.bytes);
+        let memory = match (memory, t.memory.clone()) {
+            (None, _) => None,
+            (Some(m), Some(of)) if r.complete && !not_its(&m, &of.task) => Some(Memory {
+                stored: Some(m),
+                ..of
+            }),
+            _ => return Err(Status::invalid_argument("not this backup's memory")),
+        };
+        if not_its(&manifest, &t.id) {
             return Err(Status::invalid_argument("not this backup's manifest"));
         }
         let (orb, at, complete) = (t.orb.id, self.location(agent), r.complete);
@@ -1699,17 +1814,25 @@ impl Inner {
                 "the orb was used, or moved, meanwhile",
             ));
         }
-        // Read as a restore would, not taken from the agent.
-        let keys = ScopeKeys::new(&t.scope, &t.key);
-        let read = match get::load(&b.remote, &t.scope, &keys, &manifest).await {
-            Ok(m) if m.complete == r.complete => m,
-            Ok(_) => return Err(Status::invalid_argument("not what the manifest says")),
-            Err(e) if orbd_store::is_damage(&e) => {
-                tracing::error!(%orb, %agent, error = %format!("{e:#}"), "a new backup cannot be read back");
-                return Err(Status::invalid_argument(format!("its manifest: {e:#}")));
+        let read = b.read_back(&t, &t.key, &manifest, r.complete).await?;
+        let mut kept = None;
+        if let Some(m) = &memory {
+            let stored = m.stored.as_ref().expect("just set");
+            b.read_back(&t, &m.key, stored, true).await?;
+            kept = Some((m.task.clone(), b.seal_memory(m).map_err(fine)?));
+        }
+        if let Some(name) = done {
+            if let Some((task, sealed)) = kept {
+                self.db
+                    .call(move |c| keep_memory(c, &task, &name, &sealed))
+                    .await
+                    .map_err(fine)?;
             }
-            Err(e) => return Err(fine(e)),
-        };
+            if complete {
+                self.end_task(b, &t, None).await.map_err(fine)?;
+            }
+            return Ok(());
+        }
         let used_bytes = (read.entries.len() * orbd_store::CHUNK) as u64;
         let (packs, disk_bytes) = (read.packs, read.disk_size);
         // What a restore of it is allowed to write.
@@ -1719,14 +1842,6 @@ impl Inner {
             return Err(Status::invalid_argument(
                 "larger than the orb's disk may be",
             ));
-        }
-        let missing = b.missing(&t.scope, &manifest, &packs).await.map_err(fine)?;
-        if !missing.is_empty() {
-            let n = missing.len();
-            tracing::error!(%orb, %agent, ?missing, "an agent says that it stored what is not in the store");
-            return Err(Status::invalid_argument(format!(
-                "{n} objects are not in the store"
-            )));
         }
         b.owns().await.map_err(fine)?;
         // After every one there is, also those that nobody can read.
@@ -1747,6 +1862,7 @@ impl Inner {
             packs,
             disk_bytes,
             used_bytes,
+            memory: memory.is_some(),
             orb: t.orb.clone(),
         };
         let name = format!("{prefix}{seq:012}{ending}");
@@ -1757,7 +1873,12 @@ impl Inner {
             crate::crash_point!("coordinator::backup::recorded");
             let used = record.used_bytes;
             self.db
-                .call(move |c| remember(c, &name, seq, &record, &sealed))
+                .call(move |c| {
+                    if let Some((task, sealed)) = &kept {
+                        keep_memory(c, task, &name, sealed)?;
+                    }
+                    remember(c, &name, seq, &record, &sealed)
+                })
                 .await?;
             crate::crash_point!("coordinator::backup::saved");
             anyhow::Ok(used)

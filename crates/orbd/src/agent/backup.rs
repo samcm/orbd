@@ -7,14 +7,17 @@
 //! priority. What was read by then is still sent, and recorded as incomplete, for the next
 //! backup to build on.
 //!
-//! A backup is the disk and, as the manifest's `meta`, the runtime's description and the
-//! small files beside it: what [`crate::bundle`] carries in a move, without the memory. A
-//! restore puts the same files into the move's directory, and from there on is a move.
+//! A backup is what [`crate::runtime::Runtime::export`] lists: the disk and, as the manifest's
+//! `meta`, the runtime's description and the small files beside it. The memory of an orb that
+//! sleeps is a second object of the same kind, with a key of its own, sent after the disk and
+//! recorded with it. A sleep held in RAM is not backed up before it is written. A restore puts
+//! the same files into the move's directory, and from there on is a move.
 
 use super::objects::{self, PATIENCE, within};
 use super::{Shared, db, executor};
 use crate::bundle;
 use crate::model::*;
+use crate::runtime::{Export, Runtime, RuntimeError};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use orbd_proto::control::v1 as pb;
@@ -27,8 +30,8 @@ use orbd_store::{Bad, CHUNK, Cancel, Cancelled, Id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -36,6 +39,7 @@ use tonic::transport::Channel;
 /// Version of [`Meta`].
 const FORMAT: u32 = 1;
 const DISK: &str = "disk.raw";
+const MEMORY: &str = "memory";
 /// All files beside the disk.
 const MAX_SMALL: u64 = 1 << 20;
 
@@ -52,7 +56,7 @@ struct Meta {
     runtime: RuntimeKind,
     /// [`crate::runtime::Export::meta`].
     export: serde_json::Value,
-    /// All but the disk, in the export's order, as base64.
+    /// All but the disk, or the memory, in the export's order, as base64.
     files: Vec<(String, String)>,
 }
 
@@ -63,6 +67,8 @@ struct Order {
     store: StoreAccess,
     base: Option<Ref>,
     bad: HashSet<Id>,
+    /// The task and key of its memory.
+    memory: Option<(Id, orbd_store::crypto::Key)>,
 }
 
 fn id(hex: &str) -> Result<Id> {
@@ -83,6 +89,10 @@ fn parse(o: &pb::BackupOrder) -> Result<Order> {
             false => Some(serde_json::from_str(&o.base)?),
         },
         bad: o.bad_packs.iter().map(|p| id(p)).collect::<Result<_>>()?,
+        memory: match &o.memory {
+            Some(m) => Some((id(&m.task_id)?, crate::model::wire::store_key(&m.key)?)),
+            None => None,
+        },
     })
 }
 
@@ -212,22 +222,61 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
     };
     let soon = Instant::now() + Duration::from_secs(60);
     let ctx = super::maintenance::context(id, o.generation, soon, soon);
-    let export = rt.export_disk(&o.orb, &ctx).await?;
-    let mut disk = None;
-    let mut files = Vec::new();
-    let mut small = 0;
+    if super::hold::is_held(&*rt, id) {
+        return Err(Cancelled.into()); // its memory is no file yet
+    }
+    let disk = rt.export(&o.orb, None, &ctx).await?;
+    let mut memory = None;
+    if let (Some(cp), Some((task, key))) = (&checkpoint, &o.memory) {
+        match rt.export(&o.orb, Some(cp), &ctx).await {
+            Ok(mut all) => {
+                all.files
+                    .retain(|f| !disk.files.iter().any(|d| d.name == f.name));
+                let keys = ScopeKeys::new(&o.store.scope, key);
+                memory = Some(job(o, &*rt, all, MEMORY, *task, keys, None).await?);
+            }
+            // Nobody could: the disk is all there is to save.
+            Err(RuntimeError::CheckpointIncompatible(e)) => {
+                tracing::warn!(orb = %id, error = %e, "the memory of an orb asleep cannot be restored, and is not backed up");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let keys = ScopeKeys::new(&o.store.scope, &o.store.key);
+    let base = o.base.clone();
+    let job = job(o, &*rt, disk, DISK, self::id(&o.task)?, keys, base).await?;
+    let rec = Records {
+        sh,
+        client: objects::client(sh).await?,
+        order: o,
+        synced,
+        memory,
+        cancel,
+    };
+    objects::upload(sh, &o.task, &job, &o.store, cancel, &rec).await
+}
+
+/// What it takes to store the files of `export`: `large` by itself, the others with it.
+async fn job(
+    o: &Order,
+    rt: &dyn Runtime,
+    export: Export,
+    large: &str,
+    task: orbd_store::Id,
+    keys: ScopeKeys,
+    base: Option<Ref>,
+) -> Result<Job> {
+    let (mut path, mut files, mut small) = (None, Vec::new(), 0);
     for f in export.files {
-        if f.name == DISK {
-            disk = Some(f.path);
+        if f.name == large {
+            path = Some(f.path);
             continue;
         }
         small += tokio::fs::metadata(&f.path).await?.len();
         ensure!(small <= MAX_SMALL, "{} is too large", f.name);
         let data = tokio::fs::read(&f.path).await?;
-        files.push((
-            f.name,
-            base64::engine::general_purpose::STANDARD.encode(data),
-        ));
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        files.push((f.name, data));
     }
     let meta = Meta {
         version: FORMAT,
@@ -235,22 +284,28 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
         export: export.meta,
         files,
     };
-    let job = Job {
+    Ok(Job {
         scope: o.store.scope.clone(),
-        keys: ScopeKeys::new(&o.store.scope, &o.store.key),
-        task: self::id(&o.task)?,
-        base: o.base.clone(),
+        keys,
+        task,
+        base,
         bad: o.bad.clone(),
-        disk: disk.context("the orb has no disk of its own")?,
+        disk: path.with_context(|| format!("the orb has no {large} of its own"))?,
         meta: serde_json::to_vec(&meta)?,
-    };
-    let rec = Records {
-        sh,
-        client: objects::client(sh).await?,
-        order: o,
-        synced,
-    };
-    objects::upload(sh, &o.task, &job, &o.store, cancel, &rec).await
+    })
+}
+
+/// Of the memory only the whole counts, and it is recorded with the disk.
+#[derive(Default)]
+struct Whole(Mutex<Option<Ref>>);
+#[async_trait::async_trait]
+impl Recorder for Whole {
+    async fn save(&self, s: Saved) -> Result<()> {
+        if s.complete {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.manifest);
+        }
+        Ok(())
+    }
 }
 
 struct Records<'a> {
@@ -258,11 +313,22 @@ struct Records<'a> {
     client: AgentControlClient<Channel>,
     order: &'a Order,
     synced: bool,
+    /// Sent once all of the disk is stored: what is stored of a disk serves the next backup if
+    /// this one is cut short, but memory changes with every sleep.
+    memory: Option<Job>,
+    cancel: &'a Cancel,
 }
 
 #[async_trait::async_trait]
 impl Recorder for Records<'_> {
     async fn save(&self, s: Saved) -> Result<()> {
+        let mut memory = String::new();
+        if let Some(job) = self.memory.as_ref().filter(|_| s.complete) {
+            let (o, whole) = (self.order, Whole::default());
+            objects::upload(self.sh, &o.task, job, &o.store, self.cancel, &whole).await?;
+            let stored = whole.0.into_inner().unwrap_or_else(|e| e.into_inner());
+            memory = serde_json::to_string(&stored.context("the memory was not stored")?)?;
+        }
         // Each command cancels, too. This is the word of the database.
         if s.complete && unused(self.sh, self.order).await?.is_none() {
             return Err(Cancelled.into());
@@ -272,6 +338,7 @@ impl Recorder for Records<'_> {
             complete: s.complete,
             manifest: serde_json::to_string(&s.manifest)?,
             synced: self.synced,
+            memory,
         };
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
@@ -337,7 +404,7 @@ async fn report_check(sh: &Shared, said: pb::CheckReport) {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch(
     sh: &Shared,
-    rt: &Arc<dyn crate::runtime::Runtime>,
+    rt: &Arc<dyn Runtime>,
     id: MoveId,
     orb: &OrbDefinition,
     import: &Import,
@@ -372,48 +439,60 @@ async fn fetch_all(
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
 ) -> Result<bundle::Header> {
-    let (id, which) = (id.to_string(), &from.manifest);
-    let v = objects::Version::open(sh, &id, &from.store, which, token).await?;
-    let m = &v.manifest;
+    let id = id.to_string();
+    let mut parts = vec![(DISK, from.store.clone(), &from.manifest)];
+    if let Some((memory, key)) = &from.memory {
+        let store = StoreAccess {
+            key: key.clone(),
+            ..from.store.clone()
+        };
+        parts.push((MEMORY, store, memory));
+    }
+    let (mut small, mut large, mut entries, mut about) = (vec![], vec![], vec![], None);
+    let mut holds = 0;
+    for (name, store, which) in parts {
+        let v = objects::Version::open(sh, &id, &store, which, token).await?;
+        holds += v.manifest.entries.len() as u64 * CHUNK as u64;
+        let meta: Meta =
+            serde_json::from_slice(&v.manifest.meta).context("the backup's description")?;
+        ensure!(
+            meta.version == FORMAT,
+            "it is not a backup that this orbd knows: update it"
+        );
+        for (n, data) in meta.files {
+            ensure!(n != DISK && n != MEMORY, "two of {n}");
+            let data = base64::engine::general_purpose::STANDARD.decode(data)?;
+            entries.push(bundle::FileEntry {
+                name: n.clone(),
+                size: data.len() as u64,
+            });
+            small.push((n, data));
+        }
+        large.push((name, v));
+        // The disk's says what the orb is.
+        about.get_or_insert((meta.runtime, meta.export));
+    }
     // What this host made room for. No chunk is written twice.
-    let holds = m.entries.len() as u64 * CHUNK as u64;
     ensure!(
         holds <= import.bytes,
         "it holds {holds} bytes, and {} were announced",
         import.bytes
     );
-    let meta: Meta = serde_json::from_slice(&m.meta).context("the backup's description")?;
-    ensure!(
-        meta.version == FORMAT,
-        "it is not a backup that this orbd knows: update it"
-    );
-    let mut small = Vec::new();
-    for (name, data) in &meta.files {
-        ensure!(name != DISK, "two disks");
-        let data = base64::engine::general_purpose::STANDARD.decode(data)?;
-        small.push((name, data));
-    }
     let size: usize = small.iter().map(|(_, d)| d.len()).sum();
     ensure!(size as u64 <= MAX_SMALL, "its small files are too large");
-    let mut entries: Vec<_> = small
-        .iter()
-        .map(|(n, d)| bundle::FileEntry {
-            name: n.to_string(),
-            size: d.len() as u64,
-        })
-        .collect();
-    entries.push(bundle::FileEntry {
-        name: DISK.into(),
-        size: m.disk_size,
-    });
+    entries.extend(large.iter().map(|(name, v)| bundle::FileEntry {
+        name: name.to_string(),
+        size: v.manifest.disk_size,
+    }));
+    let (runtime, meta) = about.expect("at least a disk");
     let header = bundle::Header {
         orb: orb.id,
-        runtime: meta.runtime,
-        meta: meta.export,
+        runtime,
+        meta,
         files: entries,
     };
     // It allows only names it knows, so all of them are files in `files`.
-    rt.check_import(orb, None, &header)
+    rt.check_import(orb, import.checkpoint.as_ref(), &header)
         .map_err(|e| anyhow!(e))?;
     for (name, data) in small {
         let path = files.join(name);
@@ -425,7 +504,9 @@ async fn fetch_all(
         })
         .await??;
     }
-    v.download(&files.join(DISK), written, token).await?;
+    for (name, v) in large {
+        v.download(&files.join(name), written, token).await?;
+    }
     orbd_vm::fsutil::fsync_dir(files)?;
     Ok(header)
 }

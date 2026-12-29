@@ -381,8 +381,8 @@ mod real_stores {
         assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
         wait_backup(&c);
         if let (Some(s), Some(first)) = (&store.fake, first) {
-            // A pack and a manifest.
-            assert_eq!(s.puts("data/") - first, 2);
+            // A pack and a manifest, of the disk and of the memory.
+            assert_eq!(s.puts("data/") - first, 4);
             s.with(|s| {
                 for (name, data) in &s.objects {
                     assert!(!data.windows(SECRET.len()).any(|w| w == SECRET), "{name}");
@@ -786,7 +786,7 @@ fn records_that_do_not_fit() {
     });
     let l = c.admin(&["orb", "backups"]).stdout;
     assert!(l.contains("on agent-b"), "{l}");
-    // Built on nothing that another agent stored: a pack and a manifest again.
+    // Built on nothing that another agent stored: all of it again.
     let s = store.fake.as_ref().unwrap();
     assert_eq!(s.names("data/").len(), 2 * stored);
 
@@ -883,6 +883,7 @@ fn agents_that_ask_for_more() {
             complete: true,
             manifest: m.to_string(),
             synced: true,
+            memory: String::new(),
         }
     };
     for (who, id) in [(&a, task), (&a, other.as_str()), (&b, task)] {
@@ -894,6 +895,44 @@ fn agents_that_ask_for_more() {
     assert!(s.names("records/").is_empty());
     s.with(|s| s.slow_put = Duration::ZERO);
     wait_backup(&c);
+    store.check(&c);
+}
+
+/// The memory an orb sleeps with is stored beside its disk, and only the coordinator that had it
+/// stored has the key.
+#[test]
+fn an_orb_asleep_is_stored_with_its_memory() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    let memories = |c: &Cluster| -> Vec<(String, bool)> {
+        let db = c.root().join("coordinator/coordinator.sqlite");
+        let db = rusqlite::Connection::open(db).unwrap();
+        let sql = "SELECT task, backup IS (SELECT name FROM backups WHERE complete = 1)
+                   FROM memories";
+        let mut st = db.prepare(sql).unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let [(task, true)] = &memories(&c)[..] else {
+        panic!("{:?}", memories(&c));
+    };
+    let s = store.fake.as_ref().unwrap();
+    let mine = |n: &&String| n.split('/').nth(2) == Some(task);
+    let all = s.names("data/");
+    assert_eq!(all.iter().filter(mine).count(), 2, "{all:?}");
+
+    // Another coordinator has the disk alone.
+    c.kill_coordinator();
+    let db = c.root().join("coordinator/coordinator.sqlite");
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch("DELETE FROM backups; DELETE FROM memories")
+        .unwrap();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_backup(&c);
+    assert!(memories(&c).is_empty());
     store.check(&c);
 }
 
@@ -967,8 +1006,12 @@ fn several_at_once() {
             .collect();
         tasks.len()
     };
-    assert_eq!(of(&format!("orb-{}", c.orb_id("amp-1"))), 2);
-    assert!(of(&format!("orb-{id}")) <= 2);
+    assert_eq!(
+        of(&format!("orb-{}", c.orb_id("amp-1"))),
+        4,
+        "two disks, two memories"
+    );
+    assert!(of(&format!("orb-{id}")) <= 4);
 }
 
 /// `https` with an authority of one's own: agents need nothing set for it. Without

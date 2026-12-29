@@ -100,6 +100,15 @@ pub fn payload_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.disk"))
 }
 
+/// What the orb's last sleep saved: [`memory_of`].
+fn memory_file(state_dir: &Path, orb: OrbId) -> PathBuf {
+    fake_dir(state_dir).join(format!("{orb}.memory"))
+}
+
+fn memory_of(orb: OrbId, generation: u64) -> Vec<u8> {
+    format!("{orb} at {generation}\n").repeat(4000).into()
+}
+
 fn orb_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.json"))
 }
@@ -342,6 +351,9 @@ impl Runtime for FakeRuntime {
         if !self.memory_preserving {
             return Err(RuntimeError::Unsupported("memory-preserving sleep".into()));
         }
+        let memory = memory_of(orb.id, checkpoint_generation);
+        std::fs::write(memory_file(&self.state_dir, orb.id), memory)
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
         self.update(orb.id, |st| {
             if !st.running {
                 return Err(RuntimeError::CheckpointFailed("not running".into()));
@@ -479,6 +491,12 @@ impl Runtime for FakeRuntime {
                 path: payload,
             });
         }
+        if checkpoint.is_some() {
+            files.push(Source {
+                name: "memory".into(),
+                path: memory_file(&self.state_dir, orb.id),
+            });
+        }
         Ok(Export {
             meta: serde_json::Value::Null,
             files,
@@ -489,21 +507,16 @@ impl Runtime for FakeRuntime {
         self.moves.is_some()
     }
 
-    async fn export_disk(
-        &self,
-        orb: &OrbDefinition,
-        ctx: &OpContext,
-    ) -> Result<Export, RuntimeError> {
-        self.export(orb, None, ctx).await
-    }
-
     fn check_import(
         &self,
         orb: &OrbDefinition,
-        _checkpoint: Option<&SleepCheckpointRef>,
+        checkpoint: Option<&SleepCheckpointRef>,
         header: &Header,
     ) -> Result<(), String> {
-        let names: Vec<&str> = header.files.iter().map(|f| f.name.as_str()).collect();
+        let mut names: Vec<&str> = header.files.iter().map(|f| f.name.as_str()).collect();
+        if checkpoint.is_some() && names.pop() != Some("memory") {
+            return Err("its memory is missing".into());
+        }
         if header.orb != orb.id
             || header.runtime != RuntimeKind::Fake
             || !matches!(names[..], ["state.json"] | ["state.json", "disk.raw"])
@@ -515,7 +528,7 @@ impl Runtime for FakeRuntime {
 
     async fn stage_import(
         &self,
-        _orb: &OrbDefinition,
+        orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
         _header: Header,
         dir: &Path,
@@ -535,6 +548,11 @@ impl Runtime for FakeRuntime {
             if st.latest_checkpoint() != checkpoint.map(|c| c.generation) {
                 return Err(std::io::Error::other("another checkpoint"));
             }
+            if let Some(c) = checkpoint
+                && std::fs::read(dir.join("files/memory"))? != memory_of(orb.id, c.generation)
+            {
+                return Err(std::io::Error::other("another memory"));
+            }
             write_atomic(&dir.join("orb.json"), &serde_json::to_vec_pretty(&st)?)
         };
         staged().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
@@ -553,9 +571,13 @@ impl Runtime for FakeRuntime {
             };
         }
         let publish = || {
-            let payload = dir.join("files/disk.raw");
-            if payload.exists() {
-                std::fs::rename(payload, payload_file(&self.state_dir, orb))?;
+            for (name, to) in [
+                ("files/disk.raw", payload_file(&self.state_dir, orb)),
+                ("files/memory", memory_file(&self.state_dir, orb)),
+            ] {
+                if dir.join(name).exists() {
+                    std::fs::rename(dir.join(name), to)?;
+                }
             }
             std::fs::rename(staged, orb_file(&self.state_dir, orb))?;
             std::fs::File::open(fake_dir(&self.state_dir))?.sync_all()
@@ -595,6 +617,7 @@ impl Runtime for FakeRuntime {
         delay("fake::delete::delay", ctx).await?;
         fail::fail_point!("fake::delete", |a| Err(RuntimeError::Other(injected(a))));
         let _ = std::fs::remove_file(payload_file(&self.state_dir, orb));
+        let _ = std::fs::remove_file(memory_file(&self.state_dir, orb));
         self.update(orb, |st| {
             let existed = st.disk || st.running;
             st.disk = false;

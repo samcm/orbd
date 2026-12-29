@@ -80,7 +80,7 @@ pub struct Import {
     /// It comes from its backup, not from an agent. Not kept, since it has a key: a restore
     /// that was interrupted starts over.
     #[serde(skip)]
-    pub restore: Option<RestoreSource>,
+    pub restore: Option<Box<RestoreSource>>,
 }
 
 /// What an agent needs for one transfer to or from the store, besides leave
@@ -101,6 +101,8 @@ pub struct StoreAccess {
 pub struct RestoreSource {
     pub store: StoreAccess,
     pub manifest: orbd_store::manifest::Ref,
+    /// The memory of the import's checkpoint, and its key.
+    pub memory: Option<(orbd_store::manifest::Ref, orbd_store::crypto::Key)>,
 }
 
 impl std::fmt::Debug for RestoreSource {

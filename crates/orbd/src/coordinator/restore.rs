@@ -527,10 +527,11 @@ impl Core {
             bytes: r.used_bytes,
             spare: self.wake_headroom(orb),
             from: FROM.into(),
-            restore: Some(RestoreSource {
+            restore: Some(Box::new(RestoreSource {
                 store,
                 manifest: r.manifest.clone(),
-            }),
+                memory: None,
+            })),
         };
         self.order(m.id, orb, &m.target, MoveStep::Import(import));
         Ok(())
