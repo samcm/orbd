@@ -860,8 +860,6 @@ impl Core {
             (Some(_), Some(o)) => self.must_leave(head, o),
             _ => None,
         };
-        // To be placed like a new one: waking an agent helps only if there is one to wake.
-        let anew = orb.is_none() || leaves.is_some();
         let mut replaced: Option<(OrbRecord, String)> = None;
         let mut planned = None;
         // Nothing of it is on its host yet: where it may not start there, it is placed like a new
@@ -869,13 +867,16 @@ impl Core {
         if let (Some((why, o2)), Some(o)) = (leaves, &orb) {
             let p = match &o2 {
                 Some(o2) => self.plan(head, Some(o2), None, &mut report, &[]).await?,
-                None => Err(refuse(
-                    FailureCode::BackendUnavailable,
-                    format!(
-                        "{why}, and its orb type is no longer configured, so it has no other \
-                         place{ASK_OPERATOR}"
-                    ),
-                )),
+                None => {
+                    report.wake_in_vain = true;
+                    Err(refuse(
+                        FailureCode::BackendUnavailable,
+                        format!(
+                            "{why}, and its orb type is no longer configured, so it has no other \
+                             place{ASK_OPERATOR}"
+                        ),
+                    ))
+                }
             };
             planned = Some(p.map(|mut p| {
                 p.retire = Some((o.id, o.last_issued_generation));
@@ -942,9 +943,7 @@ impl Core {
         let plan = match planned {
             Ok(p) => p,
             Err(r)
-                if wakes
-                    && r.code == FailureCode::BackendUnavailable
-                    && !(anew && self.all_connected_and_closed()) =>
+                if wakes && r.code == FailureCode::BackendUnavailable && !report.wake_in_vain =>
             {
                 return match self.hold(head, orb.as_ref(), Some(r.clone())).await? {
                     Some(step) => Ok(step),
@@ -1260,17 +1259,6 @@ impl Core {
         self.backends.get(at.backend_id())?.closed(at)
     }
 
-    /// Whether there are agents, none of them away, and all are closed.
-    fn all_connected_and_closed(&self) -> bool {
-        let Some(fleet) = self.backends.get(&BackendId::new(FLEET_BACKEND)) else {
-            return false;
-        };
-        let runtime = crate::model::RuntimeKind::Firecracker; // any: each agent is listed
-        let hosts = fleet.move_hosts(&ExecutionTarget::Fleet { runtime });
-        let mut hosts = hosts.iter().filter(|(_, h)| !h.removed).peekable();
-        hosts.peek().is_some() && hosts.all(|(at, h)| h.connected && self.closed(at).is_some())
-    }
-
     /// `refusal`: placement found no host. None: carry on as without `wake:`.
     pub(super) async fn hold(
         &mut self,
@@ -1556,6 +1544,7 @@ impl Core {
                 let (chosen, demand, template) = match placed {
                     Ok(p) => p,
                     Err(mut r) => {
+                        report.wake_in_vain = seen.closed && !seen.may_come;
                         if seen.kept_out {
                             report.kept_for_wakes = true;
                             r.message.push_str(ASK_FOR_ROOM);
@@ -1628,6 +1617,7 @@ impl Core {
                 *report = PlacementReport {
                     snapshot: snapshot_placement,
                     kept_for_wakes,
+                    wake_in_vain: false,
                 };
                 Ok(Ok(plan))
             }
@@ -1700,10 +1690,16 @@ impl Core {
             .collect();
         if available.is_empty() {
             // Which pool these are in, and what they can run, is not known.
-            let hosts = backend.move_hosts(&offering.spec.target).into_iter();
+            let hosts = backend.move_hosts(&offering.spec.target);
+            seen.closed |= !closed.is_empty();
+            seen.may_come |=
+                cands.iter().any(able) || hosts.iter().any(|(_, h)| !h.removed && !h.connected);
             let mut unheard = Vec::new();
             let mut unsure = Vec::new();
-            for (at, _) in hosts.filter(|(_, h)| !h.removed && h.pool.is_none()) {
+            for (at, _) in hosts
+                .into_iter()
+                .filter(|(_, h)| !h.removed && h.pool.is_none())
+            {
                 let name = super::moves::name(&at);
                 let so = if pool.is_some() {
                     ", pool not known: it"
@@ -3491,6 +3487,10 @@ struct Seen {
     kept_out: bool,
     /// None could, for a reason that only the operator can change.
     ask_operator: bool,
+    /// One that can run it is closed.
+    closed: bool,
+    /// One is away, or can run it and is not closed: it may take the orb once it is back.
+    may_come: bool,
 }
 
 /// What to report of a plan.
@@ -3502,6 +3502,9 @@ struct PlacementReport {
     /// Room kept for wakes had the orb refused, or placed on an overflow host or a spill
     /// target.
     kept_for_wakes: bool,
+    /// Refused for what waking agents does not change: those that can run it are closed, and
+    /// none is away.
+    wake_in_vain: bool,
 }
 
 impl PlacementReport {

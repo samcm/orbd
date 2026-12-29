@@ -146,15 +146,19 @@ fn hook_timeout_is_configurable() {
     assert_eq!(hooks(&log), "", "the command was killed before it finished");
 }
 
-/// No wake command helps a new orb while every agent is connected and closed: it is refused at
-/// once. With one away it is tried, and `orbd status` says why it was in vain.
+/// No wake command helps a new orb while every agent that can run it is connected and closed: it
+/// is refused at once. With one away it is tried, and `orbd status` says why it was in vain.
 #[test]
 fn a_new_orb_wakes_no_agent_if_all_are_there_and_closed() {
-    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    let mut c = Cluster::new(&["agent-a", "agent-b", "arm"], 2);
     let log = with_wake(&c, "  timeout_secs: 2\n", false);
+    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+               disk: { free_gib: 1000, total_gib: 2000 }\n";
+    c.set_agent_yaml("arm", arm);
     c.start_coordinator("");
     c.start_agent("agent-a", "");
-    c.wait_connected(1);
+    c.start_agent("arm", "");
+    c.wait_connected(2);
     assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
     assert_ok(&c.dispatch("pause", "amp-old", &[]), "pause");
     assert_ok(&c.admin(&["agent", "close", "agent-a"]), "close");
@@ -169,7 +173,7 @@ fn a_new_orb_wakes_no_agent_if_all_are_there_and_closed() {
     assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
 
     c.start_agent("agent-b", "");
-    c.wait_connected(2);
+    c.wait_connected(3);
     assert_ok(&c.admin(&["agent", "close", "agent-b"]), "close");
     c.terminate_agent("agent-b", Duration::from_secs(30));
     let j = c.dispatch("spawn", "amp-1", &[]);
