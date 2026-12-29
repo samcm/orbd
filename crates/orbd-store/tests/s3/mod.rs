@@ -26,6 +26,8 @@ pub struct State {
     pub fail_marks: bool,
     /// Closes connections without an answer.
     pub cut: bool,
+    /// Damages objects of these lengths, once their hash was checked.
+    pub rots: std::ops::Range<usize>,
     /// Before the answer to each PUT, also to those that wait already.
     pub slow_put: Duration,
 }
@@ -178,7 +180,11 @@ fn answer(
             {
                 return error(400, "XAmzContentSHA256Mismatch");
             }
-            s.objects.insert(name, body);
+            let mut body = Vec::from(body);
+            if s.rots.contains(&body.len()) {
+                *body.last_mut().unwrap() ^= 1;
+            }
+            s.objects.insert(name, body.into());
             (200, Bytes::new())
         }
         "GET" if name.is_empty() => {

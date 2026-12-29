@@ -271,9 +271,6 @@ impl Recorder for Records<'_> {
             task_id: self.order.task.clone(),
             complete: s.complete,
             manifest: serde_json::to_string(&s.manifest)?,
-            packs: serde_json::to_string(&s.packs)?,
-            disk_bytes: s.disk_size,
-            used_bytes: s.used,
             synced: self.synced,
         };
         let started = Instant::now();

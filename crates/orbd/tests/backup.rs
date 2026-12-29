@@ -857,6 +857,7 @@ fn agents_that_ask_for_more() {
     let new = format!("data/{scope}/{task}/{}", "0".repeat(32));
     let ask = |a: &mut AgentControlClient<Channel>, r| store.rt.block_on(a.sign_object(r));
     assert!(ask(&mut a, sign(new.clone(), true)).is_ok(), "its own");
+    assert!(ask(&mut a, sign(first.clone(), false)).is_ok(), "its own");
     // Not its backup.
     let e = ask(&mut b, sign(new.clone(), true)).unwrap_err();
     assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
@@ -869,8 +870,7 @@ fn agents_that_ask_for_more() {
         (format!("data/orb-{other}/{task}/{other}"), true),
         (format!("data/{scope}/{task}/../{other}"), true),
         (format!("data/{scope}/{task}/{other}/x"), true),
-        (new, false),
-        (first.clone(), false),
+        (format!("data/{scope}/{other}/{other}"), false),
     ] {
         let e = ask(&mut a, sign(name.clone(), put)).unwrap_err();
         assert_eq!(e.code(), Code::PermissionDenied, "{name}: {e}");
@@ -882,9 +882,6 @@ fn agents_that_ask_for_more() {
             task_id: task.into(),
             complete: true,
             manifest: m.to_string(),
-            packs: "[]".into(),
-            disk_bytes: 1,
-            used_bytes: 1,
             synced: true,
         }
     };
@@ -898,6 +895,22 @@ fn agents_that_ask_for_more() {
     s.with(|s| s.slow_put = Duration::ZERO);
     wait_backup(&c);
     store.check(&c);
+}
+
+/// A backup whose manifest does not come back as it was sent is none, and an operator is told.
+#[test]
+fn a_manifest_that_does_not_come_back() {
+    let store = Store::new("");
+    let s = store.fake.as_ref().unwrap();
+    // The packs are larger, records smaller.
+    s.with(|s| s.rots = 8 << 10..1 << 20);
+    let c = asleep(&store, &[A], 60);
+    wait_until(LONG, "the backup to fail", || {
+        let why = info(&c)["no_backup"].to_string();
+        why.contains("the last try failed") && why.contains("its manifest")
+    });
+    assert!(!s.names("data/").is_empty());
+    assert!(s.names("records/").is_empty());
 }
 
 /// Orbs of several agents are backed up at the same time, each on with its own after the

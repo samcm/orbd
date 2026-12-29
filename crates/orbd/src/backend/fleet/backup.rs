@@ -59,10 +59,12 @@ use crate::model::*;
 use crate::secrets;
 use anyhow::{Context, Result, bail, ensure};
 use orbd_proto::control::v1 as pb;
-use orbd_store::manifest::{Pack, Ref};
+use orbd_store::Damage;
+use orbd_store::crypto::{self, ScopeKeys};
+use orbd_store::get;
+use orbd_store::manifest::{Manifest, Pack, Ref};
 use orbd_store::remote::{Digests, Remote, Signer};
 use orbd_store::s3::Bucket;
-use orbd_store::{Damage, crypto};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -120,9 +122,9 @@ pub struct Record {
     /// coordinator that has to find out who may still run it: any agent can restore it.
     pub orb: OrbRecord,
     /// All of the disk as it was at rest after the orb's last command, and all of it in the
-    /// store: it is written only once every object it names was seen there in its full size,
-    /// and the store took none whose hash is not the one signed for. Which objects the
-    /// manifest needs is the agent's word. Else it is not the disk's state at any one time.
+    /// store: it is written only once the coordinator has read and decrypted the manifest and
+    /// seen every object that it names in its full size, and the agent has read each new pack
+    /// back as it sent it. Else it is not the disk's state at any one time.
     pub complete: bool,
     pub made_ms: u64,
     /// When the orb went to rest in this state.
@@ -1620,7 +1622,10 @@ impl Inner {
                     let len = d.length;
                     signer.put(&r.name, &Digests { len, md5, sha256 }).await
                 }
-                None if t.base.is_some_and(|m| m.name(&t.scope) == r.name) => {
+                // What it stored it reads back.
+                None if t.base.is_some_and(|m| m.name(&t.scope) == r.name)
+                    || r.name.starts_with(&format!("data/{}/{}/", t.scope, t.id)) =>
+                {
                     signer.get(&r.name).await
                 }
                 None => return no("not what this backup builds on"),
@@ -1646,7 +1651,6 @@ impl Inner {
         let _one = b.saving.lock().await;
         let bad = |e: serde_json::Error| Status::invalid_argument(e.to_string());
         let manifest: Ref = serde_json::from_str(&r.manifest).map_err(bad)?;
-        let packs: Vec<Pack> = serde_json::from_str(&r.packs).map_err(bad)?;
         let id = hex::encode(manifest.id);
         let ending = format!("-{id}-{}", if r.complete { "full" } else { "part" });
         let like = format!("%{ending}");
@@ -1663,16 +1667,8 @@ impl Inner {
             return Ok(());
         }
         let t = b.task_of(agent, &r.task_id)?;
-        if hex::encode(manifest.task) != t.id {
-            return Err(Status::invalid_argument("another backup's manifest"));
-        }
-        // What a restore of it is allowed to write.
-        let most = max_disk(t.orb.spec.template.resources).min(orbd_store::MAX_DISK);
-        let whole = r.disk_bytes.next_multiple_of(orbd_store::CHUNK as u64);
-        if r.disk_bytes > most || r.used_bytes > whole {
-            return Err(Status::invalid_argument(
-                "larger than the orb's disk may be",
-            ));
+        if hex::encode(manifest.task) != t.id || !Manifest::plausible(manifest.bytes) {
+            return Err(Status::invalid_argument("not this backup's manifest"));
         }
         let (orb, at, complete) = (t.orb.id, self.location(agent), r.complete);
         let generation = t.orb.last_issued_generation;
@@ -1703,6 +1699,27 @@ impl Inner {
                 "the orb was used, or moved, meanwhile",
             ));
         }
+        // Read as a restore would, not taken from the agent.
+        let keys = ScopeKeys::new(&t.scope, &t.key);
+        let read = match get::load(&b.remote, &t.scope, &keys, &manifest).await {
+            Ok(m) if m.complete == r.complete => m,
+            Ok(_) => return Err(Status::invalid_argument("not what the manifest says")),
+            Err(e) if orbd_store::is_damage(&e) => {
+                tracing::error!(%orb, %agent, error = %format!("{e:#}"), "a new backup cannot be read back");
+                return Err(Status::invalid_argument(format!("its manifest: {e:#}")));
+            }
+            Err(e) => return Err(fine(e)),
+        };
+        let used_bytes = (read.entries.len() * orbd_store::CHUNK) as u64;
+        let (packs, disk_bytes) = (read.packs, read.disk_size);
+        // What a restore of it is allowed to write.
+        let most = max_disk(t.orb.spec.template.resources).min(orbd_store::MAX_DISK);
+        let whole = disk_bytes.next_multiple_of(orbd_store::CHUNK as u64);
+        if disk_bytes > most || used_bytes > whole {
+            return Err(Status::invalid_argument(
+                "larger than the orb's disk may be",
+            ));
+        }
         let missing = b.missing(&t.scope, &manifest, &packs).await.map_err(fine)?;
         if !missing.is_empty() {
             let n = missing.len();
@@ -1728,8 +1745,8 @@ impl Inner {
             key: t.key.clone(),
             manifest,
             packs,
-            disk_bytes: r.disk_bytes,
-            used_bytes: r.used_bytes,
+            disk_bytes,
+            used_bytes,
             orb: t.orb.clone(),
         };
         let name = format!("{prefix}{seq:012}{ending}");

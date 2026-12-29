@@ -452,14 +452,10 @@ message SaveBackupRequest {
   string task_id = 1;
   // Whether it is all of the disk, as it was after the command the order names.
   bool complete = 2;
-  // JSON: `orbd_store::manifest::Ref`, and `Vec<orbd_store::manifest::Pack>`.
+  // JSON: `orbd_store::manifest::Ref`. The coordinator reads it and looks for all it names.
   string manifest = 3;
-  string packs = 4;
-  uint64 disk_bytes = 5;
-  // What of them is not zero.
-  uint64 used_bytes = 6;
   // The guest had written its files out before it went to sleep.
-  bool synced = 7;
+  bool synced = 4;
 }
 
 message SaveBackupResponse {}
