@@ -125,6 +125,12 @@ pub(crate) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
             if let ExecutionTarget::Fleet { runtime } = &d.spec.template.target
                 && row.is_some_and(|r| !r.is_deleted())
             {
+                if *runtime == crate::model::RuntimeKind::Docker {
+                    anyhow::bail!(
+                        "orb {id} runs on docker, and this build has no Docker runtime: start the \
+                         build that ran the orb, delete it there, then update"
+                    );
+                }
                 anyhow::bail!(
                     "orb {id} runs on {}, which this agent does not enable; enable that runtime \
                      again (or delete the orb from an agent that has it)",

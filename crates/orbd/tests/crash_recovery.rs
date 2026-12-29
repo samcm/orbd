@@ -1098,25 +1098,26 @@ fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
         .collect();
     assert_eq!(old.len(), 3);
     let (fake, docker) = (r#""runtime":"fake""#, r#""runtime":"docker""#);
-    let agent =
-        rusqlite::Connection::open(c.root().join("agents/agent-a/state/agent.sqlite")).unwrap();
+    let file = c.root().join("agents/agent-a/state/agent.sqlite");
+    let to_docker = |values: [String; 5]| {
+        let sql = "UPDATE receipts SET orb_json = replace(replace(orb_json, ?2, ?3), ?4, ?5)
+                   WHERE orb_id = ?1";
+        let agent = rusqlite::Connection::open(&file).unwrap();
+        assert!(agent.execute(sql, values).unwrap() > 0);
+    };
+    let mut there = None;
     for [id, spec, digest, thread] in old {
         let spec = spec.replace(fake, docker);
         let new = hex::encode(sha2::Sha256::digest(&spec));
         let sql = "UPDATE orbs SET spec_json = ?2, spec_digest = ?3 WHERE id = ?1";
         assert_eq!(d.execute(sql, [&id, &spec, &new]).unwrap(), 1);
-        // An agent without the runtime of an orb that is still on it does not start.
+        let on_agent = [id, fake.into(), docker.into(), digest, new];
         if thread == "amp-there" {
-            continue;
+            there = Some(on_agent);
+        } else {
+            to_docker(on_agent);
         }
-        let sql = "UPDATE receipts SET orb_json = replace(replace(orb_json, ?2, ?3), ?4, ?5)
-                   WHERE orb_id = ?1";
-        let n = agent
-            .execute(sql, [&id, fake, docker, &digest, &new])
-            .unwrap();
-        assert!(n > 0);
     }
-    drop(agent);
     for (_, sql) in &triggers {
         d.execute(sql, []).unwrap();
     }
@@ -1131,4 +1132,15 @@ fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
     assert_eq!(refused.code, 1, "{}", refused.stdout);
     let why = "this orb ran in a Docker container, and orbd no longer runs those: it cannot start";
     assert!(refused.stderr.contains(why), "{}", refused.stderr);
+
+    // Its agent does not start either, and says what to do.
+    c.kill_agent("agent-a");
+    to_docker(there.unwrap());
+    c.start_agent("agent-a", "");
+    c.wait_agent_crash("agent-a", Duration::from_secs(20));
+    let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
+    let why = "runs on docker, and this build has no Docker runtime: start the build that ran the \
+               orb, delete it there, then update";
+    assert!(log.contains(why), "{log}");
+    assert!(!log.contains("enable that runtime"), "{log}");
 }
