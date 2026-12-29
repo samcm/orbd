@@ -131,7 +131,7 @@ pub enum OperatorJob {
         give_up: bool,
     },
     /// An operator says that nothing is left of the given-up orb.
-    DropGivenUp,
+    DropGivenUp(OrbId),
 }
 
 pub struct Core {
@@ -1270,39 +1270,24 @@ impl Core {
         Ok(all)
     }
 
-    /// Takes the orbs of `amp` that were given up off the list, on an operator's word that
-    /// nothing is left of them.
-    async fn drop_given_up(
-        &mut self,
-        amp: &AmpOrbId,
-    ) -> Result<std::result::Result<String, GrpcStatus>> {
-        let orbs = self.given_up(amp).await?;
-        for o in &orbs {
-            let id = o.id;
-            if let Some(cmd) = self.db.call(move |c| store::open_command(c, id)).await? {
-                let key = CommandKey {
-                    operation_id: cmd.operation_id,
-                    orb_id: id,
-                    generation: cmd.generation,
-                };
-                let r = refuse(FailureCode::Cancelled, "an operator dropped the orb");
-                let gone = OrbState::known(StableOrbState::Deleted);
-                self.complete(key, synthetic_outcome(gone, r), false)
-                    .await?;
-            }
-            self.db
-                .call(move |c| store::give_up_orb(c, id, unix_ms_now()))
-                .await?;
-            tracing::warn!(orb = %id, amp_orb_id = %amp, "an operator says that nothing is left of a given-up orb; orbd no longer tries to delete it");
+    /// Takes a given-up orb off the list, on an operator's word that nothing is left of it.
+    async fn drop_given_up(&mut self, id: OrbId) -> Result<String> {
+        if let Some(cmd) = self.db.call(move |c| store::open_command(c, id)).await? {
+            let key = CommandKey {
+                operation_id: cmd.operation_id,
+                orb_id: id,
+                generation: cmd.generation,
+            };
+            let r = refuse(FailureCode::Cancelled, "an operator dropped the orb");
+            let gone = OrbState::known(StableOrbState::Deleted);
+            let outcome = synthetic_outcome(gone, r);
+            self.complete(key, outcome, false).await?;
         }
-        Ok(match orbs.is_empty() {
-            true => Err(GrpcStatus::failed_precondition(format!(
-                "no orb {amp} was given up that is still to be deleted"
-            ))),
-            false => Ok(
-                "orbd no longer tries to delete it, and `orbd status` no longer lists it".into(),
-            ),
-        })
+        self.db
+            .call(move |c| store::drop_given_up(c, id, unix_ms_now()))
+            .await?;
+        tracing::warn!(orb = %id, "an operator says that nothing is left of a given-up orb; orbd no longer tries to delete it");
+        Ok("orbd no longer tries to delete it, and `orbd status` no longer lists it".into())
     }
 
     /// The type that `old`, which never started, gets if it is placed anew for `head`.
@@ -2779,9 +2764,9 @@ impl Core {
         let min_asleep = match job {
             OperatorJob::Delete { min_asleep, .. } => min_asleep,
             OperatorJob::Pause => None,
-            OperatorJob::DropGivenUp => {
-                let m = self.drop_given_up(&amp_orb_id).await?;
-                return answer(&tx, m).await;
+            OperatorJob::DropGivenUp(id) => {
+                let m = self.drop_given_up(id).await?;
+                return answer(&tx, Ok(m)).await;
             }
         };
         let cutoff = min_asleep.map(|m| now.saturating_sub(m.as_millis() as u64));

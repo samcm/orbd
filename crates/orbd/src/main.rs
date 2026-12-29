@@ -389,6 +389,7 @@ enum OrbCommand {
         give_up: bool,
         /// Delete nothing, but take an orb that was given up off that list, once you have deleted
         /// its sandbox at Boat yourself or closed the account: orbd stops trying to delete it.
+        /// If the thread gave up several, name the sandbox instead (`bx_...`, see `orbd status`).
         #[arg(long, conflicts_with_all = ["min_asleep_mins", "force", "give_up"])]
         drop_given_up: bool,
         #[command(flatten)]

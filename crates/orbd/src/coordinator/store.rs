@@ -658,6 +658,17 @@ pub fn refused_hosts(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// SQL: the orb `o` is deleted where it was. Off the agents a delete also succeeds that found
+/// nothing while a create was under way, whose sandbox may still come
+/// ([`ProcessDisposition::Unknown`]).
+const GONE: &str =
+    "(COALESCE(json_extract(o.observation_json, '$.state.state.kind'), '') = 'deleted'
+    AND NOT (json_extract(o.location_json, '$.kind') = 'external'
+        AND COALESCE((SELECT json_extract(m.outcome_json, '$.processes') FROM commands m
+                      WHERE m.orb_id = o.id AND m.status = 'terminal'
+                        AND json_extract(m.action_json, '$.kind') = 'delete'
+                      ORDER BY m.generation DESC LIMIT 1), '') = 'unknown'))";
+
 /// Removes the rows of incarnations retired for a new placement before `before_ms`
 /// (orb, commands, tombstone, reservation) once nothing is left to do for them: their
 /// old host deleted them, answered that it cannot run them, or was sent every delete
@@ -669,7 +680,7 @@ pub fn prune_retired_unstarted(
 ) -> Result<usize> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ids: Vec<String> = {
-        let mut st = tx.prepare(
+        let mut st = tx.prepare(&format!(
             "SELECT o.id FROM orbs o
              WHERE o.retired_ms IS NOT NULL AND o.retired_ms < ?1
                AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
@@ -680,8 +691,7 @@ pub fn prune_retired_unstarted(
                                  AND m.status = 'terminal'
                                  AND json_extract(m.action_json, '$.kind') IN ('spawn', 'pause')
                                  AND json_type(m.outcome_json, '$.result.Ok') IS NOT NULL)
-               AND (COALESCE(json_extract(o.observation_json, '$.state.state.kind'), '')
-                        = 'deleted'
+               AND ({GONE}
                     OR EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                                  AND m.status = 'terminal'
                                  AND json_extract(m.action_json, '$.kind') = 'delete'
@@ -690,7 +700,7 @@ pub fn prune_retired_unstarted(
                     OR json_extract(o.location_json, '$.kind') = 'fleet'
                        AND (SELECT COUNT(*) FROM commands m WHERE m.orb_id = o.id
                           AND json_extract(m.action_json, '$.kind') = 'delete') >= ?2)",
-        )?;
+        ))?;
         st.query_map(params![before_ms as i64, max_deletes as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -740,7 +750,7 @@ impl RetiredUndeleted {
 /// them (`UnsupportedCapability`: an agent without their runtime, which created nothing
 /// of them). Filtered here, only the fields a delete needs.
 pub fn retired_undeleted(c: &Connection) -> Result<Vec<RetiredUndeleted>> {
-    let mut st = c.prepare(
+    let mut st = c.prepare(&format!(
         "SELECT o.id, o.amp_orb_id, o.location_json, o.last_issued_generation, o.spec_digest,
                 json_extract(o.spec_json, '$.template.target'),
                 json_extract(o.spec_json, '$.template.resources'),
@@ -758,13 +768,13 @@ pub fn retired_undeleted(c: &Connection) -> Result<Vec<RetiredUndeleted>> {
          FROM orbs o
          WHERE o.retired_ms IS NOT NULL
            AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
-           AND COALESCE(json_extract(o.observation_json, '$.state.state.kind'), '') <> 'deleted'
+           AND NOT {GONE}
            AND NOT EXISTS (SELECT 1 FROM commands m
                            WHERE m.orb_id = o.id AND m.status = 'terminal'
                              AND json_extract(m.action_json, '$.kind') = 'delete'
                              AND json_extract(m.outcome_json, '$.result.Err.code')
                                  = 'unsupported_capability')",
-    )?;
+    ))?;
     let rows = st.query_map([], |r| {
         Ok(RetiredUndeleted {
             id: uuid_col(r, 0, OrbId::parse)?,
@@ -934,6 +944,14 @@ pub fn forget_operators_delete(c: &Connection, orb: OrbId) -> Result<()> {
             params![orb.to_string()],
         )?;
     }
+    Ok(())
+}
+
+/// Nothing is left of an orb that was given up, an operator says.
+pub fn drop_given_up(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
+    give_up_orb(c, orb, now)?;
+    let sql = "DELETE FROM delete_tombstones WHERE orb_id = ?1";
+    c.execute(sql, [orb.to_string()])?;
     Ok(())
 }
 

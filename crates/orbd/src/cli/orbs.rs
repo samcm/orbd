@@ -945,7 +945,7 @@ pub async fn drop_given_up(socket: &Path, orb: &str, json: bool) -> Result<Strin
             ..Default::default()
         })
         .await
-        .map_err(|s| job_error(&s, &format!("{orb} not dropped")))?;
+        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb} not dropped"))))?;
     done(orb, "dropped", r.into_inner().message, json)
 }
 

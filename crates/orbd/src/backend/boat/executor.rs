@@ -96,6 +96,15 @@ CREATE TABLE replaced (
 );
 "#;
 
+/// The accounts at Boat in which a sandbox of the orb was made, or a create sent ("" for one that
+/// Boat did not tell). Boat says of a sandbox of another account that it does not exist, so that
+/// is believed only if this is the key's account and no other.
+const MAKERS: &str = "CREATE TABLE IF NOT EXISTS makers (
+    orb_id TEXT NOT NULL,
+    account TEXT NOT NULL,
+    PRIMARY KEY (orb_id, account)
+)";
+
 /// Polling interval for sandbox state.
 const POLL: Duration = Duration::from_secs(2);
 /// A stop Boat has not acted on is sent again after this long.
@@ -210,7 +219,7 @@ struct Receipt {
 struct Binding {
     incarnation: u64,
     sandbox_id: Option<String>,
-    asked: bool,
+    asked_ms: Option<u64>,
     unused: bool,
     asleep: bool,
     deleted: bool,
@@ -226,7 +235,7 @@ impl Binding {
 
     /// Whether Boat may have a sandbox of the orb.
     fn may_exist(&self, r: &Receipt) -> bool {
-        r.orb_exists || self.sandbox_id.is_some() || self.asked || !self.unused
+        r.orb_exists || self.sandbox_id.is_some() || self.asked_ms.is_some() || !self.unused
     }
 }
 
@@ -305,7 +314,7 @@ fn binding(c: &Connection, orb: OrbId) -> rusqlite::Result<Binding> {
         [orb.to_string()],
     )?;
     c.query_row(
-        "SELECT incarnation, sandbox_id, asked_ms IS NOT NULL, unused, asleep, deleted_ms
+        "SELECT incarnation, sandbox_id, asked_ms, unused, asleep, deleted_ms
          FROM sandboxes
          WHERE orb_id = ?1",
         [orb.to_string()],
@@ -313,13 +322,26 @@ fn binding(c: &Connection, orb: OrbId) -> rusqlite::Result<Binding> {
             Ok(Binding {
                 incarnation: r.get::<_, i64>(0)? as u64,
                 sandbox_id: r.get(1)?,
-                asked: r.get(2)?,
+                asked_ms: r.get::<_, Option<i64>>(2)?.map(|ms| ms as u64),
                 unused: r.get(3)?,
                 asleep: r.get(4)?,
                 deleted: r.get::<_, Option<i64>>(5)?.is_some(),
             })
         },
     )
+}
+
+fn made_by(c: &Connection, orb: OrbId, account: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO makers (orb_id, account) VALUES (?1, ?2)",
+        [&orb.to_string(), account],
+    )?;
+    Ok(())
+}
+
+/// Whether a create that was sent then has made its sandbox by now, or never does.
+fn settled(asked_ms: u64) -> bool {
+    unix_ms_now().saturating_sub(asked_ms) as u128 >= CREATE_SETTLED.as_millis()
 }
 
 fn instant_at(unix_ms: u64) -> Instant {
@@ -578,6 +600,8 @@ pub struct Executor {
     /// By Boat size, or for all of them ("").
     starts_refused: Mutex<BTreeMap<String, StartsRefused>>,
     looks: Mutex<HashMap<OrbId, Look>>,
+    /// The key's account, once asked for.
+    account: tokio::sync::OnceCell<Option<String>>,
 }
 
 impl Executor {
@@ -589,7 +613,7 @@ impl Executor {
         events: UnboundedSender<BackendEvent>,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            db: Db::open_with(path, SCHEMA, SCHEMA_VERSION)?,
+            db: Db::open_with(path, SCHEMA, SCHEMA_VERSION, MAKERS)?,
             api,
             key,
             auto_stop_secs,
@@ -598,6 +622,7 @@ impl Executor {
             orb_locks: Mutex::default(),
             starts_refused: Mutex::default(),
             looks: Mutex::default(),
+            account: Default::default(),
         }))
     }
 
@@ -833,8 +858,11 @@ impl Executor {
             let Some((incarnation, asked_ms, deleted)) = row else {
                 continue;
             };
-            let settled =
-                unix_ms_now().saturating_sub(asked_ms as u64) as u128 >= CREATE_SETTLED.as_millis();
+            let settled = settled(asked_ms as u64)
+                && match self.account().await {
+                    Ok(me) => self.made_only_by(orb, me).await?,
+                    Err(_) => false,
+                };
             let Ok(found) = self.api.list(&of_orb(orb)).await else {
                 continue;
             };
@@ -846,7 +874,7 @@ impl Executor {
                 }
                 continue;
             }
-            let mut all_gone = true;
+            let (came, mut all_gone) = (!found.is_empty(), true);
             for sb in found {
                 tracing::warn!(%orb, sandbox = %sb.id, "deleting a Boat sandbox that showed up after its orb was deleted");
                 if let Err(e) = self.api.delete(&sb.id).await {
@@ -854,7 +882,7 @@ impl Executor {
                     all_gone = false;
                 }
             }
-            if settled && all_gone {
+            if (settled || came) && all_gone {
                 self.asked_in_vain(orb).await?;
             }
         }
@@ -909,8 +937,12 @@ impl Executor {
     /// orb once it has run.
     async fn saw(&self, orb: OrbId, sb: &Sandbox) -> anyhow::Result<()> {
         let (ran, asleep) = (has_run(sb), sb.state == "archived");
+        let maker = sb.created_by_id.clone();
         self.db
             .call(move |c| {
+                if let Some(maker) = maker {
+                    made_by(c, orb, &maker)?;
+                }
                 c.execute(
                     "UPDATE sandboxes SET unused = unused AND NOT ?2, asleep = ?3
                      WHERE orb_id = ?1 AND (asleep <> ?3 OR (unused AND ?2))",
@@ -1314,17 +1346,40 @@ impl Executor {
 
     /// Before a create, which is sent only where Boat has no sandbox of the orb and none is
     /// known to have had files: the one it makes is unused until it runs.
-    async fn asking(&self, orb: OrbId) -> anyhow::Result<()> {
+    async fn asking(&self, orb: OrbId, ctx: &Ctx) -> Result<(), Stop> {
+        let me = self.retrying(ctx, || self.account()).await?;
+        let me = me.ok().flatten().unwrap_or_default();
         let now = unix_ms_now() as i64;
         self.db
             .call(move |c| {
+                made_by(c, orb, &me)?;
                 c.execute(
                     "UPDATE sandboxes SET asked_ms = ?2, unused = 1 WHERE orb_id = ?1",
                     params![orb.to_string(), now],
                 )?;
                 Ok(())
             })
-            .await
+            .await?;
+        Ok(())
+    }
+
+    /// The id of the account of the key, which stays the same until the coordinator restarts.
+    async fn account(&self) -> Result<Option<String>, ApiError> {
+        let ask = || self.api.account();
+        self.account.get_or_try_init(ask).await.cloned()
+    }
+
+    /// Whether every sandbox of the orb was made in the account `me`.
+    async fn made_only_by(&self, orb: OrbId, me: Option<String>) -> anyhow::Result<bool> {
+        let makers: Vec<String> = self
+            .db
+            .call(move |c| {
+                let mut st = c.prepare("SELECT account FROM makers WHERE orb_id = ?1")?;
+                let rows = st.query_map([orb.to_string()], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await?;
+        Ok(me.is_some_and(|me| makers == [me]))
     }
 
     /// No sandbox comes of the creates sent.
@@ -1583,7 +1638,7 @@ impl Executor {
                     auto_stop_secs: self.auto_stop_secs,
                 };
                 let what = "creating the Boat sandbox";
-                self.asking(orb).await?;
+                self.asking(orb, ctx).await?;
                 let unanswered = AtomicBool::new(false);
                 let created = self
                     .start_call(ctx, what, size, || async {
@@ -1889,16 +1944,36 @@ impl Executor {
             })
             .await?
         {
+            self.saw(orb, &sb).await?;
             if !ids.contains(&sb.id) {
                 ids.push(sb.id);
             }
         }
+        // What is found is deleted for sure.
+        let creating = ids.is_empty() && b.asked_ms.is_some_and(|ms| !settled(ms));
         let mut missed = false;
         for id in &ids {
             ctx.log(&format!("deleting Boat sandbox {id}"));
             missed |= !self
                 .call(ctx, "deleting the Boat sandbox", || self.api.delete(id))
                 .await?;
+        }
+        if missed || ids.is_empty() && (r.orb_exists || b.asked_ms.is_some()) {
+            let me = self.retrying(ctx, || self.account()).await?;
+            if !self.made_only_by(orb, me.ok().flatten()).await? {
+                let which = match ids.as_slice() {
+                    [] => "the orb's sandbox".into(),
+                    ids => ids.join(", "),
+                };
+                return Err(failed(
+                    FailureCode::BackendUnavailable,
+                    format!(
+                        "Boat does not know {which} under this key, which it says also of a \
+                         sandbox of another account: the key is not known to be of the account \
+                         that made it"
+                    ),
+                ));
+            }
         }
         let now = unix_ms_now() as i64;
         self.db
@@ -1921,7 +1996,11 @@ impl Executor {
         Ok(Finished {
             result: Ok(ActionResult::Deleted),
             observed: OrbState::known(StableOrbState::Deleted),
-            processes: ProcessDisposition::NotApplicable,
+            // Unknown: a create that was sent may still make a sandbox.
+            processes: match creating {
+                true => ProcessDisposition::Unknown,
+                false => ProcessDisposition::NotApplicable,
+            },
         })
     }
 }

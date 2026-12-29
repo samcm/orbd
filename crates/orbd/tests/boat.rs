@@ -24,6 +24,8 @@ struct Sandbox {
     /// Boat goes on trying a stop that it had to refuse.
     stop_pending: bool,
     machine: Machine,
+    /// The account that made it.
+    account: u32,
 }
 
 /// What the bootstrap script meets in a sandbox, in a directory: `run/` and `etc/`, the active
@@ -181,6 +183,10 @@ struct FakeBoat {
     /// A resume gives back the same machine with its programs running, as within minutes
     /// of the stop.
     quick_resume: bool,
+    /// The key's account. It sees no sandboxes of others: they do not exist.
+    account: u32,
+    /// Deletes are answered 409.
+    refuse_deletes: bool,
 }
 
 fn respond(s: &mut TcpStream, status: u16, body: Value) {
@@ -216,7 +222,8 @@ fn sandbox_json(id: &str, sb: &Sandbox) -> Value {
     let expired = (sb.expired && !sb.hidden).then_some("2026-01-01T00:00:00Z");
     let error = (sb.state == "error").then_some("lost contact with the machine");
     json!({ "id": id, "name": id, "state": sb.state, "error": error,
-            "dataExpiredAt": expired, "labels": sb.create_body["labels"] })
+            "dataExpiredAt": expired, "createdById": format!("acc_{}", sb.account),
+            "labels": sb.create_body["labels"] })
 }
 
 impl FakeBoat {
@@ -307,7 +314,15 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
     let refused = f
         .refuse_starts
         .filter(|_| f.refuse_size.is_none_or(|s| size == s));
+    let account = f.account;
+    let theirs = |id: &str| f.sandboxes.get(id).is_some_and(|sb| sb.account != account);
     match (method.as_str(), seg.as_slice()) {
+        ("GET", ["me"]) => {
+            let id = format!("acc_{account}");
+            respond(&mut conn, 200, json!({ "ok": true, "user": { "id": id } }));
+        }
+        (_, ["sandboxes", id, ..]) if theirs(id) => refuse(&mut conn, 404, "not_found"),
+        ("DELETE", ["sandboxes", _]) if f.refuse_deletes => refuse(&mut conn, 409, "conflict"),
         ("POST", ["sandboxes"] | ["sandboxes", _, "resume"]) if refused.is_some() => {
             let (status, code) = refused.unwrap();
             refuse(&mut conn, status, code);
@@ -338,6 +353,7 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                         Sandbox {
                             state: state.into(),
                             create_body: body,
+                            account,
                             ..Sandbox::default()
                         },
                     );
@@ -365,8 +381,10 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
                 .sandboxes
                 .iter()
                 .filter(|(_, sb)| {
-                    want.iter()
-                        .all(|(k, v)| sb.create_body["labels"][k].as_str() == Some(v.as_str()))
+                    sb.account == account
+                        && want
+                            .iter()
+                            .all(|(k, v)| sb.create_body["labels"][k].as_str() == Some(v.as_str()))
                 })
                 .map(|(id, sb)| sandbox_json(id, sb))
                 .collect();
@@ -1548,6 +1566,105 @@ fn a_given_up_orb_is_listed_until_boat_has_deleted_it() {
 
     c.kill_coordinator();
     fake.lock().unwrap().key_revoked = false;
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+}
+
+/// Boat says of another account's sandbox that it does not exist: with the key of another
+/// account no delete succeeds, given up or not, and the right key ends it.
+#[test]
+fn another_accounts_key_confirms_no_delete() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_coordinator();
+    fake.lock().unwrap().account = 1;
+    c.start_coordinator("");
+    let deleted = c.dispatch("delete", "amp-1", &[]);
+    assert_ne!(deleted.code, 0, "{}", output(&deleted));
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    wait_until(Duration::from_secs(20), "why it stays", || {
+        given_up(&c).unwrap().contains("does not know bx_")
+    });
+    c.kill_coordinator();
+    fake.lock().unwrap().account = 0;
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+}
+
+/// The sandbox was deleted at Boat by hand: the key of its own account confirms that.
+#[test]
+fn a_404_for_the_right_account_confirms_the_delete() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    fake.lock().unwrap().sandboxes.clear();
+    assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    wait_deleted(&fake, &c);
+}
+
+/// A thread gave up two orbs, and the operator deleted one of the sandboxes.
+#[test]
+fn a_drop_takes_one_orb_off_the_list() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().refuse_deletes = true;
+    for _ in 0..2 {
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        assert_ok(&c.admin(&GIVE_UP), "give up");
+    }
+    let ids: Vec<String> = fake.lock().unwrap().sandboxes.keys().cloned().collect();
+    let drop = c.admin(&DROP);
+    assert_ne!(drop.code, 0);
+    assert!(
+        ids.iter().all(|id| drop.stderr.contains(id)),
+        "{}",
+        drop.stderr
+    );
+    let one = c.admin(&["orb", "delete", "--drop-given-up", &ids[0]]);
+    assert_ok(&one, "drop one");
+    assert!(given_up(&c).unwrap().contains(&ids[1]));
+    assert_ok(&c.admin(&DROP), "the only one left");
+    assert_eq!(given_up(&c), None);
+}
+
+/// A create is still under way when the orb is given up: the delete finds no sandbox yet, and
+/// `orbd status` does not say that all is gone. `boat:` goes before the sandbox comes.
+#[test]
+fn a_given_up_orb_is_listed_while_its_create_is_under_way() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().slow_create = Duration::from_secs(30);
+    let spawn = c.dispatch_bg("spawn", "amp-1", &[]);
+    wait_until(Duration::from_secs(20), "the create", || {
+        fake.lock().unwrap().creates() == 1
+    });
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    spawn.join().unwrap();
+    let ended = || {
+        let db = c.root().join("coordinator/coordinator.sqlite");
+        let sql = "SELECT COUNT(*) FROM commands WHERE action_json LIKE '%delete%'
+                   AND status = 'terminal'";
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 1
+    };
+    wait_until(Duration::from_secs(20), "the delete's end", ended);
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 0);
+    assert!(given_up(&c).is_some());
+    let with = remove_boat(&mut c);
+    wait_until(Duration::from_secs(60), "the sandbox", || {
+        fake.lock().unwrap().sandboxes.len() == 1
+    });
+    assert!(given_up(&c).is_some());
+    std::fs::write(c.root().join("coordinator.yaml"), with).unwrap();
+    c.kill_coordinator();
     c.start_coordinator("");
     wait_deleted(&fake, &c);
 }

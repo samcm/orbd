@@ -104,7 +104,10 @@ impl Orbs for OrbsService {
                 .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
                 .collect(),
             places: self.places(&live, &snap),
-            given_up: self.given_up().await.map_err(internal)?,
+            given_up: {
+                let all = self.given_up().await.map_err(internal)?;
+                all.into_iter().map(|(_, o)| o).collect()
+            },
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
@@ -195,14 +198,19 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::DeleteOrbResponse>, Status> {
         let r = request.into_inner();
         let min_asleep = (!r.force).then(|| Duration::from_secs(r.min_asleep_secs));
+        let mut amp_orb_id = r.amp_orb_id;
         let job = match r.drop_given_up {
-            true => OperatorJob::DropGivenUp,
+            true => {
+                let (id, amp) = self.named_given_up(&amp_orb_id).await?;
+                amp_orb_id = amp;
+                OperatorJob::DropGivenUp(id)
+            }
             false => OperatorJob::Delete {
                 min_asleep,
                 give_up: r.give_up,
             },
         };
-        let message = self.job(&r.amp_orb_id, job).await?;
+        let message = self.job(&amp_orb_id, job).await?;
         Ok(Response::new(pb::DeleteOrbResponse { message }))
     }
 
@@ -851,19 +859,49 @@ impl OrbsService {
         outside.or_else(closed)
     }
 
-    async fn given_up(&self) -> anyhow::Result<Vec<pb::GivenUpOrb>> {
+    async fn given_up(&self) -> anyhow::Result<Vec<(OrbId, pb::GivenUpOrb)>> {
         let mut orbs = self.db.call(|c| store::retired_undeleted(c)).await?;
         orbs.retain(|o| o.off_agents());
         // Boat may not be configured or started, so its executor is not asked.
         let mut ids = crate::backend::boat::sandbox_ids(&self.state_dir, &orbs);
-        let pb = |o: store::RetiredUndeleted| pb::GivenUpOrb {
-            external_id: ids.remove(&o.id).unwrap_or_default(),
-            backend_id: o.location.backend_id().to_string(),
-            amp_orb_id: o.amp_orb_id,
-            since_unix_ms: o.retired_ms,
-            failed: o.failed.unwrap_or_default(),
+        let pb = |o: store::RetiredUndeleted| {
+            let given_up = pb::GivenUpOrb {
+                external_id: ids.remove(&o.id).unwrap_or_default(),
+                backend_id: o.location.backend_id().to_string(),
+                amp_orb_id: o.amp_orb_id,
+                since_unix_ms: o.retired_ms,
+                failed: o.failed.unwrap_or_default(),
+            };
+            (o.id, given_up)
         };
         Ok(orbs.into_iter().map(pb).collect())
+    }
+
+    /// The one given-up orb that `query` names: by its Amp orb or thread id, or, as a thread may
+    /// have given up several, by its sandbox's id, or its own where that is not known.
+    async fn named_given_up(&self, query: &str) -> Result<(OrbId, String), Status> {
+        let amp = amp_id(query);
+        let mut all = self.given_up().await.map_err(internal)?;
+        all.retain(|(id, o)| {
+            Some(&o.amp_orb_id) == amp.as_ref() || o.external_id == query || id.to_string() == query
+        });
+        match all.as_slice() {
+            [] => Err(Status::failed_precondition(format!(
+                "no orb {query} was given up that is still to be deleted"
+            ))),
+            [(id, o)] => Ok((*id, o.amp_orb_id.clone())),
+            several => {
+                let ids = several.iter().map(|(id, o)| match o.external_id.as_str() {
+                    "" => id.to_string(),
+                    sandbox => sandbox.to_owned(),
+                });
+                Err(Status::failed_precondition(format!(
+                    "{query} gave up {} orbs; name the sandbox that is gone: {}",
+                    several.len(),
+                    ids.collect::<Vec<_>>().join(", ")
+                )))
+            }
+        }
     }
 
     /// The backends that are places themselves, and the orb types that go there last.
