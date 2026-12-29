@@ -1993,6 +1993,19 @@ fn throttle(
 mod tests {
     use super::*;
 
+    /// What orbd 0.6.0 wrote of an orb asleep is read, and written, as it is: such orbs still
+    /// wake with their programs.
+    #[test]
+    fn orbs_asleep_since_older_builds_are_read() {
+        fn same<T: Serialize + serde::de::DeserializeOwned>(json: &str) {
+            let read: T = serde_json::from_str(json).unwrap();
+            let wrote: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), wrote);
+        }
+        same::<VmRecipe>(include_str!("testdata/vm.json"));
+        same::<CheckpointManifest>(include_str!("testdata/manifest.json"));
+    }
+
     fn manifest(guest_boot_id: Option<String>) -> CheckpointManifest {
         CheckpointManifest {
             orb: OrbId::generate(),

@@ -1824,6 +1824,19 @@ fn qmp_err(e: qmp::QmpError) -> RuntimeError {
 mod tests {
     use super::*;
 
+    /// What orbd 0.5.1 wrote of an orb asleep is read, and written, as it is: such orbs still
+    /// wake with their programs.
+    #[test]
+    fn orbs_asleep_since_older_builds_are_read() {
+        fn same<T: Serialize + serde::de::DeserializeOwned>(json: &str) {
+            let read: T = serde_json::from_str(json).unwrap();
+            let wrote: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), wrote);
+        }
+        same::<VmRecipe>(include_str!("testdata/vm.json"));
+        same::<CheckpointManifest>(include_str!("testdata/manifest.json"));
+    }
+
     /// VMX and SVM are hidden only on x86_64, and only from orbs without kvm; an arm64
     /// agent (a Mac under Hypervisor.framework) never passes x86 CPU flags to QEMU.
     #[test]
