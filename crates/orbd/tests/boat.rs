@@ -187,6 +187,8 @@ struct FakeBoat {
     account: u32,
     /// Deletes are answered 409.
     refuse_deletes: bool,
+    /// The key lacks `account.read`: `/me` is answered 403.
+    hide_me: bool,
 }
 
 fn respond(s: &mut TcpStream, status: u16, body: Value) {
@@ -317,6 +319,7 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
     let account = f.account;
     let theirs = |id: &str| f.sandboxes.get(id).is_some_and(|sb| sb.account != account);
     match (method.as_str(), seg.as_slice()) {
+        ("GET", ["me"]) if f.hide_me => refuse(&mut conn, 403, "api_key_action_forbidden"),
         ("GET", ["me"]) => {
             let id = format!("acc_{account}");
             respond(&mut conn, 200, json!({ "ok": true, "user": { "id": id } }));
@@ -1562,7 +1565,7 @@ fn a_given_up_orb_is_listed_until_boat_has_deleted_it() {
         assert!(listed.contains(part), "{part}: {listed}");
     }
     let again = output(&c.admin(&GIVE_UP));
-    assert!(again.contains("given up already"), "{again}");
+    assert!(again.contains("given up or deleted already"), "{again}");
 
     c.kill_coordinator();
     fake.lock().unwrap().key_revoked = false;
@@ -1593,7 +1596,8 @@ fn another_accounts_key_confirms_no_delete() {
     wait_deleted(&fake, &c);
 }
 
-/// The sandbox was deleted at Boat by hand: the key of its own account confirms that.
+/// The sandbox was deleted at Boat by hand: the key of its own account confirms that, once Boat
+/// has had the time to know better.
 #[test]
 fn a_404_for_the_right_account_confirms_the_delete() {
     let (fake, url) = FakeBoat::start();
@@ -1605,6 +1609,87 @@ fn a_404_for_the_right_account_confirms_the_delete() {
     fake.lock().unwrap().sandboxes.clear();
     assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
     assert_ok(&c.admin(&GIVE_UP), "give up");
+    let listed = |c: &Cluster| {
+        let status = status_of(c);
+        let all = status["problems"].as_array().unwrap();
+        all.iter().filter(|p| p["kind"] == "orb_given_up").count()
+    };
+    let boat = rusqlite::Connection::open(c.root().join("coordinator/boat.sqlite")).unwrap();
+    let sql = "SELECT count(*) FROM sandboxes WHERE sandbox_id IS NULL AND asked_ms IS NOT NULL";
+    wait_until(Duration::from_secs(20), "the deletes", || {
+        boat.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 2
+    });
+    assert_eq!(listed(&c), 2);
+    c.kill_coordinator();
+    let sql = "UPDATE sandboxes SET asked_ms = asked_ms - 600000";
+    boat.execute(sql, []).unwrap();
+    drop(boat);
+    c.start_coordinator("");
+    wait_until(Duration::from_secs(60), "the deletes to be sure", || {
+        listed(&c) == 0
+    });
+}
+
+/// A scoped key without `account.read` made the orb, whose sandbox is gone; a full one of that
+/// account confirms it.
+#[test]
+fn a_full_key_confirms_what_a_scoped_one_could_not() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = boat_cluster(&url);
+    fake.lock().unwrap().hide_me = true;
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().sandboxes.clear();
+    let scoped = c.dispatch("delete", "amp-1", &[]);
+    assert_ne!(scoped.code, 0);
+    for part in ["`account.read`", "--drop-given-up amp-1"] {
+        assert!(output(&scoped).contains(part), "{}", output(&scoped));
+    }
+    c.kill_coordinator();
+    fake.lock().unwrap().hide_me = false;
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "with a full key");
+}
+
+/// An ordinary delete succeeds while a create is under way, and the orb stays listed.
+#[test]
+fn a_deleted_orb_is_listed_while_its_create_is_under_way() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    fake.lock().unwrap().slow_create = Duration::from_secs(60);
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    assert_ne!(c.dispatch("spawn", "amp-1", &short).code, 0);
+    assert_ok(&c.admin(&["orb", "delete", "--force", "amp-1"]), "delete");
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 0);
+    assert!(given_up(&c).is_some());
+    let with = remove_boat(&mut c);
+    wait_until(Duration::from_secs(70), "the sandbox", || {
+        fake.lock().unwrap().sandboxes.len() == 1
+    });
+    assert!(given_up(&c).is_some());
+    std::fs::write(c.root().join("coordinator.yaml"), with).unwrap();
+    c.kill_coordinator();
+    c.start_coordinator("");
+    wait_deleted(&fake, &c);
+}
+
+/// Boat lists the sandbox, and says in passing that it does not know it when it is to be deleted.
+#[test]
+fn a_doubted_404_keeps_the_orb_listed() {
+    let (fake, url) = FakeBoat::start();
+    let mut c = cloud(&url);
+    c.start_coordinator("");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    fake.lock().unwrap().hide = true;
+    assert_ok(&c.admin(&GIVE_UP), "give up");
+    // Long enough for a look, too.
+    std::thread::sleep(Duration::from_secs(40));
+    assert!(given_up(&c).is_some());
+    assert_eq!(fake.lock().unwrap().only().state, "ready");
+    fake.lock().unwrap().hide = false;
+    c.kill_coordinator();
+    c.start_coordinator("");
     wait_deleted(&fake, &c);
 }
 

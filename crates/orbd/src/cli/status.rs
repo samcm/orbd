@@ -589,8 +589,8 @@ Problem kinds (stable; `kind` in --json), worst first:
                       e.g. because Amp rejects the provider's token
   backend_not_configured
                       orbs live on Boat, and the coordinator's configuration has no `boat:`
-  orb_given_up        an orb on Boat was given up (`orbd orb delete --give-up`), and Boat has not
-                      confirmed yet that its sandbox is gone: it may cost money
+  orb_given_up        an orb on Boat was given up (`orbd orb delete --give-up`) or deleted, and
+                      it is not sure yet that its sandbox is gone: it may cost money
   backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
@@ -1184,8 +1184,8 @@ fn given_up(o: &pb::GivenUpOrb, places: &[pb::BackendPlace], broken: bool, now: 
         Severity::Warning,
         "orb_given_up",
         format!(
-            "{amp} on {at} was given up {} ago; its {sandbox} may still run and cost money. \
-             {trying}{failed}",
+            "{amp} on {at} was given up or deleted {} ago; its {sandbox} may still run and cost \
+             money. {trying}{failed}",
             age(now.saturating_sub(o.since_unix_ms))
         ),
     )

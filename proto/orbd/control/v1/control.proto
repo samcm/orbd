@@ -1318,7 +1318,7 @@ message ListOrbsResponse {
   uint64 hosts_unconfirmed_since_unix_ms = 11;
   // Backends that are one place for orbs themselves, without agents (`boat`).
   repeated BackendPlace places = 12;
-  // Orbs that left their thread, by `orbd orb delete --give-up`, and are not known to be deleted
+  // Orbs that left their thread, given up or deleted, and are not known for sure to be deleted
   // where they were, off the agents.
   repeated GivenUpOrb given_up = 13;
 }

@@ -22,7 +22,7 @@ boat:
   free trial has only the first two.
 - Boat must keep the disks of stopped sandboxes: snapshots on, zero data retention off.
 - Keys expire after 30 days, unless you make them with `--ttl never`. After you change the key, restart
-  the coordinator. Use a key of the same account, or orbd cannot delete the orbs that are there.
+  the coordinator. The key needs `account.read` and must stay with one account, or deletes can fail.
 - Boat stops a sandbox `auto_stop_secs` after each start, even a busy one. The next message wakes it.
 
 ## What it cannot do

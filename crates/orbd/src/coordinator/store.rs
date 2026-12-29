@@ -658,9 +658,8 @@ pub fn refused_hosts(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// SQL: the orb `o` is deleted where it was. Off the agents a delete also succeeds that found
-/// nothing while a create was under way, whose sandbox may still come
-/// ([`ProcessDisposition::Unknown`]).
+/// SQL: the orb `o` is deleted where it was. Off the agents a delete also succeeds that is in
+/// doubt ([`doubted`]).
 const GONE: &str =
     "(COALESCE(json_extract(o.observation_json, '$.state.state.kind'), '') = 'deleted'
     AND NOT (json_extract(o.location_json, '$.kind') = 'external'
@@ -668,6 +667,14 @@ const GONE: &str =
                       WHERE m.orb_id = o.id AND m.status = 'terminal'
                         AND json_extract(m.action_json, '$.kind') = 'delete'
                       ORDER BY m.generation DESC LIMIT 1), '') = 'unknown'))";
+
+/// The delete found nothing off the agents, where a sandbox may still show up: the orb is gone
+/// for its thread, and is deleted again like one that was given up.
+fn doubted(orb: &OrbRecord, o: &CommandOutcome) -> bool {
+    matches!(orb.location, Location::External { .. })
+        && matches!(o.result, Ok(ActionResult::Deleted))
+        && o.processes == ProcessDisposition::Unknown
+}
 
 /// Removes the rows of incarnations retired for a new placement before `before_ms`
 /// (orb, commands, tombstone, reservation) once nothing is left to do for them: their
@@ -745,10 +752,10 @@ impl RetiredUndeleted {
 }
 
 /// Retired orbs whose old host is still to delete them: orbs that never started, replaced
-/// by a new incarnation elsewhere ([`CreatePlan::retire`]), and those that an operator gave
-/// up ([`leave_orb`]). Not those deleted, or whose host answered a delete that it cannot run
-/// them (`UnsupportedCapability`: an agent without their runtime, which created nothing
-/// of them). Filtered here, only the fields a delete needs.
+/// by a new incarnation elsewhere ([`CreatePlan::retire`]), those that an operator gave
+/// up ([`leave_orb`]), and those whose delete is in doubt ([`doubted`]). Not those deleted, or
+/// whose host answered a delete that it cannot run them (`UnsupportedCapability`: an agent
+/// without their runtime, which created nothing of them). Filtered here, only the fields a delete needs.
 pub fn retired_undeleted(c: &Connection) -> Result<Vec<RetiredUndeleted>> {
     let mut st = c.prepare(&format!(
         "SELECT o.id, o.amp_orb_id, o.location_json, o.last_issued_generation, o.spec_digest,
@@ -1436,6 +1443,9 @@ pub fn apply_completion(
             params![orb.id.to_string(), js(&obs), cmd.generation as i64],
         )?;
         orb.observation = obs;
+        if doubted(&orb, outcome) {
+            retire_orb(&tx, orb.id)?;
+        }
         if matches!(outcome.result, Ok(ActionResult::Deleted)) {
             tx.execute(
                 "DELETE FROM reservations WHERE orb_id = ?1",

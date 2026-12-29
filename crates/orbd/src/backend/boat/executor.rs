@@ -96,9 +96,10 @@ CREATE TABLE replaced (
 );
 "#;
 
-/// The accounts at Boat in which a sandbox of the orb was made, or a create sent ("" for one that
-/// Boat did not tell). Boat says of a sandbox of another account that it does not exist, so that
-/// is believed only if this is the key's account and no other.
+/// The accounts at Boat in which a sandbox of the orb was made, or a create sent ("" until it is
+/// known, as a key may not ask: [`Executor::saw`] tells it). Boat says of a sandbox of another
+/// account that it does not exist, so that is believed only if this is the key's account and no
+/// other.
 const MAKERS: &str = "CREATE TABLE IF NOT EXISTS makers (
     orb_id TEXT NOT NULL,
     account TEXT NOT NULL,
@@ -877,9 +878,12 @@ impl Executor {
             let (came, mut all_gone) = (!found.is_empty(), true);
             for sb in found {
                 tracing::warn!(%orb, sandbox = %sb.id, "deleting a Boat sandbox that showed up after its orb was deleted");
-                if let Err(e) = self.api.delete(&sb.id).await {
-                    tracing::warn!(%orb, sandbox = %sb.id, error = %e, "deleting it failed; trying again");
-                    all_gone = false;
+                match self.api.delete(&sb.id).await {
+                    Ok(known) => all_gone &= known,
+                    Err(e) => {
+                        tracing::warn!(%orb, sandbox = %sb.id, error = %e, "deleting it failed; trying again");
+                        all_gone = false;
+                    }
                 }
             }
             if (settled || came) && all_gone {
@@ -937,11 +941,17 @@ impl Executor {
     /// orb once it has run.
     async fn saw(&self, orb: OrbId, sb: &Sandbox) -> anyhow::Result<()> {
         let (ran, asleep) = (has_run(sb), sb.state == "archived");
-        let maker = sb.created_by_id.clone();
+        // Of a sandbox that the key's account sees, a 404 is an answer too.
+        let maker = match &sb.created_by_id {
+            Some(id) => Some(id.clone()),
+            None => self.account().await.ok().flatten(),
+        };
         self.db
             .call(move |c| {
                 if let Some(maker) = maker {
                     made_by(c, orb, &maker)?;
+                    let sql = "DELETE FROM makers WHERE orb_id = ?1 AND account = ''";
+                    c.execute(sql, [orb.to_string()])?;
                 }
                 c.execute(
                     "UPDATE sandboxes SET unused = unused AND NOT ?2, asleep = ?3
@@ -1949,8 +1959,9 @@ impl Executor {
                 ids.push(sb.id);
             }
         }
-        // What is found is deleted for sure.
+        // Of what is found, only a 404 leaves a doubt.
         let creating = ids.is_empty() && b.asked_ms.is_some_and(|ms| !settled(ms));
+        let now = unix_ms_now() as i64;
         let mut missed = false;
         for id in &ids {
             ctx.log(&format!("deleting Boat sandbox {id}"));
@@ -1969,13 +1980,14 @@ impl Executor {
                     FailureCode::BackendUnavailable,
                     format!(
                         "Boat does not know {which} under this key, which it says also of a \
-                         sandbox of another account: the key is not known to be of the account \
-                         that made it"
+                         sandbox of another account. It takes a key with `account.read` of the \
+                         account that made it; without one, use `orbd orb delete --force --give-up \
+                         {0}` and then `orbd orb delete --drop-given-up {0}`",
+                        ctx.amp_orb_id
                     ),
                 ));
             }
         }
-        let now = unix_ms_now() as i64;
         self.db
             .call(move |c| {
                 c.execute(
@@ -1996,8 +2008,9 @@ impl Executor {
         Ok(Finished {
             result: Ok(ActionResult::Deleted),
             observed: OrbState::known(StableOrbState::Deleted),
-            // Unknown: a create that was sent may still make a sandbox.
-            processes: match creating {
+            // Unknown: a create that was sent may still make a sandbox, or Boat said only in
+            // passing that there is none.
+            processes: match creating || missed {
                 true => ProcessDisposition::Unknown,
                 false => ProcessDisposition::NotApplicable,
             },
