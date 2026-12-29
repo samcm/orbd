@@ -4,6 +4,7 @@
 
 mod common;
 use common::*;
+use sha2::Digest;
 use std::time::Duration;
 
 fn db(c: &Cluster) -> rusqlite::Connection {
@@ -1055,4 +1056,79 @@ fn a_sleep_that_must_not_lose_processes_lets_the_orb_run_on() {
     assert!(outcome.contains(r#""Ok""#), "{outcome}");
     assert!(!c.only_orb("agent-a").running);
     assert_eq!((states(&c), booked(&c)), (vec!["asleep".into()], 0));
+}
+
+/// Orbs that old builds ran in Docker containers: the rows of deleted ones stay for good, and stop
+/// neither the coordinator nor the agent. One that is not deleted does not start.
+#[test]
+fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
+    let mut c = Cluster::new(&["agent-a"], 4);
+    c.start_all();
+    for orb in ["amp-deleted", "amp-retired", "amp-there", "amp-1"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+    }
+    for orb in ["amp-deleted", "amp-retired"] {
+        assert_ok(&c.dispatch("delete", orb, &[]), orb);
+    }
+    assert_ok(&c.dispatch("spawn", "amp-retired", &[]), "a new orb");
+    c.kill_agent("agent-a");
+    c.kill_coordinator();
+    let d = db(&c);
+    let triggers: Vec<(String, String)> = d
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'orbs'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (name, _) in &triggers {
+        d.execute(&format!("DROP TRIGGER {name}"), []).unwrap();
+    }
+    let old: Vec<[String; 4]> = d
+        .prepare(
+            "SELECT id, spec_json, spec_digest, amp_orb_id FROM orbs
+             WHERE amp_orb_id IN ('amp-deleted', 'amp-there')
+                OR (amp_orb_id = 'amp-retired' AND retired_ms IS NOT NULL)",
+        )
+        .unwrap()
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(old.len(), 3);
+    let (fake, docker) = (r#""runtime":"fake""#, r#""runtime":"docker""#);
+    let agent =
+        rusqlite::Connection::open(c.root().join("agents/agent-a/state/agent.sqlite")).unwrap();
+    for [id, spec, digest, thread] in old {
+        let spec = spec.replace(fake, docker);
+        let new = hex::encode(sha2::Sha256::digest(&spec));
+        let sql = "UPDATE orbs SET spec_json = ?2, spec_digest = ?3 WHERE id = ?1";
+        assert_eq!(d.execute(sql, [&id, &spec, &new]).unwrap(), 1);
+        // An agent without the runtime of an orb that is still on it does not start.
+        if thread == "amp-there" {
+            continue;
+        }
+        let sql = "UPDATE receipts SET orb_json = replace(replace(orb_json, ?2, ?3), ?4, ?5)
+                   WHERE orb_id = ?1";
+        let n = agent
+            .execute(sql, [&id, fake, docker, &digest, &new])
+            .unwrap();
+        assert!(n > 0);
+    }
+    drop(agent);
+    for (_, sql) in &triggers {
+        d.execute(sql, []).unwrap();
+    }
+    drop(d);
+
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "another orb");
+    assert_ok(&c.admin(&["status"]), "status");
+    let list = c.admin(&["orb", "list"]).stdout;
+    assert!(list.contains("amp-there"), "{list}");
+    let refused = c.dispatch("spawn", "amp-there", &[]);
+    assert_eq!(refused.code, 1, "{}", refused.stdout);
+    let why = "this orb ran in a Docker container, and orbd no longer runs those: it cannot start";
+    assert!(refused.stderr.contains(why), "{}", refused.stderr);
 }

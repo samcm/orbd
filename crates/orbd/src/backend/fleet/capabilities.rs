@@ -18,6 +18,12 @@ pub fn ceiling(runtime: RuntimeKind) -> BackendCapabilities {
             },
             Support::Supported,
         ),
+        RuntimeKind::Docker => (
+            SleepCapability::DiskOnly {
+                compute: SleepingCompute::Released,
+            },
+            Support::Unsupported,
+        ),
         RuntimeKind::Qemu => (
             SleepCapability::MemoryPreserving {
                 compute: SleepingCompute::Released,

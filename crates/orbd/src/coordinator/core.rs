@@ -1864,6 +1864,15 @@ impl Core {
             )));
         };
         let template = &orb.spec.template;
+        let docker = ExecutionTarget::Fleet {
+            runtime: RuntimeKind::Docker,
+        };
+        if starts && template.target == docker {
+            return Ok(Err(refuse(
+                FailureCode::UnsupportedCapability,
+                "this orb ran in a Docker container, and orbd no longer runs those: it cannot start",
+            )));
+        }
         let cands = self
             .candidates(
                 &backend,
