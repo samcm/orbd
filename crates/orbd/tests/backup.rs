@@ -5,6 +5,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "backup/model.rs"]
+mod model;
 #[path = "../../orbd-store/tests/s3/mod.rs"]
 mod s3;
 use common::*;
@@ -2792,6 +2794,95 @@ fn a_copy_without_memory() {
         let how = "restoring from memory checkpoint";
         assert!(said(&j).contains(how), "{}", said(&j));
     }
+}
+
+/// The whole bucket of a coordinator with one orb, asleep, and the key to it.
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backup/stored-1")
+}
+
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        match p.is_dir() {
+            true => out.extend(files_below(&p)),
+            false => out.push(p),
+        }
+    }
+    out
+}
+
+/// The disk of the orb in [`fixture`].
+fn small_disk(path: &Path) {
+    let f = std::fs::File::create(path).unwrap();
+    f.set_len(DISK).unwrap();
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let part: Vec<u8> = std::iter::from_fn(|| {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        Some((x >> 56) as u8)
+    })
+    .take(20_000)
+    .collect();
+    f.write_all_at(&part, 5 * MIB + 100).unwrap();
+    f.write_all_at(SECRET, DISK - SECRET.len() as u64).unwrap();
+}
+
+/// What is in stores has to stay readable, as it may be the only copy of an orb. A build that
+/// stores in another way reads this too, and gets a fixture of its own beside it, made by
+/// [`make_the_fixture`].
+#[test]
+fn what_earlier_builds_stored_is_readable() {
+    let store = Store::new("");
+    let bucket = fixture().join("bucket");
+    let s = store.fake.as_ref().unwrap();
+    for f in files_below(&bucket) {
+        let name = f.strip_prefix(&bucket).unwrap().to_str().unwrap();
+        let body = std::fs::read(&f).unwrap();
+        s.with(|s| s.objects.insert(name.to_owned(), body.into()));
+    }
+    let mut c = Cluster::new(&[B], 4);
+    store.configure(&c, "");
+    let state = c.root().join("coordinator");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::copy(fixture().join("backup.key"), state.join("backup.key")).unwrap();
+    c.start_coordinator("");
+    c.start_agent(B, "");
+    c.wait_connected(1);
+    store_open(&c);
+    let r = restore(&c, &["--old-host-off", "--lose-changes"]);
+    assert_ok(&r, "restore");
+    let want = c.root().join("want");
+    small_disk(&want);
+    has_it(&c, B, &std::fs::read(want).unwrap());
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// Writes [`fixture`], of the format that this build stores.
+#[test]
+#[ignore = "makes a fixture"]
+fn make_the_fixture() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 4);
+    store.configure(&c, "");
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    begin(&c);
+    store_open(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    small_disk(&disk(&c, A));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_backup(&c);
+    c.kill_coordinator();
+    let s = store.fake.as_ref().unwrap();
+    for (name, body) in s.with(|s| s.objects.clone()) {
+        let to = fixture().join("bucket").join(name);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, body).unwrap();
+    }
+    let key = c.root().join("coordinator/backup.key");
+    std::fs::copy(key, fixture().join("backup.key")).unwrap();
 }
 
 const AGAIN: &str = "coordinator::freeing::again=return(2)";

@@ -280,16 +280,27 @@ offerings:
 
     /// Runs an admin command (`join-token`, `agent list|remove`) against the coordinator.
     pub fn admin(&self, args: &[&str]) -> Job {
-        let out = Command::new(env!("CARGO_BIN_EXE_orbd"))
+        self.admin_bg(args).join().unwrap()
+    }
+
+    /// The same in the background; join the handle for its result.
+    pub fn admin_bg(&self, args: &[&str]) -> std::thread::JoinHandle<Job> {
+        let child = Command::new(env!("CARGO_BIN_EXE_orbd"))
             .args(args)
             .args(["--config", &self.coordinator_config()])
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        Job {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).trim().into(),
-            stderr: String::from_utf8_lossy(&out.stderr).into(),
-        }
+        std::thread::spawn(move || {
+            let out = child.wait_with_output().unwrap();
+            Job {
+                code: out.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&out.stdout).trim().into(),
+                stderr: String::from_utf8_lossy(&out.stderr).into(),
+            }
+        })
     }
 
     /// `orbd orb list --json` as (Amp orb id, state, agent, orb type) rows.
