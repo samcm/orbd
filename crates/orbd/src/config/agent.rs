@@ -701,8 +701,9 @@ pub enum ForeignMemory {
 }
 
 /// How long a sleep stays in RAM before its checkpoint is written, by default. Most
-/// wakes come within minutes of the sleep; one within this writes nothing.
-pub const DEFAULT_SLEEP_HOLD_MINUTES: u64 = 20;
+/// wakes come within minutes of the sleep; one within this writes nothing. Until it is
+/// over the orb is on this host alone.
+pub const DEFAULT_SLEEP_HOLD_MINUTES: u64 = 5;
 
 /// How long an orb stays stopped and unused before its disk is archived, by default.
 /// Orbs stopped this long rarely come back, and one that does pays a restore.
@@ -970,11 +971,11 @@ mod tests {
     #[test]
     fn sleep_holds_default_on_and_zero_turns_them_off() {
         let s = AgentSection::new("/s".into());
-        assert_eq!(s.sleep_hold, Some(Duration::from_secs(20 * 60)));
+        assert_eq!(s.sleep_hold, Some(Duration::from_secs(5 * 60)));
         assert_eq!(AgentSection::sleep_hold_minutes(Some(0)), None);
         assert_eq!(
-            AgentSection::sleep_hold_minutes(Some(5)),
-            Some(Duration::from_secs(300))
+            AgentSection::sleep_hold_minutes(Some(7)),
+            Some(Duration::from_secs(420))
         );
     }
 
