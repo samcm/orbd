@@ -174,7 +174,7 @@ impl Core {
             .collect();
         let ask: Vec<Location> = r.waiting.iter().cloned().collect();
         let check = MoveStep::Check {
-            bytes: r.record.used_bytes,
+            bytes: r.record.disk().used_bytes,
             spare: self.wake_headroom(&v.orb),
             memory: false,
         };
@@ -343,7 +343,11 @@ impl Core {
                 r.to
             ))));
         }
-        if !host.restores {
+        if host
+            .store
+            .as_ref()
+            .is_none_or(|s| s.needs != r.record.needs)
+        {
             return no(format!("{} does not run such orbs", r.to));
         }
         if !r.though.change_pool {
@@ -365,7 +369,7 @@ impl Core {
         };
         let spare = self.wake_headroom(&orb);
         let room = self
-            .target_has_room(&cand, &target, r.record.used_bytes, spare)
+            .target_has_room(&cand, &target, r.record.disk().used_bytes, spare)
             .await?;
         Ok(room.map(|()| Vetted {
             orb,
@@ -501,7 +505,7 @@ impl Core {
             restore: true,
             created_ms: unix_ms_now(),
         };
-        let manifest = serde_json::to_string(&r.record.manifest)?;
+        let manifest = serde_json::to_string(&r.record.disk().manifest)?;
         let (m, o) = (row.clone(), orb.clone());
         // An error drops `l`, which its caller sees.
         self.db
@@ -524,12 +528,12 @@ impl Core {
             generation: orb.last_issued_generation,
             checkpoint: None,
             next_checkpoint: orb.last_issued_generation + 1,
-            bytes: r.used_bytes,
+            bytes: r.disk().used_bytes,
             spare: self.wake_headroom(orb),
             from: FROM.into(),
             restore: Some(Box::new(RestoreSource {
                 store,
-                manifest: r.manifest.clone(),
+                manifest: r.disk().manifest.clone(),
                 memory: None,
             })),
         };

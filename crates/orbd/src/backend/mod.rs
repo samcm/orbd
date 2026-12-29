@@ -311,8 +311,17 @@ pub struct MoveHost {
     pub support: Option<crate::model::MoveSupport>,
     /// The pool it is in; None if it has not connected since this process started.
     pub pool: Option<PoolId>,
-    /// It can restore backups of such orbs.
-    pub restores: bool,
+    /// How such orbs use the store there; None: they do not, as `refused` says.
+    pub store: Option<StoreHost>,
+    pub refused: String,
+}
+
+/// What a host has of what a stored orb needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreHost {
+    pub needs: crate::model::Needs,
+    /// See [`crate::model::StoreSupport::memory`].
+    pub memory: String,
 }
 
 /// A backend that is one place for orbs itself, without agents, as operators see it.

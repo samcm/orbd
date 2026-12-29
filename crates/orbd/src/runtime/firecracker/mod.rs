@@ -83,7 +83,7 @@ use crate::config::agent::FirecrackerRuntimeConfig;
 use crate::image::ImageError;
 use crate::model::{
     InitialDiskSource, MIB, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef,
-    RuntimeKind, SleepCheckpointRef, unix_ms_now,
+    RuntimeKind, SleepCheckpointRef, StoreSupport, unix_ms_now,
 };
 use api::Api;
 use async_trait::async_trait;
@@ -1874,8 +1874,11 @@ impl Runtime for FirecrackerRuntime {
         self.export_locked(orb.id, checkpoint).await
     }
 
-    fn backs_up(&self) -> bool {
-        true
+    fn store(&self) -> Result<StoreSupport, String> {
+        Ok(StoreSupport {
+            disks: "raw/1".into(), // one, whole: nothing under it
+            memory: self.restore_identity(),
+        })
     }
 
     fn check_import(

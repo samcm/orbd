@@ -9,7 +9,7 @@
 //! is built on it.
 
 use super::super::Inner;
-use super::{Backups, object, objects};
+use super::{Backups, object};
 use crate::coordinator::db::Db;
 use crate::model::*;
 use anyhow::Result;
@@ -65,7 +65,9 @@ impl Backups {
         let (mut bad, mut hit) = (HashSet::new(), Vec::new());
         for (record, sealed) in records {
             let r = self.open_record(&record, &sealed)?;
-            let needs: Vec<String> = objects(&r.scope, &r.manifest, &r.packs)
+            let needs: Vec<String> = r
+                .disk()
+                .objects(&r.scope)
                 .map(|(n, _)| n)
                 .filter(|n| names.contains(n))
                 .collect();
@@ -101,7 +103,7 @@ impl Backups {
             let last = super::last_record(orb, true, None);
             if let Some((row, sealed)) = db.call(last).await? {
                 let r = self.open_record(&row.name, &sealed)?;
-                let missing = self.missing(&r.scope, &r.manifest, &r.packs).await?;
+                let missing = self.missing(&r.scope, r.disk()).await?;
                 self.mark_bad(db, orb, missing).await?;
             }
         }
@@ -142,10 +144,7 @@ impl Inner {
         let mut out = Checked {
             amp_orb_id: row.amp_orb_id,
             agent: agent.clone(),
-            damaged: b
-                .missing(&r.scope, &r.manifest, &r.packs)
-                .await
-                .map_err(failed)?,
+            damaged: b.missing(&r.scope, r.disk()).await.map_err(failed)?,
             bytes: 0,
         };
         let away = || Status::unavailable(format!("{agent} is not connected"));
@@ -166,7 +165,7 @@ impl Inner {
         let order = pb::CheckOrder {
             id: id.clone(),
             store: Some((&b.access(&r.scope, &r.key, b.download)).into()),
-            manifest: serde_json::to_string(&r.manifest).expect("serializes"),
+            manifest: serde_json::to_string(&r.disk().manifest).expect("serializes"),
         };
         let event = Some(pb::coordinator_event::Event::Check(order));
         self.send_to(&agent, pb::CoordinatorEvent { event })

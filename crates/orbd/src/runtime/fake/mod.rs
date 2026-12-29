@@ -26,6 +26,7 @@ use crate::bundle::{Header, Source};
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
     OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
+    StoreSupport,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -503,8 +504,14 @@ impl Runtime for FakeRuntime {
         })
     }
 
-    fn backs_up(&self) -> bool {
-        self.moves.is_some()
+    fn store(&self) -> Result<StoreSupport, String> {
+        match &self.moves {
+            Some(memory) => Ok(StoreSupport {
+                disks: "fake/1".into(),
+                memory: memory.clone(),
+            }),
+            None => Err("these fake orbs cannot be stored".into()),
+        }
     }
 
     fn check_import(

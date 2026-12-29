@@ -572,8 +572,20 @@ message RuntimeInfo {
   // Set if the runtime can hand its orbs to another agent and take them (MoveOrder).
   // Older agents leave it unset and take no part in moves.
   MoveSupport moves = 9;
-  // Whether orbs of this runtime can be backed up (BackupOrder), and restored.
-  bool backs_up = 10;
+  // How this runtime uses the store. Always set.
+  StoreSupport store = 10;
+}
+
+message StoreSupport {
+  // Why its orbs do not use the store, for operators: they stay on this host. The rest is
+  // empty then.
+  string refused = 1;
+  // How it keeps an orb's disks. It can boot a stored orb whose disks are kept in the same way
+  // (and that is of the same runtime and architecture).
+  string disks = 2;
+  // Hosts with equal, non-empty values can restore each other's memory (same VMM build, CPU,
+  // microcode, host kernel and paths).
+  string memory = 3;
 }
 
 message MoveSupport {

@@ -171,6 +171,8 @@ pub struct AgentSection {
     /// Bytes a second that moves of orbs to and from this agent take of its network
     /// together (`ORBD_MOVE_MIB_S`; 0: no limit).
     pub move_rate: u64,
+    /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
+    pub store: StoreUse,
     /// Which orbs' memory it takes from other agents (`ORBD_MOVE_MEMORY`).
     pub move_memory: MoveMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
@@ -649,6 +651,7 @@ impl AgentSection {
             archive_after: Self::archive_after_hours(None),
             orb_limits: OrbLimits::default(),
             move_rate: Self::move_rate_mib(None),
+            store: StoreUse::default(),
             move_memory: MoveMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
@@ -689,6 +692,14 @@ impl AgentSection {
 
 /// Two thirds of a 1 Gb/s link, which a move fills otherwise: the rest is for the orbs.
 pub const DEFAULT_MOVE_MIB_S: u32 = 80;
+
+/// Whether this agent's orbs use the store: `Off` keeps all of them on it, as without a store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum StoreUse {
+    #[default]
+    On,
+    Off,
+}
 
 /// What this agent takes of the memory of orbs asleep on other agents. A saved memory is
 /// also the guest's CPU state, which runs here as it was saved: one from an agent that was

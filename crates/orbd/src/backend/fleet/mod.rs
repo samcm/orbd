@@ -86,6 +86,19 @@ struct Inner {
     shutdown: CancellationToken,
 }
 
+/// How orbs of a runtime use the store on the agent that said `r`, if they do.
+fn store_host(r: &pb::RuntimeInfo) -> Option<super::StoreHost> {
+    let s = r.store.as_ref().filter(|s| s.refused.is_empty())?;
+    Some(super::StoreHost {
+        needs: crate::model::Needs {
+            arch: wire::arch(r.arch).ok()?,
+            runtime: wire::runtime_kind(r.kind).ok()?,
+            disks: s.disks.clone(),
+        },
+        memory: s.memory.clone(),
+    })
+}
+
 /// How long the core may take to say what agents have.
 const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1130,7 +1143,10 @@ impl ComputeBackend for FleetBackend {
             removed: slot.removed,
             connected: slot.session.is_some(),
             runs: hello.map(|_| runtime.is_some()),
-            restores: runtime.is_some_and(|r| r.backs_up),
+            store: runtime.and_then(store_host),
+            refused: runtime
+                .and_then(|r| r.store.as_ref())
+                .map_or_else(String::new, |s| s.refused.clone()),
             support: runtime
                 .and_then(|r| r.moves.as_ref())
                 .map(|m| crate::model::MoveSupport {

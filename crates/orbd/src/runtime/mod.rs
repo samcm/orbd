@@ -16,7 +16,7 @@ pub mod vm;
 
 use crate::model::{
     Arch, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef,
-    RuntimeKind, SleepCheckpointRef,
+    RuntimeKind, SleepCheckpointRef, StoreSupport,
 };
 use crate::secrets::PermittedGuestEnv;
 use async_trait::async_trait;
@@ -385,9 +385,10 @@ pub trait Runtime: Send + Sync {
         Err(RuntimeError::Unsupported("moving orbs".into()))
     }
 
-    /// Whether its exports can go to the store, and come back from there.
-    fn backs_up(&self) -> bool {
-        false
+    /// How its orbs are kept in the store. Err: why they are not, for operators.
+    fn store(&self) -> Result<StoreSupport, String> {
+        let kind = self.capabilities().kind;
+        Err(format!("{} orbs cannot be stored yet", kind.as_str()))
     }
 
     /// Judges the header of an export received for `orb`, before any of its data is

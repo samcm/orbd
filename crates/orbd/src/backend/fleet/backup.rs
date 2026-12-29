@@ -136,13 +136,75 @@ pub struct Record {
     pub scope: String,
     #[serde(with = "key")]
     pub key: crypto::Key,
+    /// What a host needs to boot it.
+    pub needs: Needs,
+    /// Its disks, in the order its runtime lists them.
+    disks: Vec<StoredDisk>,
+    pub memory: Option<StoredMemory>,
+}
+
+/// One disk, under the record's scope and key.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDisk {
+    /// The file it is.
+    pub name: String,
     pub manifest: Ref,
-    packs: Vec<Pack>,
-    pub disk_bytes: u64,
+    pub packs: Vec<Pack>,
+    pub size: u64,
+    /// Without what reads as zeros.
     pub used_bytes: u64,
-    /// Its memory was stored with it. The key of that is with the coordinator that wrote this,
-    /// and nowhere else: for any other the orb boots from its disk.
-    pub memory: bool,
+}
+
+/// The memory it sleeps with. The key of that is with the coordinator that wrote this, and
+/// nowhere else: for any other the orb boots from its disks.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredMemory {
+    pub manifest: Ref,
+    /// [`StoreSupport::memory`] of the host that saved it: what one that restores it needs.
+    pub needs: String,
+}
+
+impl StoredDisk {
+    /// The names and sizes of all that it is made of.
+    fn objects<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = (String, u64)> + 'a {
+        objects(scope, &self.manifest, &self.packs)
+    }
+}
+
+impl Record {
+    /// Reads what [`Self`] was written as; an unknown version is named as such.
+    fn parse(plain: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let v: Version = serde_json::from_slice(plain)?;
+        ensure!(
+            v.version == RECORD,
+            "of version {}, and this orbd knows {RECORD}: a newer one wrote it",
+            v.version
+        );
+        let r: Self = serde_json::from_slice(plain)?;
+        // Orbs of all runtimes that can be stored have one.
+        ensure!(r.disks.len() == 1, "an orb with {} disks", r.disks.len());
+        Ok(r)
+    }
+
+    pub fn disk(&self) -> &StoredDisk {
+        &self.disks[0]
+    }
+
+    /// Names this state of the orb: whoever has a record of it gets the same.
+    pub fn orb_version(&self) -> OrbVersion {
+        use sha2::Digest;
+        let disks: Vec<_> = self.disks.iter().map(|d| (&d.name, &d.manifest)).collect();
+        let memory = self.memory.as_ref().map(|m| &m.manifest);
+        let all = (self.orb.id, self.orb.last_issued_generation, disks, memory);
+        let all = serde_json::to_vec(&all).expect("serializes");
+        OrbVersion(hex::encode(&sha2::Sha256::digest(all)[..16]))
+    }
 }
 
 /// Where an orb is, in the store, sealed as its records are.
@@ -195,6 +257,9 @@ struct Task {
     agent: AgentId,
     /// The agent process that was told.
     boot: String,
+    /// What that agent stores needs, and [`StoreSupport::memory`] of it.
+    needs: Needs,
+    memory_needs: String,
     scope: String,
     #[serde(with = "key")]
     key: crypto::Key,
@@ -464,7 +529,7 @@ fn remember(c: &mut Connection, name: &str, seq: u64, r: &Record, sealed: &[u8])
             r.complete,
             r.orb.last_issued_generation as i64,
             r.rest_ms as i64,
-            r.used_bytes as i64,
+            r.disk().used_bytes as i64,
             sealed,
             serde_json::to_string(&r.orb)?
         ],
@@ -476,7 +541,7 @@ fn remember(c: &mut Connection, name: &str, seq: u64, r: &Record, sealed: &[u8])
     // Found while it was made.
     let bad = "UPDATE backups SET damaged_ms = b.found_ms FROM bad_objects b
          WHERE backups.name = ?1 AND b.name = ?2";
-    for (o, _) in objects(&r.scope, &r.manifest, &r.packs) {
+    for (o, _) in r.disk().objects(&r.scope) {
         tx.prepare_cached(bad)?.execute([name, &o])?;
     }
     tx.commit()?;
@@ -784,13 +849,7 @@ impl Backups {
     fn open_record(&self, name: &str, sealed: &[u8]) -> Result<Record> {
         let plain = crypto::open_record(self.master()?, name, sealed)
             .with_context(|| format!("record {name}"))?;
-        let r: Record = serde_json::from_slice(&plain).with_context(|| format!("record {name}"))?;
-        ensure!(
-            r.version == RECORD,
-            "{name} is of version {}, not {RECORD}",
-            r.version
-        );
-        Ok(r)
+        Record::parse(&plain).with_context(|| format!("record {name}"))
     }
 
     /// Tries the store out, finds the master key it needs, makes this coordinator the one that
@@ -1095,10 +1154,7 @@ impl Backups {
             }
             Err(e) => return Err(fine(e)),
         };
-        let missing = self
-            .missing(scope, manifest, &m.packs)
-            .await
-            .map_err(fine)?;
+        let missing = self.absent(scope, manifest, &m.packs).await.map_err(fine)?;
         if !missing.is_empty() {
             let n = missing.len();
             tracing::error!(%orb, %agent, ?missing, "an agent says that it stored what is not in the store");
@@ -1171,7 +1227,7 @@ impl Backups {
         let used_ms = row.used_ms.or(later.map(|(a, _)| a.rest_ms));
         let r = self.open_record(&row.name, &sealed)?;
         ensure!(r.complete, "an incomplete backup is not restored");
-        let missing = self.missing(&r.scope, &r.manifest, &r.packs).await?;
+        let missing = self.missing(&r.scope, r.disk()).await?;
         if !missing.is_empty() {
             let n = missing.len();
             self.mark_bad(db, orb, missing).await?;
@@ -1187,7 +1243,11 @@ impl Backups {
     }
 
     /// Which of these objects are not in the store, or have another size.
-    async fn missing(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<Vec<String>> {
+    async fn missing(&self, scope: &str, d: &StoredDisk) -> Result<Vec<String>> {
+        self.absent(scope, &d.manifest, &d.packs).await
+    }
+
+    async fn absent(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<Vec<String>> {
         let there = self.remote.list(&format!("data/{scope}/")).await?;
         let there: HashMap<String, u64> = there.into_iter().collect();
         let mut missing = Vec::new();
@@ -1225,8 +1285,11 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
     if slot.session.as_ref().is_none_or(|s| s.draining) {
         return Some(format!("{agent_id} is not connected"));
     }
-    if !info.is_some_and(|i| i.backs_up) {
-        return Some(format!("{} orbs are not backed up", runtime.as_str()));
+    if info.and_then(super::store_host).is_none() {
+        return Some(match info.and_then(|i| i.store.as_ref()) {
+            Some(s) => format!("{agent_id} does not use the store: {}", s.refused),
+            None => format!("{agent_id} does not run {} orbs", runtime.as_str()),
+        });
     }
     let id = orb.id.to_string();
     let used = slot.heartbeat.as_ref().map(|(hb, _)| &hb.orb_disk);
@@ -1578,10 +1641,20 @@ impl Inner {
     }
 
     async fn start_backup(&self, b: &Backups, orb: OrbRecord, agent_id: AgentId) -> Result<()> {
-        let boot = {
+        let ExecutionTarget::Fleet { runtime } = orb.spec.template.target else {
+            return Ok(()); // never: see `obstacle`
+        };
+        let (boot, host) = {
             let st = self.lock();
-            let hello = st.agents.get(&agent_id).and_then(|s| s.hello.as_ref());
-            hello.map(|h| h.boot_id.clone()).unwrap_or_default()
+            let Some(hello) = st.agents.get(&agent_id).and_then(|s| s.hello.as_ref()) else {
+                return Ok(());
+            };
+            let kind = pb::RuntimeKind::from(runtime) as i32;
+            let info = hello.runtimes.iter().find(|r| r.kind == kind);
+            let Some(host) = info.and_then(super::store_host) else {
+                return Ok(());
+            };
+            (hello.boot_id.clone(), host)
         };
         let id = orb.id;
         b.owns().await?;
@@ -1590,7 +1663,7 @@ impl Inner {
         let (mut key, mut base, mut bad) = (crypto::Key::from(crypto::random()?), None, vec![]);
         if let Some((row, sealed)) = last {
             let r = b.open_record(&row.name, &sealed)?;
-            let missing = b.missing(&r.scope, &r.manifest, &r.packs).await?;
+            let missing = b.missing(&r.scope, r.disk()).await?;
             b.mark_bad(&self.db, id, missing).await?;
             let known: HashSet<String> = self
                 .db
@@ -1600,10 +1673,14 @@ impl Inner {
                     Ok(names.collect::<rusqlite::Result<_>>()?)
                 })
                 .await?;
-            let packs = r.packs.iter().filter(|p| known.contains(&p.name(&r.scope)));
+            let packs = r
+                .disk()
+                .packs
+                .iter()
+                .filter(|p| known.contains(&p.name(&r.scope)));
             bad = packs.map(|p| hex::encode(p.id)).collect();
-            key = r.key;
-            base = Some(r.manifest).filter(|m| !known.contains(&m.name(&r.scope)));
+            key = r.key.clone();
+            base = Some(r.disk().manifest.clone()).filter(|m| !known.contains(&m.name(&r.scope)));
         }
         let asleep = matches!(
             orb.observation.state,
@@ -1625,6 +1702,8 @@ impl Inner {
             scope: format!("orb-{id}"),
             agent: agent_id,
             boot,
+            needs: host.needs,
+            memory_needs: host.memory,
             orb,
             key,
             base,
@@ -1834,12 +1913,17 @@ impl Inner {
             }
             return Ok(());
         }
-        let used_bytes = (read.entries.len() * orbd_store::CHUNK) as u64;
-        let (packs, disk_bytes) = (read.packs, read.disk_size);
+        let disk = StoredDisk {
+            name: "disk.raw".into(),
+            manifest,
+            used_bytes: (read.entries.len() * orbd_store::CHUNK) as u64,
+            packs: read.packs,
+            size: read.disk_size,
+        };
         // What a restore of it is allowed to write.
         let most = max_disk(t.orb.spec.template.resources).min(orbd_store::MAX_DISK);
-        let whole = disk_bytes.next_multiple_of(orbd_store::CHUNK as u64);
-        if disk_bytes > most || used_bytes > whole {
+        let whole = disk.size.next_multiple_of(orbd_store::CHUNK as u64);
+        if disk.size > most || disk.used_bytes > whole {
             return Err(Status::invalid_argument(
                 "larger than the orb's disk may be",
             ));
@@ -1859,11 +1943,12 @@ impl Inner {
             synced: r.synced,
             scope: t.scope.clone(),
             key: t.key.clone(),
-            manifest,
-            packs,
-            disk_bytes,
-            used_bytes,
-            memory: memory.is_some(),
+            needs: t.needs.clone(),
+            disks: vec![disk],
+            memory: memory.and_then(|m| m.stored).map(|manifest| StoredMemory {
+                manifest,
+                needs: t.memory_needs.clone(),
+            }),
             orb: t.orb.clone(),
         };
         let name = format!("{prefix}{seq:012}{ending}");
@@ -1872,7 +1957,7 @@ impl Inner {
             let sealed = crypto::seal_record(b.master()?, &name, &plain)?;
             b.remote.put(&name, sealed.clone().into()).await?;
             crate::crash_point!("coordinator::backup::recorded");
-            let used = record.used_bytes;
+            let (used, version) = (record.disk().used_bytes, record.orb_version());
             self.db
                 .call(move |c| {
                     if let Some((task, sealed)) = &kept {
@@ -1882,13 +1967,13 @@ impl Inner {
                 })
                 .await?;
             crate::crash_point!("coordinator::backup::saved");
-            anyhow::Ok(used)
+            anyhow::Ok((used, version))
         };
-        let used = save.await.map_err(fine)?;
+        let (used, version) = save.await.map_err(fine)?;
         metrics::counter!("orbd_backups_total", "kind" => if complete { "full" } else { "part" })
             .increment(1);
         if complete {
-            tracing::info!(%orb, %agent, used_bytes = used, secs = unix_ms_now().saturating_sub(t.began_ms) / 1000, "orb backed up");
+            tracing::info!(%orb, %agent, %version, used_bytes = used, secs = unix_ms_now().saturating_sub(t.began_ms) / 1000, "orb backed up");
             b.now().failed.remove(&orb);
             self.end_task(b, &t, None).await.map_err(fine)?;
         }
@@ -2086,5 +2171,25 @@ impl Handle {
             Ok(None) => Err(Status::not_found("the orb has no backup")),
             Err(e) => Err(Status::unavailable(format!("{e:#}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is in stores has to stay readable: a build that writes another format reads this one
+    /// too, and gets a fixture of its own beside it.
+    #[test]
+    fn records_of_every_released_format_are_read() {
+        let text = include_str!("testdata/record-1.json");
+        let r = Record::parse(text.as_bytes()).unwrap();
+        let read: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap(), read);
+        assert_eq!(r.orb_version().0, "b2616a38d3907e8231c6d5d49d1473f1");
+
+        let newer = text.replacen("\"version\": 1", "\"version\": 2, \"new\": true", 1);
+        let e = Record::parse(newer.as_bytes()).err().unwrap().to_string();
+        assert!(e.contains("of version 2, and this orbd knows 1"), "{e}");
     }
 }

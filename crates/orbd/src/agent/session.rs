@@ -4,6 +4,7 @@
 
 use super::db::{self, CancelDecision, Decision, NewReceipt, Receipt};
 use super::{SessionHandle, Shared, executor};
+use crate::config::agent::{MoveMemory, StoreUse};
 use crate::model::wire;
 use crate::model::{
     CommandKey, CommandOutcome, FailureCode, OperationId, OrbDefinition, OrbId, OrbState,
@@ -107,13 +108,30 @@ pub(super) async fn run_loop(sh: &Arc<Shared>) {
     }
 }
 
+/// How orbs of `rt` use the store from this host; Err: why they do not.
+pub(super) fn store_support(
+    sh: &Shared,
+    rt: &dyn crate::runtime::Runtime,
+) -> Result<crate::model::StoreSupport, String> {
+    match sh.config.agent.store {
+        StoreUse::On => rt.store().map(|mut s| {
+            if sh.config.agent.move_memory == MoveMemory::Refuse {
+                // Nobody else's memory is like its own.
+                s.memory = format!("{}@{}", s.memory, sh.identity.agent_id);
+            }
+            s
+        }),
+        StoreUse::Off => Err("switched off there (ORBD_STORE=off)".into()),
+    }
+}
+
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), r.moves(), r.backs_up()))
+        .map(|r| (r.capabilities(), r.moves(), store_support(sh, &**r)))
         .collect();
     runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
@@ -122,7 +140,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, moves, backs_up)| pb::RuntimeInfo {
+            .map(|(c, moves, store)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -135,7 +153,17 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                     format: crate::bundle::VERSION,
                     restore_identity,
                 }),
-                backs_up,
+                store: Some(match store {
+                    Ok(s) => pb::StoreSupport {
+                        refused: String::new(),
+                        disks: s.disks,
+                        memory: s.memory,
+                    },
+                    Err(refused) => pb::StoreSupport {
+                        refused,
+                        ..Default::default()
+                    },
+                }),
             })
             .collect(),
         capacity: Some(sh.capacity.into()),

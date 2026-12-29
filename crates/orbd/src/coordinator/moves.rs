@@ -226,7 +226,7 @@ impl Live {
 
     /// The same for a restore: `checking` until every agent has said what it has.
     pub(super) fn restoring(self, r: super::restore::Restore, checking: bool) -> Self {
-        let (total, estimate) = (r.record.used_bytes, r.record.used_bytes);
+        let (total, estimate) = (r.record.disk().used_bytes, r.record.disk().used_bytes);
         Self {
             checking,
             busy: true,
