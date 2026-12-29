@@ -25,7 +25,7 @@ pub enum OrbState {
         last_known: StableOrbState,
         reason: String,
         /// Uncreated, and its host is sure that nothing of it ever ran there: at most a disk
-        /// without any work. Older agents do not say so.
+        /// without any work. False in states recorded before this field.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         never_ran: bool,
     },

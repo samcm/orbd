@@ -241,7 +241,7 @@ message OrbState {
   // When set, the orb is faulted and `stable` is the last known state.
   optional string fault = 4;
   // Only with `fault` and UNCREATED: the agent is sure that nothing of the orb ever ran there,
-  // so nothing is lost if it is deleted. Agents before this field never say so.
+  // so nothing is lost if it is deleted.
   bool never_ran = 5;
 }
 
@@ -474,7 +474,7 @@ message Hello {
   // The highest controller epoch the agent has accepted (0: none, or an older agent). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
-  // The pool the agent is in (`ORBD_POOL`). Empty, as from an older agent: `default`.
+  // The pool the agent is in (`ORBD_POOL`).
   string pool = 11;
 }
 

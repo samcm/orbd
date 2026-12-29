@@ -826,7 +826,7 @@ impl TryFrom<&pb::MoveReport> for MoveReport {
 mod tests {
     use super::*;
 
-    /// An agent from before `never_ran` is not sure; nor does it count for an orb that ran.
+    /// Nor does it count for an orb that ran.
     #[test]
     fn only_the_agent_says_that_a_faulted_orb_never_ran() {
         let state = |last_known, never_ran| OrbState::Faulted {
@@ -842,7 +842,7 @@ mod tests {
         assert!(sure.never_ran() && !unsure.never_ran());
         let ran = pb::OrbState::from(&state(StableOrbState::Running, true));
         assert!(!OrbState::try_from(&ran).unwrap().never_ran());
-        // As recorded by an orbd from before it.
+        // As the databases have it of orbs that were faulted before this field.
         let old = r#"{"kind":"faulted","last_known":{"kind":"uncreated"},"reason":"x"}"#;
         assert_eq!(serde_json::from_str::<OrbState>(old).unwrap(), unsure);
     }

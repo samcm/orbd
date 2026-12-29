@@ -760,12 +760,11 @@ orb_types:
 
 The agents for them are started with `ORBD_POOL=spot` in their environment. A pool is only a name
 (1-63 lowercase letters, digits, `-` and `.`): there can be any number, listed nowhere. An agent
-or orb type that names none is in the pool `default`, and so is an agent with an older orbd.
+or orb type that names none is in the pool `default`.
 
 - A new orb goes only to agents of its type's pool, whichever have room; `ORBD_OVERFLOW` and
   `wake_room_orbs` count among those. If none can take it, it is refused with a message that names
-  the pool. Orbs of a pool other than `default` never go to Boat. In a v1 file, `pool` is set on
-  an offering, and `spill_to` can only list offerings of the same pool.
+  the pool. Orbs of a pool other than `default` never go to Boat.
 - An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
   given later. One that never started follows its type: its next spawn starts it in that pool.
 - `orbd orb move` to an agent of another pool needs `--change-pool`.
@@ -781,22 +780,18 @@ or orb type that names none is in the pool `default`, and so is an agent with an
 
 To start using pools:
 
-1. Upgrade the coordinator and all agents.
-2. Set `ORBD_POOL` on some agents and restart them, leaving enough in the old pool. Do it while
+1. Set `ORBD_POOL` on some agents and restart them, leaving enough in the old pool. Do it while
    no orb is being started on them: one that is may still start there. They get no new orbs until
    the next step, and an overflow or ARM agent taken out of `default` is no longer there for its
    types when the others are full or cannot run them.
-3. Add `pool:` to the configuration, best on a new orb type, and restart the coordinator.
-4. Move the other agents.
+2. Add `pool:` to the configuration, best on a new orb type, and restart the coordinator.
+3. Move the other agents.
 
 A type that a single agent can run cannot change pool without a gap in which its new orbs are
 refused.
 
 To stop using them, take every `pool:` out of the configuration and restart the coordinator, then
 start each agent without its `ORBD_POOL`: until then it gets no new orbs. Orbs stay where they are.
-
-An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`: take
-that out before going back to one. All its agents take all orbs.
 
 ### Swapping an orb
 

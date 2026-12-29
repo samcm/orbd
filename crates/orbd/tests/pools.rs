@@ -539,6 +539,5 @@ fn an_invalid_pool_in_a_hello_is_refused() {
     let e = hello("Spot").unwrap_err();
     assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
     assert!(e.message().contains("invalid pool"), "{e}");
-    // An older agent sends none.
-    hello("").unwrap();
+    hello("spot").unwrap();
 }

@@ -364,7 +364,7 @@ pub struct OfferingConfig {
     /// Restricted egress, as an orb type's `egress` (QEMU, Firecracker and fake only).
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
-    /// The agents' pool, as an orb type's `pool`. It spills only to offerings of the same.
+    /// The agents' pool, as an orb type's `pool`.
     #[serde(default)]
     pub pool: Option<PoolId>,
 }
@@ -414,9 +414,6 @@ impl OfferingConfig {
                 return Err(bad("pool is empty"));
             }
             PoolId::parse(p.as_str()).map_err(|e| bad(&e))?;
-            if self.runtime == OfferingRuntime::Boat {
-                return Err(bad("pools are of agents, and Boat orbs run on none"));
-            }
         }
         // Hypervisor.framework does not nest: arm64 orbs get no /dev/kvm.
         let nested_kvm = match self.runtime {
@@ -713,12 +710,6 @@ impl CoordinatorConfig {
                 };
                 if t.id == o.id {
                     return inv(format!("offering {}: spill_to names itself", o.id));
-                }
-                if named(&o.pool) != named(&t.pool) {
-                    return inv(format!(
-                        "offering {}: cannot spill to {id}: it is not of the same pool",
-                        o.id
-                    ));
                 }
                 if let Some(why) = unlike(&from.spec, &t.to_offering()?.spec) {
                     return inv(format!("offering {}: cannot spill to {id}: {why}", o.id));
@@ -1096,38 +1087,6 @@ mod tests {
             e.contains("wake cannot be used with pools (a has one)"),
             "{e}"
         );
-    }
-
-    /// v1 offerings have the same, and spill only within the pool.
-    #[test]
-    fn v1_offerings_have_pools() {
-        let load = |a: &str, b: &str| {
-            let size = "resources: { vcpus: 2, memory_mib: 4096, disk_gib: 20 }";
-            load_str(&format!(
-                "public_url: https://c.example:7443\n\
-                 boat: {{ api_key_file: /t/boat, capacity: {{ vcpus: 8, memory_mib: 16384 }} }}\n\
-                 offerings:\n  - {{ id: a, {size}, spill_to: [b], {a} }}\n  \
-                 - {{ id: b, {size}, {b} }}\n"
-            ))
-        };
-        let vm = "runtime: firecracker";
-        let spot = "runtime: firecracker, pool: spot";
-        for (a, b) in [
-            (vm, vm),
-            (spot, spot),
-            (vm, "runtime: firecracker, pool: default"),
-            (vm, "runtime: boat"),
-        ] {
-            assert!(load(a, b).is_ok(), "{a} to {b}: {:?}", load(a, b).err());
-        }
-        for (a, b) in [(vm, spot), (spot, vm), (spot, "runtime: boat")] {
-            let e = load(a, b).unwrap_err();
-            assert!(e.contains("not of the same pool"), "{a} to {b}: {e}");
-        }
-        let e = load(vm, "runtime: boat, pool: spot").unwrap_err();
-        assert!(e.contains("offering b: pools are of agents"), "{e}");
-        let e = load(vm, "runtime: firecracker, pool: S").unwrap_err();
-        assert!(e.contains("invalid pool"), "{e}");
     }
 
     /// An orb type's `egress` is validated when the file is loaded and recorded in the

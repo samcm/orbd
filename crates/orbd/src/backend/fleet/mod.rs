@@ -1142,23 +1142,3 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An orbd older than pools does not send one.
-    #[test]
-    fn an_agent_that_says_no_pool_is_in_the_default_one() {
-        let mut slot = AgentSlot::new(registry::AgentRow {
-            id: "old".into(),
-            key_sha256: String::new(),
-            cert_not_after_ms: 0,
-            enrolled_ms: 0,
-            removed: false,
-        });
-        assert_eq!(slot.pool(), None, "it has not connected yet");
-        slot.hello = Some(pb::Hello::default());
-        assert_eq!(slot.pool(), Some(PoolId::default()));
-    }
-}
