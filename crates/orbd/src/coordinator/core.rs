@@ -9,8 +9,8 @@ use super::store::{self, Applied, CreatePlan, DeleteLeft};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
 use crate::backend::{
-    Availability, BackendEvent, CancelRequest, CommandDelivery, CommandSecrets, ComputeBackend,
-    OperationStatus, PlacementCandidate, PlacementRequest, ReconcileQuery,
+    Availability, BackendEvent, CancelRequest, Closed, CommandDelivery, CommandSecrets,
+    ComputeBackend, OperationStatus, PlacementCandidate, PlacementRequest, ReconcileQuery,
 };
 use crate::config::coordinator::FLEET_BACKEND;
 use crate::model::*;
@@ -803,18 +803,29 @@ impl Core {
             }
             _ => None,
         };
+        let leaves = match (&unstarted, &orb) {
+            (Some(_), Some(o)) => self.must_leave(head, o),
+            _ => None,
+        };
         let mut replaced: Option<(OrbRecord, String)> = None;
         let mut planned = None;
-        // Nothing of it is on its host yet: one outside its type's pool is placed there, or
-        // refused.
-        if let (Some(_), Some(o)) = (&unstarted, &orb)
-            && let Some((why, o2)) = self.outside_pool(head, o)
-        {
-            let p = self.plan(head, Some(&o2), None, &mut report, &[]).await?;
+        // Nothing of it is on its host yet: where it may not start there, it is placed like a new
+        // orb, or refused.
+        if let (Some((why, o2)), Some(o)) = (leaves, &orb) {
+            let p = match &o2 {
+                Some(o2) => self.plan(head, Some(o2), None, &mut report, &[]).await?,
+                None => Err(refuse(
+                    FailureCode::BackendUnavailable,
+                    format!(
+                        "{why}, and its orb type is no longer configured, so it has no other \
+                         place{ASK_OPERATOR}"
+                    ),
+                )),
+            };
             planned = Some(p.map(|mut p| {
                 p.retire = Some((o.id, o.last_issued_generation));
                 replaced = Some((o.clone(), why));
-                offering = Some(o2);
+                offering = o2;
                 p
             }));
         } else if let (Some(u), Some(o)) = (&unstarted, &orb)
@@ -1059,6 +1070,17 @@ impl Core {
     }
 
     /// Why `old`, which never started, may not start where it is, and the type it gets
+    /// elsewhere, if that still exists: it is outside its type's pool, or its host is closed.
+    fn must_leave(&self, head: &Req, old: &OrbRecord) -> Option<(String, Option<Offering>)> {
+        if let Some((why, offering)) = self.outside_pool(head, old) {
+            return Some((why, Some(offering)));
+        }
+        let closed = self.closed(&old.location)?;
+        let why = format!("its agent is {closed}");
+        Some((why, self.type_anew(head, old).cloned()))
+    }
+
+    /// Why `old`, which never started, may not start where it is, and the type it gets
     /// elsewhere: its host, or its type, is in another pool by now. Not while the pool of its
     /// host is not known.
     fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
@@ -1170,6 +1192,12 @@ impl Core {
         }
     }
 
+    /// Set if an operator closed the host at `at`: no orb goes there. The one place that decides
+    /// so, for new orbs and for moves; orbs that are there do not ask.
+    pub(super) fn closed(&self, at: &Location) -> Option<Closed> {
+        self.backends.get(at.backend_id())?.closed(at)
+    }
+
     /// `refusal`: placement found no host. None: carry on as without `wake:`.
     pub(super) async fn hold(
         &mut self,
@@ -1195,7 +1223,9 @@ impl Core {
         match (hold, refusal) {
             (Hold::Wait, _) => Ok(Some(Step::Waiting)),
             (Hold::GiveUp(why), Some(mut r)) => {
-                r.message = format!("{}; {why}", r.message);
+                // Before whom to ask, which ends it.
+                let end = r.message.rfind(ASK_OPERATOR).unwrap_or(r.message.len());
+                r.message.insert_str(end, &format!("; {why}"));
                 Ok(Some(self.finish_refused(head, orb, r).await?))
             }
             _ => Ok(None),
@@ -1573,24 +1603,62 @@ impl Core {
         // Nothing is said of pools where nobody named one.
         let pool = offering.pool.as_ref();
         let pool = pool.filter(|p| !p.is_default() || cands.len() < all);
+        // From here on closed ones are no hosts: they are only said to be closed.
+        let able = |c: &PlacementCandidate| c.capabilities.check(&offering.spec).is_empty();
+        let is_closed = |at: &Location| {
+            let closed = self.closed(at)?;
+            Some(closed.refusal(&super::moves::name(at)))
+        };
+        let mut closed = Vec::new();
+        let cands: Vec<_> = cands
+            .into_iter()
+            .filter(|c| match is_closed(&c.location) {
+                Some(why) => {
+                    closed.extend(able(c).then_some(why));
+                    false
+                }
+                None => true,
+            })
+            .collect();
         let available: Vec<PlacementCandidate> = cands
             .iter()
-            .filter(|c| {
-                c.availability == Availability::Available
-                    && c.capabilities.check(&offering.spec).is_empty()
-            })
+            .filter(|c| c.availability == Availability::Available && able(c))
             .cloned()
             .collect();
         if available.is_empty() {
-            // Which pool these are in is not known.
+            // Which pool these are in, and what they can run, is not known.
             let hosts = backend.move_hosts(&offering.spec.target).into_iter();
-            let unheard = hosts.filter(|(_, h)| pool.is_some() && !h.removed && h.pool.is_none());
-            let unheard: Vec<String> = unheard.map(|(at, _)| super::moves::name(&at)).collect();
-            seen.ask_operator |= pool.is_some();
-            return Ok(Err(refuse(
-                FailureCode::BackendUnavailable,
-                no_host_message(&offering.spec, &cands, pool, &unheard),
-            )));
+            let mut unheard = Vec::new();
+            let mut unsure = Vec::new();
+            for (at, _) in hosts.filter(|(_, h)| !h.removed && h.pool.is_none()) {
+                let name = super::moves::name(&at);
+                let so = if pool.is_some() {
+                    ", pool not known: it"
+                } else {
+                    ", and"
+                };
+                if self.closed(&at).is_some() {
+                    unsure.push(format!(
+                        "{name} is closed{so} has not connected since the coordinator started"
+                    ));
+                } else if pool.is_some() {
+                    unheard.push(name);
+                }
+            }
+            seen.ask_operator |= pool.is_some() || !(closed.is_empty() && unsure.is_empty());
+            let mut why = Vec::new();
+            if !closed.is_empty() && unheard.is_empty() && !cands.iter().any(able) {
+                why.push(format!(
+                    "every connected agent{} that can run this offering is closed ({})",
+                    in_pool(pool),
+                    closed.join("; ")
+                ));
+            } else {
+                why.push(no_host_message(&offering.spec, &cands, pool, &unheard));
+                why.append(&mut closed);
+            }
+            why.append(&mut unsure);
+            return Ok(Err(refuse(FailureCode::BackendUnavailable, why.join("; "))));
         }
         let demand = self.demand(&offering.spec);
         let mut fitting: Vec<Fit> = Vec::new();
@@ -1656,6 +1724,8 @@ impl Core {
                     }),
                 );
             }
+            seen.ask_operator |= !closed.is_empty();
+            hosts.extend(closed);
             return Ok(Err(refuse(
                 limiting(&refusals),
                 format!(

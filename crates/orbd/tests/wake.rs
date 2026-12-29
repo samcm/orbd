@@ -145,3 +145,21 @@ fn hook_timeout_is_configurable() {
     });
     assert_eq!(hooks(&log), "", "the command was killed before it finished");
 }
+
+/// A closed agent takes no new orb however often it is woken: refused once the wait is over, and
+/// `orbd status` says why.
+#[test]
+fn a_closed_agent_is_woken_in_vain() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    let log = with_wake(&c, "  timeout_secs: 2\n", false);
+    c.start_all();
+    assert_ok(&c.admin(&["agent", "close", "agent-a"]), "close");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_eq!((j.code, hooks(&log).as_str()), (75, "wake\n"));
+    let end = "no agent connected within 2s of the wake command. Ask the operator of these agents \
+               (`orbd status` says what to do)";
+    for part in ["agent-a is closed since", end] {
+        assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
+    }
+    assert_eq!(c.admin(&["status", "--check"]).code, 6);
+}
