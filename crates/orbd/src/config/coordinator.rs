@@ -574,9 +574,6 @@ impl CoordinatorConfig {
                 "config_version v2 has orb_types and provider instead of offerings and providers",
             );
         }
-        let Some(provider) = &self.provider else {
-            return inv("config_version v2 needs a provider");
-        };
         if self.orb_types.is_empty() {
             return inv("orb_types is empty");
         }
@@ -670,6 +667,10 @@ impl CoordinatorConfig {
             }
         }
         let types: Vec<OfferingId> = self.orb_types.iter().map(|t| t.id.clone()).collect();
+        // Without one it takes no jobs from Amp, as while a lost coordinator is set up anew.
+        let Some(provider) = &self.provider else {
+            return Ok(());
+        };
         let tokens = std::iter::once(&provider.token_file).chain(&provider.retired_token_files);
         for (i, token_file) in tokens.enumerate() {
             self.providers.push(ProviderConfig {
@@ -1006,6 +1007,12 @@ mod tests {
             let types: Vec<_> = p.orb_types.iter().map(|t| t.as_str()).collect();
             assert_eq!(types, ["small", "odd", "kvm"], "{}", p.id);
         }
+
+        // Without a provider it takes no jobs.
+        let line = V2.lines().find(|l| l.contains("provider:")).unwrap();
+        let types = "orb_types:\n  - { id: small, vcpus: 2, memory_mib: 4096, disk_gib: 20 }\n";
+        let c = load_str(&(V2.replace(line, "") + types)).unwrap();
+        assert_eq!((c.providers.len(), c.offerings.is_empty()), (0, false));
 
         // Default prefer: the agents first, Boat as overflow.
         let yaml = format!(

@@ -147,6 +147,8 @@ pub enum OperationStatus {
 pub struct ReconcilePage {
     pub operations: Vec<(CommandKey, OperationStatus)>,
     pub orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+    /// What these orbs are, if all were asked for.
+    pub definitions: Vec<crate::model::OrbDefinition>,
     /// The host was shutting down when it answered: an orb it says sleeps may only be
     /// saved, to run again once the host is back.
     pub draining: bool,

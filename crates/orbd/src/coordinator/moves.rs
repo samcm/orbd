@@ -368,7 +368,7 @@ impl Core {
         let (orb, busy, deleting, moving) = match <[_; 1]>::try_from(found) {
             Ok([one]) => one,
             Err(v) if v.is_empty() => {
-                return Ok(Err(GrpcStatus::not_found(format!("no orb {amp_orb_id}"))));
+                return Ok(Err(GrpcStatus::not_found(self.no_orb(amp_orb_id).await?)));
             }
             Err(v) => {
                 return no(format!(
@@ -1614,7 +1614,7 @@ impl Core {
             .await?;
         Ok(match (found.pop(), found.len()) {
             (Some(orb), 0) => Ok(orb),
-            (None, _) => Err(GrpcStatus::not_found(format!("no orb {id}"))),
+            (None, _) => Err(GrpcStatus::not_found(self.no_orb(id).await?)),
             (_, n) => Err(GrpcStatus::failed_precondition(format!(
                 "{id} names orbs under {} Amp endpoints",
                 n + 1
@@ -2211,6 +2211,7 @@ pub(super) fn adopt(
     let issued = rec.last_issued_generation;
     let generation = sane_generation(issued, generation).unwrap_or(issued);
     let open = store::open_command(&tx, orb)?.is_some();
+    crate::backend::fleet::backup::used_elsewhere(&tx, orb, generation, now)?;
     if rec.location != *to {
         if open {
             bail!("orb {orb} has an open command");

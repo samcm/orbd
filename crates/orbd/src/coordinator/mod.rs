@@ -15,6 +15,7 @@
 mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;
+mod found;
 mod logs;
 mod moves;
 pub mod orbs;
@@ -241,6 +242,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .clone()
             .map(|w| wake::Waker::start(w, core_tx.clone())),
     );
+    core.backups = Some(admin.backups());
     core.recover().await.context("recovering commands")?;
     let moves = core.move_views.clone();
 

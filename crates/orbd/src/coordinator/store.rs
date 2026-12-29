@@ -356,8 +356,14 @@ pub fn observe_running(
     }
     let running = OrbState::known(StableOrbState::Running);
     observe(&tx, orb, &running, generation, now)?;
-    let r = demand(&rec.spec.template);
-    tx.execute(
+    reserve_running(&tx, orb, demand(&rec.spec.template))?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The orb was found running: it holds `r` where it is.
+pub fn reserve_running(c: &Connection, orb: OrbId, r: Resources) -> Result<()> {
+    c.execute(
         "UPDATE reservations SET vcpus = ?2, memory_bytes = ?3, disk_bytes = ?4,
             kind = 'running'
          WHERE orb_id = ?1",
@@ -368,8 +374,13 @@ pub fn observe_running(
             r.disk_bytes as i64
         ],
     )?;
-    tx.commit()?;
-    Ok(true)
+    Ok(())
+}
+
+/// Whether this database has never known an orb.
+pub fn is_blank(c: &Connection) -> Result<bool> {
+    let get = "SELECT NOT EXISTS (SELECT 1 FROM orbs)";
+    Ok(c.query_row(get, [], |r| r.get(0))?)
 }
 
 pub fn get_command(c: &Connection, op: OperationId) -> Result<Option<CmdRow>> {

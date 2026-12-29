@@ -1240,9 +1240,12 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
                 .try_into()?,
         ));
     }
+    // One that makes no sense only leaves its orb without.
+    let definitions = resp.definitions.iter().filter_map(|d| d.try_into().ok());
     Ok(ReconcilePage {
         operations,
         orbs,
+        definitions: definitions.collect(),
         draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })

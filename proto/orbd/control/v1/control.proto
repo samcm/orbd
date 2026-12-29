@@ -713,6 +713,8 @@ message ReconcileResponse {
   repeated OperationReport operations = 2;
   repeated OrbObservation orbs = 3;
   string next_page_token = 4;
+  // With `all_orbs`: what these orbs are, for a coordinator that does not know them.
+  repeated OrbDefinition definitions = 5;
 }
 
 message AgentEvent {

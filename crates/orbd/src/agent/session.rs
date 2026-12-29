@@ -57,6 +57,7 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
         operations: vec![],
         orbs: vec![orb_observation(row)],
         next_page_token: String::new(),
+        definitions: vec![],
     }))
 }
 
@@ -593,7 +594,12 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
     let page = r.page_token.clone();
 
     #[allow(clippy::type_complexity)]
-    let (op_reports, orb_rows, next): (Vec<pb::OperationReport>, Vec<db::OrbRow>, String) = sh
+    let (op_reports, orb_rows, definitions, next): (
+        Vec<pb::OperationReport>,
+        Vec<db::OrbRow>,
+        Vec<OrbDefinition>,
+        String,
+    ) = sh
         .db
         .call(move |c| {
             let mut reports = Vec::new();
@@ -658,7 +664,11 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
             }
             let mut away = away.into_iter();
             rows.retain(|_| !away.next().expect("one each"));
-            Ok((reports, rows, next))
+            let mut definitions = Vec::new();
+            for r in rows.iter().filter(|_| all) {
+                definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+            }
+            Ok((reports, rows, definitions, next))
         })
         .await?;
     sh.send_control(ev(pb::agent_event::Event::Reconcile(
@@ -667,6 +677,10 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
             operations: op_reports,
             orbs: orb_rows.iter().map(orb_observation).collect(),
             next_page_token: next,
+            definitions: definitions
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, wire::WireError>>()?,
         },
     )));
     Ok(())

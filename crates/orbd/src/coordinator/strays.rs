@@ -16,6 +16,7 @@
 //!   (`orbd orb delete-copy`, [`delete`]).
 
 use super::core::Core;
+use super::found::Unknown;
 use super::moves::{self, MoveRow, Phase, RESEND, RESEND_MAX, name, sane_generation};
 use super::store;
 use crate::backend::MoveHost;
@@ -520,7 +521,7 @@ impl Core {
             let line = format!("{what}; `orbd orb locate {orb} --on <agent>` settles where it is");
             out.push((orb, line));
         }
-        for (_, id) in self.unknown_orbs.iter().filter(|(l, _)| l == at) {
+        for (_, id) in self.unknown_orbs.keys().filter(|(l, _)| l == at) {
             let line = "it has this orb, which is not known in this database".to_owned();
             out.push((id.to_string(), line));
         }
@@ -654,10 +655,16 @@ impl Core {
         );
         let Some((rec, rows)) = known else {
             let key = (at.clone(), orb);
-            match none {
-                true => self.unknown_orbs.remove(&key),
-                false => self.unknown_orbs.insert(key),
-            };
+            let was = self.unknown_orbs.remove(&key);
+            if !none {
+                let u = Unknown {
+                    generation,
+                    state: state.clone(),
+                    saved,
+                    definition: was.and_then(|u| u.definition),
+                };
+                self.unknown_orbs.insert(key, u);
+            }
             return Ok(());
         };
         let mut h = Held {

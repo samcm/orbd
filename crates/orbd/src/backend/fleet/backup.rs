@@ -327,6 +327,54 @@ pub(crate) fn restored(c: &Connection, orb: OrbId, manifest: &str, at: &Location
     Ok(())
 }
 
+/// What the store's last word on an orb is.
+pub(crate) struct Known {
+    pub orb: OrbRecord,
+    pub rest_ms: u64,
+    pub deleted: bool,
+}
+
+/// Of these orbs, or of the thread `amp`: those that this database has backups of, but does
+/// not know.
+pub(crate) fn unknown(c: &Connection, amp: Option<&str>) -> Result<HashMap<OrbId, Known>> {
+    let mut st = c.prepare_cached(
+        "SELECT orb_json, rest_ms, (SELECT d.deleted_ms FROM backups d
+             WHERE d.orb_id = b.orb_id ORDER BY complete DESC, seq DESC LIMIT 1) IS NOT NULL
+         FROM backups b WHERE (?1 IS NULL OR amp_orb_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM orbs o WHERE o.id = b.orb_id)
+         ORDER BY seq",
+    )?;
+    let rows = st.query_map([amp], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?))
+    })?;
+    let mut out = HashMap::new();
+    for r in rows {
+        let (orb, rest_ms, deleted) = r?;
+        let orb: OrbRecord = serde_json::from_str(&orb)?;
+        let rest_ms = rest_ms as u64;
+        out.insert(
+            orb.id,
+            Known {
+                orb,
+                rest_ms,
+                deleted,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// The orb took commands up to `generation` that are not known here, or may have: what it did
+/// is not in its backup.
+pub(crate) fn used_elsewhere(c: &Connection, orb: OrbId, generation: u64, now: u64) -> Result<()> {
+    c.execute(
+        "UPDATE backups SET used_ms = ?3
+         WHERE orb_id = ?1 AND generation < ?2 AND used_ms IS NULL AND deleted_ms IS NULL",
+        params![orb.to_string(), generation as i64, now as i64],
+    )?;
+    Ok(())
+}
+
 /// The names and sizes of all that a backup needs.
 fn objects<'a>(
     scope: &'a str,
@@ -1492,6 +1540,10 @@ impl Handle {
     }
     pub fn is_configured(&self) -> bool {
         self.get().is_some()
+    }
+    /// There is no store, or this coordinator has read its records.
+    pub fn is_ready(&self) -> bool {
+        self.get().is_none_or(Backups::is_open)
     }
     /// Why each of `orbs` that has no current backup has none, and how all backups are.
     pub fn status(
