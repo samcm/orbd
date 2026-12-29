@@ -147,7 +147,9 @@ enum AgentCommand {
     },
     /// Say that every host that has orbs is connected again, after the coordinator's state was
     /// lost and a new one set up with the same backup store. Until then it makes no new orbs
-    /// (`orbd status` says so): a thread's orb may be on a host that is not back yet.
+    /// (`orbd status` says so): a thread's orb may be on a host that is not back yet. Also after
+    /// the coordinator was off for more than a day, its database was put back from a copy, or its
+    /// clock was set: until then no orb is deleted for sleeping long.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     ConfirmHosts {
         #[command(flatten)]

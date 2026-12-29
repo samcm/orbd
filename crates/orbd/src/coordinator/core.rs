@@ -159,6 +159,8 @@ pub struct Core {
     last_reconcile: HashMap<OperationId, Instant>,
     /// Orbs an idle reclaim was attempted for, and when (retried at most hourly).
     last_reclaim: HashMap<OrbId, Instant>,
+    /// When it last looked at the clock.
+    clock: Option<super::clock::Look>,
     pub(super) policy: Policy,
     ticks: u64,
     started_ms: u64,
@@ -303,6 +305,7 @@ impl Core {
             last_cancel: HashMap::new(),
             last_reconcile: HashMap::new(),
             last_reclaim: HashMap::new(),
+            clock: None,
             policy,
             ticks: 0,
             started_ms: unix_ms_now(),
@@ -317,6 +320,7 @@ impl Core {
     /// Recovery: re-submit every non-terminal command (same operation id, generation and
     /// absolute deadlines), reconcile uncertain ones, and re-evaluate every queue.
     pub async fn recover(&mut self) -> Result<()> {
+        self.look_at_clock(unix_ms_now()).await?;
         let open = self.db.call(|c| store::open_commands(c)).await?;
         tracing::info!(commands = open.len(), "recovering non-terminal commands");
         for (cmd, _) in &open {
@@ -2931,12 +2935,21 @@ impl Core {
         Ok(())
     }
 
+    /// True: nothing is to be deleted for having slept long (see [`super::clock`]).
+    async fn look_at_clock(&mut self, now: u64) -> Result<bool> {
+        let expected = self.clock.map(|l| l.expects());
+        self.clock = Some(super::clock::Look::now(now));
+        let look = move |c: &mut _| super::clock::look(c, expected, now);
+        self.db.call(look).await
+    }
+
     /// Deletes orbs asleep longer than the idle TTL through the ordinary delete path.
     /// Amp sends no delete when a thread is archived, only a pause, so without this
     /// abandoned orbs keep their disks forever. A later spawn of the same orb creates a
     /// fresh one.
     async fn reclaim_idle(&mut self, now: u64) -> Result<()> {
-        let Some(ttl) = self.policy.idle_orb_ttl else {
+        let held = self.look_at_clock(now).await?;
+        let Some(ttl) = self.policy.idle_orb_ttl.filter(|_| !held) else {
             return Ok(());
         };
         let cutoff = now.saturating_sub(ttl.as_millis() as u64);

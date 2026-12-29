@@ -1277,6 +1277,9 @@ message ListOrbsResponse {
   // Orbs that left their thread, given up or deleted, and are not known for sure to be deleted
   // where they were, off the agents.
   repeated GivenUpOrb given_up = 13;
+  // Since when no orb is deleted for sleeping long, as the clock and the database do not agree on
+  // the time (ConfirmHosts ends that, too); 0: they are.
+  uint64 idle_held_since_unix_ms = 14;
 }
 message UnknownOrb {
   string agent_id = 1;

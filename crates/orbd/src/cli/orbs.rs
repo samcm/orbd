@@ -1216,7 +1216,7 @@ pub async fn confirm_hosts(socket: &Path) -> Result<String, CliError> {
         .confirm_hosts(pb::ConfirmHostsRequest {})
         .await
         .map_err(|s| CliError::from_status(&s, None))?;
-    Ok("all hosts are back: new orbs are made from now on\n".into())
+    Ok("all hosts are back: new orbs are made, and those that slept long are deleted\n".into())
 }
 
 /// `orbd orb backups --use-bucket`.

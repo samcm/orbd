@@ -97,6 +97,10 @@ impl Orbs for OrbsService {
             true => self.db.call(|c| store::hosts_unconfirmed(c)).await,
             false => Ok(None),
         };
+        let idle_held = match self.policy.idle_orb_ttl {
+            Some(_) => self.db.call(|c| super::clock::held(c)).await,
+            None => Ok(None),
+        };
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             missing_backends: missing.into_keys().collect(),
@@ -129,6 +133,7 @@ impl Orbs for OrbsService {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             hosts_unconfirmed_since_unix_ms: unconfirmed.map_err(internal)?.unwrap_or(0),
+            idle_held_since_unix_ms: idle_held.map_err(internal)?.unwrap_or(0),
         }))
     }
 
@@ -318,9 +323,15 @@ impl Orbs for OrbsService {
         if self.backups.is_configured() {
             self.backups.read()?;
         }
-        let confirm = |c: &mut _| store::confirm_hosts(c);
+        let confirm = |c: &mut _| {
+            super::clock::confirm(c)?;
+            store::confirm_hosts(c)
+        };
         self.db.call(confirm).await.map_err(internal)?;
-        tracing::warn!("an operator says that all hosts are back: new orbs are made again");
+        tracing::warn!(
+            "an operator says that all hosts are back, and the clock is right: new orbs are made, \
+             and those that slept long are deleted"
+        );
         Ok(Response::new(pb::ConfirmHostsResponse {}))
     }
 

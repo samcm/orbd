@@ -648,6 +648,8 @@ Problem kinds (stable; `kind` in --json), worst first:
                       amp_api_token_file)
   hosts_not_confirmed a new coordinator makes no new orbs until an operator says that all hosts
                       are back (error)
+  idle_orbs_kept      no orb is deleted for sleeping long until an operator says that the clock
+                      is right and all hosts are back
   orbs_unknown        agents have orbs that the coordinator does not know
   orbs_elsewhere      agents have orbs that the coordinator has elsewhere
   orb_files_unrecorded
@@ -1528,6 +1530,17 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         problems.push(
             Problem::new(Severity::Error, "hosts_not_confirmed", what.into()).hint(
                 "`orbd agent confirm-hosts` once every host that has orbs is connected".into(),
+            ),
+        );
+    }
+    if listed.idle_held_since_unix_ms > 0 {
+        let what = "no orb is deleted for sleeping long: the coordinator was off for more than a \
+                    day, its database is an old copy, or its clock was set";
+        problems.push(
+            Problem::new(Severity::Warning, "idle_orbs_kept", what.into()).hint(
+                "`orbd agent confirm-hosts` once every host is connected and `date` is right. \
+                 `orbd orb list --asleep-days <n>` shows which orbs go then"
+                    .into(),
             ),
         );
     }
