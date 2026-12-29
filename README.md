@@ -749,8 +749,8 @@ starts, as it deletes every checkpoint that was restored or superseded.
 
 ### Pools
 
-A pool keeps orb types to some of the agents. Here `spot-` orbs run only on agents that may go
-away at any time, and all others never do:
+A pool keeps orb types to some of the agents. Here new `spot-` orbs go only to agents that may go
+away at any time, and all other new orbs to the rest:
 
 ```yaml
 orb_types:
@@ -762,18 +762,35 @@ The agents for them are started with `ORBD_POOL=spot` in their environment. A po
 (1-63 lowercase letters, digits, `-` and `.`): there can be any number, listed nowhere. An agent
 or orb type that names none is in the pool `default`, and so is an agent with an older orbd.
 
-- A new orb goes only to agents of its type's pool, whichever have room; `ORBD_OVERFLOW` counts
-  among those. If none can take it, it is refused with a message that names the pool. Orbs of a
-  pool other than `default` never go to Boat. In a v1 file, `pool` is set on an offering, and
-  `spill_to` can only list offerings of the same pool.
+- A new orb goes only to agents of its type's pool, whichever have room; `ORBD_OVERFLOW` and
+  `wake_room_orbs` count among those. If none can take it, it is refused with a message that names
+  the pool. Orbs of a pool other than `default` never go to Boat. In a v1 file, `pool` is set on
+  an offering, and `spill_to` can only list offerings of the same pool.
 - An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
-  given later. One that never started, and is placed anew (above), goes to its type's pool.
+  given later. One that never started follows its type: its next spawn starts it in that pool.
 - `orbd orb move` to an agent of another pool needs `--change-pool`.
 - `orbd agent list` and `orbd status` say each agent's pool once one is named.
-  `orbd status` warns of an orb type whose pool has no agent (`pool_empty`), e.g. a misspelt one.
+  `orbd status` then warns of an orb type that no agent of its pool can run (`pool_empty`), e.g.
+  since the name is misspelt, or none that is connected (`pool_away`), and names agents whose
+  pool no type uses (`pool_unused`).
+- A pool steers placement and is no security boundary: it is what the agent says of itself. An
+  agent started again without its `ORBD_POOL` is in `default`, and gets that pool's orbs.
 - Project snapshots stay on their agent: an orb does not leave its pool for one.
 - The coordinator refuses a file that has both `wake:` and an orb type in a named pool, since the
   one wake command is for all agents. With `wake:`, give no agent an `ORBD_POOL` either.
+
+To start using pools:
+
+1. Upgrade the coordinator and all agents.
+2. Set `ORBD_POOL` on some agents and restart them, leaving enough in the old pool. Do it while
+   no orb is being started on them: one that is may still start there. They get no new orbs until
+   the next step, and an overflow or ARM agent taken out of `default` is no longer there for its
+   types when the others are full or cannot run them.
+3. Add `pool:` to the configuration, best on a new orb type, and restart the coordinator.
+4. Move the other agents.
+
+A type that a single agent can run cannot change pool without a gap in which its new orbs are
+refused.
 
 An orbd without pools ignores `ORBD_POOL`, but its coordinator refuses a file with `pool:`. Take
 that out before going back to one; all agents then take all orbs. Nothing else needs undoing.
@@ -787,9 +804,9 @@ replaces the orb: Amp saves the thread's work, deletes the orb and restores the 
 a new one. orbd needs no setup for it beyond orb types named in Amp exactly as in
 `orbd.yaml`. When a spawn follows a delete of the same orb, orbd starts a new orb of the
 type the spawn names, with that type's size, architecture and egress and a fresh disk, on
-whichever agent has room, which need not be the old one's. The old orb's room is free by
-then, but with `wake_room_orbs` the new one counts as a new orb: it can be refused for the
-room kept for others, where the old one could have woken.
+whichever agent of that type's pool has room, which need not be the old one's. The old
+orb's room is free by then, but with `wake_room_orbs` the new one counts as a new orb: it
+can be refused for the room kept for others, where the old one could have woken.
 
 **Only Git work moves.** By Amp's docs (the page above and
 [Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup)), Amp

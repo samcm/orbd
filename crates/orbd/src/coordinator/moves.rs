@@ -415,15 +415,6 @@ impl Core {
                 ))));
             }
         }
-        if !change_pool && (host.pool.is_none() || source.pool != host.pool) {
-            let pool = |h: &MoveHost| h.pool.as_ref().map_or("unknown".into(), |p| p.to_string());
-            return no(format!(
-                "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to \
-                 move it to the other pool",
-                pool(&host),
-                pool(&source)
-            ));
-        }
         // Both agents say what they can move; one that is older, or whose runtime cannot,
         // says nothing.
         let (Some(a), Some(b)) = (&source.support, &host.support) else {
@@ -475,12 +466,25 @@ impl Core {
         let asleep = asleep_on(state).is_some();
         let memory =
             asleep && !a.restore_identity.is_empty() && a.restore_identity == b.restore_identity;
+        let mut flags = Vec::new();
+        if !change_pool && (host.pool.is_none() || source.pool != host.pool) {
+            let pool = |h: &MoveHost| h.pool.as_ref().map_or("unknown".into(), |p| p.to_string());
+            flags.push(format!(
+                "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to \
+                 move it to the other pool",
+                pool(&host),
+                pool(&source)
+            ));
+        }
         if asleep && !memory && !lose_processes {
-            return no(format!(
+            flags.push(format!(
                 "{amp_orb_id} is asleep with its processes in memory, which {to} cannot restore \
                  (another CPU, VMM or directory layout than {from}): moving it loses them, and it \
                  boots from its disk on its next wake. Pass --lose-processes to move it anyway"
             ));
+        }
+        if !flags.is_empty() {
+            return no(flags.join(". "));
         }
         let used = backend
             .orb_disk(&orb.location)

@@ -128,27 +128,49 @@ impl Listed {
         }
     }
 
-    /// The orb types' pools that no agent is in: a misspelt one, for example.
-    fn empty_pools(&self) -> Vec<Problem> {
-        let agents = || self.agents.iter().filter(|a| a.state != "removed");
-        let mut pools: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for t in self.orb_type_pools.iter().filter(|_| self.named_pools()) {
-            pools.entry(&t.pool).or_default().push(&t.orb_type);
+    /// Orb types that no agent of their pool can take now, and agents in a pool of no type.
+    fn pool_problems(&self) -> Vec<Problem> {
+        if !self.named_pools() {
+            return Vec::new();
         }
-        pools.retain(|p, _| !agents().any(|a| a.pool.as_deref() == Some(*p)));
-        // One that has yet to connect since the coordinator started may be in it.
-        let severity = match agents().any(|a| a.pool.is_none()) {
-            true => Severity::Info,
-            false => Severity::Warning,
-        };
-        let problem = |(pool, types): (&str, Vec<&str>)| {
+        let agents = || self.agents.iter().filter(|a| a.state != "removed");
+        // One that has yet to connect since the coordinator started may be the one missed.
+        let unsure = agents().any(|a| a.pool.is_none());
+        let mut lacking: BTreeMap<(bool, &str), Vec<&str>> = BTreeMap::new();
+        for t in self.orb_type_pools.iter().filter(|t| !t.available) {
+            let key = (t.runnable, t.pool.as_str());
+            lacking.entry(key).or_default().push(&t.orb_type);
+        }
+        let mut out = Vec::new();
+        for ((runnable, pool), types) in lacking {
             let types = types.join(", ");
-            let what = format!("no agent known to be in pool {pool}, for new orbs of type {types}");
-            Problem::new(severity, "pool_empty", what).hint(format!(
-                "start an agent with ORBD_POOL={pool}, or correct `pool` of the orb types"
-            ))
-        };
-        pools.into_iter().map(problem).collect()
+            out.push(if runnable {
+                let what = format!(
+                    "no agent of pool {pool} that can run new orbs of type {types} is connected"
+                );
+                Problem::new(Severity::Warning, "pool_away", what)
+            } else {
+                let severity = if unsure {
+                    Severity::Info
+                } else {
+                    Severity::Warning
+                };
+                let what =
+                    format!("no agent known to be in pool {pool} can run new orbs of type {types}");
+                Problem::new(severity, "pool_empty", what).hint(format!(
+                    "start one that can with ORBD_POOL={pool}, or correct `pool` of the orb types"
+                ))
+            });
+        }
+        for a in agents() {
+            let Some(pool) = &a.pool else { continue };
+            if self.orb_type_pools.iter().all(|t| t.pool != *pool) {
+                let what = format!("{} is in pool {pool}, which no orb type uses", a.agent_id);
+                let p = Problem::new(Severity::Info, "pool_unused", what);
+                out.push(p.agent(&a.agent_id));
+            }
+        }
+        out
     }
 }
 
@@ -264,8 +286,11 @@ Problem kinds (stable; `kind` in --json), worst first:
   thread_checks_failing
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
-  pool_empty          no agent is in an orb type's pool, so none can take its new orbs (only
-                      where a pool is named; info while agents have yet to connect)
+  pool_empty          no agent in an orb type's pool can run its orbs, so new ones are refused
+                      (info while agents have yet to connect; this and the next two only
+                      where a pool is named)
+  pool_away           the agents that can are not connected
+  pool_unused         an agent is in a pool that no orb type uses, so it gets no new orbs
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
   orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
@@ -884,7 +909,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )),
         );
     }
-    problems.extend(of_agents.empty_pools());
+    problems.extend(of_agents.pool_problems());
     problems.extend(of_agents.restored.map(|at| restored(agents, at, now)));
     problems.sort_by_key(|p| p.severity);
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
@@ -1135,6 +1160,7 @@ mod tests {
             orb_type_pools: vec![pb::OrbTypePool {
                 orb_type: "t".into(),
                 pool: "spot".into(),
+                ..Default::default()
             }],
         };
         assert_eq!(l.pool_of(&l.agents[0]), "");

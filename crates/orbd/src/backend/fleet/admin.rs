@@ -118,7 +118,7 @@ impl Admin for AdminService {
             agents,
             restored_unix_ms: st.restored.unwrap_or_default(),
             checks_removal: true,
-            orb_type_pools: self.0.orb_type_pools.clone(),
+            orb_type_pools: self.0.orb_types.iter().map(|t| t.report(&st)).collect(),
         }))
     }
 

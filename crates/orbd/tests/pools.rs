@@ -1,8 +1,11 @@
 //! Pools of agents (`ORBD_POOL`, an orb type's `pool`), through real processes: which agents a
 //! new orb may go to, that an orb stays where it is, and what operators see. Moves between
 //! agents are in `moves/pools.rs`.
+#![cfg(feature = "failpoints")]
 mod common;
 use common::*;
+use orbd_proto::control::v1 as pb;
+use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use std::time::Duration;
 
 /// The orb type of pool `spot` ([`Cluster::serve_orb_types`]); the default one names no pool.
@@ -63,7 +66,7 @@ fn json(c: &Cluster, args: &[&str]) -> serde_json::Value {
 fn pool_problems(c: &Cluster) -> Vec<(String, String)> {
     let v = json(c, &["status", "--json"]);
     let all = v["problems"].as_array().unwrap().iter();
-    let mine = all.filter(|p| p["kind"] == "pool_empty");
+    let mine = all.filter(|p| p["kind"].as_str().unwrap().starts_with("pool_"));
     let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
     mine.map(|p| (text(&p["severity"]), text(&p["message"])))
         .collect()
@@ -112,35 +115,123 @@ fn overflow_applies_within_a_pool() {
     assert_eq!(places(&c)[2], on("amp-4", "base-spare"));
 }
 
-/// A pool no agent is in, such as a misspelt one, is said by the refusal and by `orbd status`.
+fn problem(severity: &str, what: &str) -> (String, String) {
+    (severity.into(), what.into())
+}
+
+/// Room kept for wakes (`wake_room_orbs`) in one pool concerns no other: neither do its new
+/// orbs go to another, nor are agents of another judged by them, or named.
+#[test]
+fn room_kept_for_wakes_stays_within_a_pool() {
+    let mut c = Cluster::new(&[], 1);
+    c.patient();
+    c.serve_orb_types("    pool: spot\n");
+    configure(&c, "amp_cli:", "wake_room_orbs: 1\namp_cli:");
+    c.start_coordinator("");
+    // Room for the sleeper and an orb of the default type, not for another of spot's.
+    start(&mut c, "spot-1", "spot", 6, &[]);
+    start(&mut c, "base", "", 64, &[]);
+    start(&mut c, "base-spare", "", 64, &[("ORBD_OVERFLOW", "true")]);
+    c.wait_connected(3);
+    assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
+    c.terminate_agent("base-spare", Duration::from_secs(30));
+    c.wait_connected(2);
+
+    let full = |c: &Cluster, orb: &str| {
+        let j = c.dispatch("spawn", orb, &SPOT);
+        assert_ne!(j.code, 0, "{orb} was placed: {:?}", places(c));
+        let why = "spot-1: keeps room to wake orbs asleep there";
+        assert!(j.stderr.contains(why), "{}", j.stderr);
+        assert!(
+            j.stderr.contains("no host in pool spot has"),
+            "{}",
+            j.stderr
+        );
+        assert!(!j.stderr.contains("base"), "{}", j.stderr);
+    };
+    full(&c, "amp-2");
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    let there = [on("amp-1", "spot-1"), on("amp-3", "base")];
+    assert_eq!(places(&c), there);
+    let status = json(&c, &["status", "--json"]);
+    let all = status["problems"].as_array().unwrap().iter();
+    let keeps: Vec<_> = all.filter(|p| p["kind"] == "agent_keeps_room").collect();
+    assert_eq!(keeps.len(), 1, "{status}");
+    let says = "spot-1: takes no new orbs";
+    assert!(keeps[0]["message"].as_str().unwrap().contains(says));
+
+    // Nor does one go there that never started.
+    let picky = [("ORBD_IMAGE_ALLOW", "example.invalid/tools/*")];
+    start(&mut c, "spot-2", "spot", 4, &picky);
+    c.wait_connected(3);
+    assert_ne!(c.dispatch("spawn", "amp-4", &SPOT).code, 0);
+    assert_eq!(places(&c)[2], on("amp-4", "spot-2"));
+    full(&c, "amp-4");
+    assert_eq!(places(&c)[2], on("amp-4", "spot-2"));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 wakes");
+}
+
+/// A pool no agent is in, such as a misspelt one, is said by the refusal and by `orbd status`;
+/// so are agents that are away, and those of a pool that no type uses.
 #[test]
 fn a_pool_without_agents_is_reported() {
     let mut c = cluster(&[("base", "sopt", 8)]);
     refused(&c, "amp-1", &SPOT, "no agent in pool spot runs fake orbs");
     refused(&c, "amp-2", &[], "no agent in pool default runs fake orbs");
-    let warned = |pool: &str, ty: &str| {
-        let what = format!("no agent known to be in pool {pool}, for new orbs of type {ty}");
-        ("warning".to_owned(), what)
+    let empty = |severity: &str, pool: &str, ty: &str| {
+        let what = format!("no agent known to be in pool {pool} can run new orbs of type {ty}");
+        problem(severity, &what)
     };
-    let default = warned("default", OFFERING);
+    let spot = "fake-4vcpu-4gb";
+    let default = empty("warning", "default", OFFERING);
+    let unused = problem("info", "base is in pool sopt, which no orb type uses");
     assert_eq!(
         pool_problems(&c),
-        [default.clone(), warned("spot", "fake-4vcpu-4gb")]
+        [
+            default.clone(),
+            empty("warning", "spot", spot),
+            unused.clone()
+        ]
     );
-    // One that is only away is not missing.
     start(&mut c, "spot-1", "spot", 8, &[]);
     c.wait_connected(2);
-    assert_eq!(pool_problems(&c), [default]);
+    assert_eq!(pool_problems(&c), [default.clone(), unused.clone()]);
     c.terminate_agent("spot-1", Duration::from_secs(30));
     c.wait_connected(1);
-    assert_eq!(pool_problems(&c).len(), 1);
+    let away = format!("no agent of pool spot that can run new orbs of type {spot} is connected");
+    let away = problem("warning", &away);
+    assert_eq!(pool_problems(&c), [default, away, unused.clone()]);
     // After a restart it is not known which it was in.
     c.kill_coordinator();
     c.start_coordinator("");
     c.wait_connected(1);
-    let p = pool_problems(&c);
-    assert_eq!(p.len(), 2, "{p:?}");
-    assert!(p.iter().all(|(severity, _)| severity == "info"), "{p:?}");
+    let info = |pool, ty| empty("info", pool, ty);
+    assert_eq!(
+        pool_problems(&c),
+        [info("default", OFFERING), info("spot", spot), unused]
+    );
+    refused(&c, "amp-1", &SPOT, "so their pool is not known: spot-1)");
+}
+
+/// Nor does an agent in the pool help that cannot run the type.
+#[test]
+fn a_pool_whose_agents_cannot_run_a_type_is_reported() {
+    let mut c = Cluster::new(&[], 1);
+    c.patient();
+    c.serve_orb_types("    arch: arm64\n    pool: spot\n");
+    c.start_coordinator("");
+    start(&mut c, "base", "", 8, &[]);
+    start(&mut c, "spot-1", "spot", 8, &[]);
+    c.wait_connected(2);
+    let what = "no agent known to be in pool spot can run new orbs of type fake-4vcpu-4gb";
+    assert_eq!(pool_problems(&c), [problem("warning", what)]);
+    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
+    c.set_agent_yaml("arm", arm);
+    start(&mut c, "arm", "spot", 8, &[]);
+    c.wait_connected(3);
+    assert_eq!(pool_problems(&c), []);
+    assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
 }
 
 /// An orb wakes where it is, whichever pools its agent and its type are in by then.
@@ -196,6 +287,43 @@ fn an_unstarted_orb_is_placed_anew_in_its_types_pool() {
     assert_eq!(places(&c), [on("amp-1", "spot-2")]);
 }
 
+/// Such an orb does not start on its agent once that, or its type, is in another pool, though
+/// the agent would take it now; it is refused while nobody in the pool can.
+#[test]
+fn an_unstarted_orb_does_not_start_outside_its_types_pool() {
+    let once = [("FAILPOINTS", "agent::admit=1*return")];
+    for agent_changes in [true, false] {
+        let mut c = cluster(&[]);
+        start(&mut c, "x", "spot", 8, &once);
+        c.wait_connected(1);
+        assert_ne!(c.dispatch("spawn", "amp-1", &SPOT).code, 0);
+        assert_eq!(places(&c), [on("amp-1", "x")]);
+        let pool = if agent_changes {
+            c.terminate_agent("x", Duration::from_secs(30));
+            c.pools.insert("x".into(), "other".into());
+            let room = [("VCPUS", "8"), ("MEMORY_MIB", "8192")];
+            c.agent_env = room
+                .map(|(k, v)| (format!("ORBD_CAPACITY_{k}"), v.into()))
+                .into();
+            c.start_agent("x", "");
+            "spot"
+        } else {
+            c.kill_coordinator();
+            configure(&c, "pool: spot", "pool: other");
+            c.start_coordinator("");
+            "other"
+        };
+        c.wait_connected(1);
+        let why = format!("no agent in pool {pool} runs fake orbs");
+        refused(&c, "amp-1", &SPOT, &why);
+        assert!(c.fake_orbs("x").iter().all(|o| !o.disk), "started on x");
+        start(&mut c, "y", pool, 4, &[]);
+        c.wait_connected(2);
+        assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
+        assert_eq!(places(&c), [on("amp-1", "y")]);
+    }
+}
+
 /// A project snapshot does not draw an orb into another pool; it counts as one that is
 /// elsewhere.
 #[test]
@@ -219,6 +347,7 @@ fn pools_are_shown_only_where_one_is_named() {
         c.patient();
         c.serve_orb_types(if explicit { "    pool: default\n" } else { "" });
         c.start_coordinator("");
+        assert_eq!(pool_problems(&c), [], "no agents at all");
         start(
             &mut c,
             "base",
@@ -280,4 +409,40 @@ fn an_agent_with_an_invalid_pool_does_not_start() {
             "{bad}: {err}"
         );
     }
+}
+
+/// Nor is one let in that says such a name.
+#[test]
+fn an_invalid_pool_in_a_hello_is_refused() {
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+    let mut c = cluster(&[("base", "", 2)]);
+    c.terminate_agent("base", Duration::from_secs(30));
+    let dir = c.root().join("agents/base/state/identity");
+    let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(read("ca.pem")))
+        .domain_name("localhost")
+        .identity(Identity::from_pem(read("agent.pem"), read("agent.key")));
+    let to = Channel::from_shared(format!("https://127.0.0.1:{}", c.control_port())).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hello = |pool: &str| {
+        let hello = pb::Hello {
+            agent_id: "base".into(),
+            protocol_versions: vec![orbd_proto::CONTROL_PROTOCOL_VERSION],
+            pool: pool.into(),
+            ..Default::default()
+        };
+        let event = Some(pb::agent_event::Event::Hello(hello));
+        let first = tokio_stream::iter([pb::AgentEvent { event }]);
+        let to = to.clone().tls_config(tls.clone()).unwrap();
+        rt.block_on(async {
+            let mut client = AgentControlClient::new(to.connect().await.unwrap());
+            client.session(first).await.map(|_| ())
+        })
+    };
+    let e = hello("Spot").unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
+    assert!(e.message().contains("invalid pool"), "{e}");
+    // An older agent sends none.
+    hello("").unwrap();
 }

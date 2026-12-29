@@ -23,3 +23,23 @@ fn an_orb_moves_to_another_pool_only_with_the_flag() {
     let why = "agent-a is in pool default, and the orb in pool spot";
     assert!(j.stderr.contains(why), "{}", j.stderr);
 }
+
+/// What a move needs to be told is said at once.
+#[test]
+fn a_move_that_needs_both_flags_says_so() {
+    let mut c = Cluster::new(&[A, B], 4);
+    c.patient();
+    c.set_agent_yaml(B, OTHER_CPU);
+    c.pools.insert(B.into(), "spot".into());
+    let c = asleep_on_a_with(c, "", "");
+    let j = move_to(&c, B, &[]);
+    assert_eq!(j.code, 4, "{}", j.stderr);
+    for flag in ["--change-pool", "--lose-processes"] {
+        assert!(j.stderr.contains(flag), "{}", j.stderr);
+        let one = move_to(&c, B, &[flag]);
+        assert_eq!(one.code, 4, "{}", one.stderr);
+        assert!(!one.stderr.contains(flag), "{}", one.stderr);
+    }
+    let both = ["--change-pool", "--lose-processes"];
+    assert_ok(&move_to(&c, B, &both), "with both");
+}

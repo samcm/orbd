@@ -805,7 +805,19 @@ impl Core {
         };
         let mut replaced: Option<(OrbRecord, String)> = None;
         let mut planned = None;
-        if let (Some(u), Some(o)) = (&unstarted, &orb)
+        // Nothing of it is on its host yet: one outside its type's pool is placed there, or
+        // refused.
+        if let (Some(_), Some(o)) = (&unstarted, &orb)
+            && let Some((why, o2)) = self.outside_pool(head, o)
+        {
+            let p = self.plan(head, Some(&o2), None, &mut report, &[]).await?;
+            planned = Some(p.map(|mut p| {
+                p.retire = Some((o.id, o.last_issued_generation));
+                replaced = Some((o.clone(), why));
+                offering = Some(o2);
+                p
+            }));
+        } else if let (Some(u), Some(o)) = (&unstarted, &orb)
             && let Some(why) = refused_for_good(u)
         {
             match self.replace_unstarted(head, o, &mut report).await? {
@@ -1004,12 +1016,7 @@ impl Core {
         old: &OrbRecord,
         report: &mut PlacementReport,
     ) -> Result<std::result::Result<(CreatePlan, Offering), Option<Refusal>>> {
-        let Some(offering) = self
-            .offerings
-            .get(&head.offering_id)
-            .or_else(|| self.offerings.get(&old.offering_id))
-            .cloned()
-        else {
+        let Some(offering) = self.type_anew(head, old).cloned() else {
             return Ok(Err(None));
         };
         let (ep, amp) = (
@@ -1043,6 +1050,31 @@ impl Core {
         p.retire = Some((old.id, old.last_issued_generation));
         *report = placed;
         Ok(Ok((p, offering)))
+    }
+
+    /// The type that `old`, which never started, gets if it is placed anew for `head`.
+    fn type_anew(&self, head: &Req, old: &OrbRecord) -> Option<&Offering> {
+        let ids = [&head.offering_id, &old.offering_id];
+        ids.into_iter().find_map(|id| self.offerings.get(id))
+    }
+
+    /// Why `old`, which never started, may not start where it is, and the type it gets
+    /// elsewhere: its host, or its type, is in another pool by now. Not while the pool of its
+    /// host is not known.
+    fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
+        let offering = self.type_anew(head, old)?;
+        let spill = offering.spill_to.iter();
+        let places = spill.filter_map(|id| self.offerings.get(id));
+        let mut pools = std::iter::once(offering).chain(places);
+        let pool = pools.find_map(|o| o.pool.as_ref())?;
+        let host = match &old.location {
+            // Boat takes orbs of the default pool.
+            Location::External { .. } if pool.is_default() => return None,
+            Location::External { .. } => "none".to_owned(),
+            Location::Fleet { .. } => self.move_host(&old.location, old).pool?.to_string(),
+        };
+        let why = format!("its host is in pool {host}, its type in {pool}");
+        (host != pool.as_str()).then(|| (why, offering.clone()))
     }
 
     /// Whether the coordinator's refusal `r` of an orb at `location` says that host
@@ -1557,9 +1589,13 @@ impl Core {
             .cloned()
             .collect();
         if available.is_empty() {
+            // Which pool these are in is not known.
+            let hosts = backend.move_hosts(&offering.spec.target).into_iter();
+            let unheard = hosts.filter(|(_, h)| pool.is_some() && !h.removed && h.pool.is_none());
+            let unheard: Vec<String> = unheard.map(|(at, _)| super::moves::name(&at)).collect();
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
-                no_host_message(&offering.spec, &cands, pool),
+                no_host_message(&offering.spec, &cands, pool, &unheard),
             )));
         }
         let demand = self.demand(&offering.spec);
@@ -3092,15 +3128,21 @@ fn in_pool(pool: Option<&PoolId>) -> String {
 /// Why no host can take a new orb of `spec`, given its runtime's hosts (`cands`; only those
 /// of `pool`, if it is to be named), none of them both available and able to run it: the
 /// hosts that could run it but are not available, then what the others lack (once each), or
-/// that there are none at all.
+/// that there are none at all; and the agents that may be of the pool (`unheard`).
 fn no_host_message(
     spec: &SpecTemplate,
     cands: &[PlacementCandidate],
     pool: Option<&PoolId>,
+    unheard: &[String],
 ) -> String {
     let within = in_pool(pool);
     let mut reasons: Vec<String> = Vec::new();
-    if cands.is_empty()
+    if !unheard.is_empty() {
+        reasons.push(format!(
+            "not heard from since the coordinator started, so their pool is not known: {}",
+            unheard.join(", ")
+        ));
+    } else if cands.is_empty()
         && let ExecutionTarget::Fleet { runtime } = &spec.target
     {
         reasons.push(match runtime {
@@ -3869,7 +3911,7 @@ mod tests {
         let kvm = spec(true, Arch::Amd64);
         let plain = host("a", Availability::Available, false, Arch::Amd64);
         assert_eq!(
-            no_host_message(&kvm, std::slice::from_ref(&plain), None),
+            no_host_message(&kvm, std::slice::from_ref(&plain), None, &[]),
             "no available host can run this offering (its type has kvm, which needs \
              ORBD_NESTED_KVM=true on a host whose KVM nests)"
         );
@@ -3885,24 +3927,24 @@ mod tests {
         ] {
             let nesting = host("b", availability, true, Arch::Amd64);
             assert_eq!(
-                no_host_message(&kvm, &[plain.clone(), nesting], None),
+                no_host_message(&kvm, &[plain.clone(), nesting], None, &[]),
                 format!("no available host can run this offering (b: {why})")
             );
         }
         let mac = host("m", Availability::Available, false, Arch::Arm64);
         assert_eq!(
-            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac], None),
+            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac], None, &[]),
             "no available host can run this offering (arm64 hosts cannot run amd64 orbs)"
         );
         assert_eq!(
-            no_host_message(&kvm, &[], None),
+            no_host_message(&kvm, &[], None, &[]),
             "no available host can run this offering (no agent runs qemu orbs)"
         );
         let mut docker = spec(false, Arch::Amd64);
         docker.target = ExecutionTarget::Fleet {
             runtime: RuntimeKind::Docker,
         };
-        assert!(no_host_message(&docker, &[], None).contains("ORBD_VM_ONLY=false"));
+        assert!(no_host_message(&docker, &[], None, &[]).contains("ORBD_VM_ONLY=false"));
     }
 
     /// The current policy of a restricted orb's type goes with its commands: an edited
@@ -4093,6 +4135,7 @@ mod tests {
             }),
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         let idle = store::PoolUse::default();
         assert_eq!(free(&cand, &idle), r(64, 24, 40));

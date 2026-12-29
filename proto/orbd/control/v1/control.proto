@@ -855,6 +855,11 @@ message ListAgentsResponse {
 message OrbTypePool {
   string orb_type = 1;
   string pool = 2;
+  // An agent of the pool can run it, as it said since the coordinator started, or it also has a
+  // place off the agents.
+  bool runnable = 3;
+  // The same, and that agent is connected.
+  bool available = 4;
 }
 
 message TakeOverRequest {}

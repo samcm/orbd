@@ -626,7 +626,8 @@ impl OrbsService {
     }
 
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
-    /// new orb for it, as placement decides it. Of the agents that can run an orb type.
+    /// new orb for it, as placement decides it. Of the agents that can run an orb type of
+    /// their pool.
     async fn wake_rooms(&self, snap: &Snapshot) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
         let mut offerings: Vec<&Offering> = self.offerings.values().collect();
         offerings.sort_by_key(|o| {
@@ -647,7 +648,8 @@ impl OrbsService {
             };
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
             for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
-                if cand.availability == Availability::Available
+                if cand.pool == o.pool
+                    && cand.availability == Availability::Available
                     && self.policy.keeps_wake_room(&cand.location, cand.overflow)
                     && cand.capabilities.check(&o.spec).is_empty()
                 {

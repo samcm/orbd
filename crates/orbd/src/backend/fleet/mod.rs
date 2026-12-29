@@ -29,16 +29,14 @@ use super::{
     CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, OperationStatus, PlacementCandidate,
     PlacementRequest, ReconcilePage, ReconcileQuery,
 };
-use crate::config::coordinator::{
-    CoordinatorConfig, FLEET_BACKEND, OfferingConfig, OfferingRuntime,
-};
+use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
 use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    PoolId, Resources, unix_ms_now,
+    PoolId, Resources, SpecTemplate, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -46,7 +44,7 @@ use futures::StreamExt;
 use futures::stream::{PollNext, select_with_strategy};
 use orbd_proto::control::v1 as pb;
 use secrecy::ExposeSecret;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -78,7 +76,7 @@ struct Inner {
     log_tx: mpsc::Sender<BackendEvent>,
     /// Contents of orbs on their way between two agents.
     transfers: transfer::Transfers,
-    orb_type_pools: Vec<pb::OrbTypePool>,
+    orb_types: Vec<OrbType>,
     shutdown: CancellationToken,
 }
 
@@ -161,21 +159,69 @@ impl AgentSlot {
     }
 }
 
-/// The orb types that agents run, and the pool of each. A v2 type's other places
-/// (`<type>@...`) are of the same pool, and count as the type.
-fn orb_type_pools(offerings: &[OfferingConfig]) -> Vec<pb::OrbTypePool> {
-    let on_agents = |o: &&OfferingConfig| o.runtime != OfferingRuntime::Boat;
-    let all = offerings.iter().filter(on_agents).map(|o| {
-        let id = o.id.as_str();
-        let base = id.split_once('@').map_or(id, |(base, _)| base);
-        let known = offerings.iter().any(|o| o.id.as_str() == base);
-        let pool = o.pool.clone().unwrap_or_default().to_string();
-        (if known { base } else { id }.to_owned(), pool)
-    });
-    let all: BTreeSet<_> = all.collect();
-    let all = all.into_iter();
-    all.map(|(orb_type, pool)| pb::OrbTypePool { orb_type, pool })
-        .collect()
+/// An orb type that agents run, as `orbd status` checks it against the agents of its pool.
+struct OrbType {
+    id: String,
+    pool: PoolId,
+    /// It, and what it spills to, on agents.
+    places: Vec<SpecTemplate>,
+    /// It also has a place off the agents, for which their pools do not matter.
+    elsewhere: bool,
+}
+
+impl OrbType {
+    /// Those of `config`. A v2 type's other places (`<type>@...`) count as the type.
+    fn all(config: &CoordinatorConfig) -> anyhow::Result<Vec<Self>> {
+        let mut all = Vec::new();
+        for o in &config.offerings {
+            let id = o.id.as_str();
+            if (id.split_once('@')).is_some_and(|(base, _)| config.offering(base).is_some()) {
+                continue;
+            }
+            let spill = o
+                .spill_to
+                .iter()
+                .filter_map(|s| config.offering(s.as_str()));
+            let mut t = Self {
+                id: id.to_owned(),
+                pool: o.pool.clone().unwrap_or_default(),
+                places: Vec::new(),
+                elsewhere: false,
+            };
+            for place in std::iter::once(o).chain(spill) {
+                let spec = place.to_offering()?.spec;
+                match spec.target {
+                    ExecutionTarget::Fleet { .. } => t.places.push(spec),
+                    ExecutionTarget::Provider { .. } => t.elsewhere = true,
+                }
+            }
+            if !t.places.is_empty() {
+                all.push(t);
+            }
+        }
+        Ok(all)
+    }
+
+    fn report(&self, st: &State) -> pb::OrbTypePool {
+        let runs = |slot: &&AgentSlot| {
+            let hello = slot.hello.as_ref().filter(|_| !slot.removed);
+            let can = |spec: &SpecTemplate| {
+                let ExecutionTarget::Fleet { runtime } = &spec.target else {
+                    return false;
+                };
+                let caps = hello.and_then(|h| capabilities::said(*runtime, h));
+                caps.is_some_and(|c| c.check(spec).is_empty())
+            };
+            slot.pool().as_ref() == Some(&self.pool) && self.places.iter().any(can)
+        };
+        let mut able = st.agents.values().filter(runs).peekable();
+        pb::OrbTypePool {
+            orb_type: self.id.clone(),
+            pool: self.pool.to_string(),
+            runnable: self.elsewhere || able.peek().is_some(),
+            available: self.elsewhere || able.any(|s| s.session.is_some()),
+        }
+    }
 }
 
 impl FleetBackend {
@@ -210,7 +256,7 @@ impl FleetBackend {
             control_tx,
             log_tx,
             transfers: Default::default(),
-            orb_type_pools: orb_type_pools(&config.offerings),
+            orb_types: OrbType::all(config)?,
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
@@ -727,7 +773,6 @@ impl ComputeBackend for FleetBackend {
                 Err(_) => return Ok(Vec::new()),
             },
         };
-        let wire_kind: i32 = pb::RuntimeKind::from(runtime) as i32;
         let st = self.inner.lock();
         let mut out = Vec::new();
         for (agent, slot) in &st.agents {
@@ -738,11 +783,8 @@ impl ComputeBackend for FleetBackend {
             if slot.removed && restrict.is_none() {
                 continue;
             }
-            let caps = slot
-                .hello
-                .as_ref()
-                .and_then(|h| h.runtimes.iter().find(|r| r.kind == wire_kind))
-                .and_then(|info| capabilities::effective(runtime, info));
+            let hello = slot.hello.as_ref();
+            let caps = hello.and_then(|h| capabilities::said(runtime, h));
             let (capabilities, ceiling) = match (caps, slot.hello.as_ref()) {
                 (Some(caps), Some(hello)) => (
                     caps,
