@@ -1235,10 +1235,14 @@ impl Run {
                 (false, ProcessDisposition::Preserved)
             }
         };
-        self.progress.start.get_or_insert(StartPlan {
-            kind,
-            checkpoint: None,
-        });
+        if self.progress.start.is_none() {
+            // Before the guest gets its work: see `may_have_run`.
+            self.progress.start = Some(StartPlan {
+                kind,
+                checkpoint: None,
+            });
+            self.save().await?;
+        }
 
         if !self.progress.bootstrapped {
             self.check()?;

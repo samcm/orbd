@@ -3,7 +3,7 @@
 
 use super::core::state_label;
 use super::moves::{MoveRow, Phase, all_moves, name};
-use super::store::{has_disk, live_orbs_created};
+use super::store::{has_disk, live_orbs_created, never_started};
 use crate::model::{ExecutionTarget, Location, OrbRecord, OrbState, StableOrbState};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -92,9 +92,7 @@ fn stands(orb: &OrbRecord, deleting: bool, can: &Abilities) -> String {
     if deleting {
         return "being deleted: nothing of it is needed any more".into();
     }
-    // A faulted one that is "uncreated" may have run, unless its agent is sure that it did not.
-    let state_of = &orb.observation.state;
-    if !has_disk(orb) && (state_of.never_ran() || matches!(state_of, OrbState::Known { .. })) {
+    if never_started(orb) {
         return "never started: nothing is lost, its next spawn goes to another agent".into();
     }
     let movable = match &orb.spec.template.target {
@@ -112,6 +110,9 @@ fn stands(orb: &OrbRecord, deleting: bool, can: &Abilities) -> String {
         OrbState::Known {
             state: StableOrbState::Running,
         } => format!("{state}; once it is paused, {to} moves it"),
+        OrbState::Known { .. } if !has_disk(orb) => {
+            format!("{state} when last heard of, but it may have run since")
+        }
         OrbState::Known { .. } => format!("{state}; {to} moves it"),
         OrbState::Faulted { .. } => format!("{state}; cannot be moved as it is"),
     }

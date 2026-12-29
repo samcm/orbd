@@ -499,7 +499,7 @@ impl OrbsService {
                 && !tombstoned
                 && !starting
             {
-                let unstarted = state.never_ran();
+                let unstarted = store::never_started(orb);
                 placed_anew = unstarted.then(|| self.must_leave(orb)).flatten();
                 match (backend, host) {
                     _ if placed_anew.is_some() => {}

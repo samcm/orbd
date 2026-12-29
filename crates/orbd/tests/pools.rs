@@ -417,6 +417,38 @@ fn an_orb_whose_agent_died_while_starting_it_may_have_run() {
     assert_eq!(places(&c), [on("amp-1", "x")]);
 }
 
+/// The same if the VM ran already, after a first start whose answer was lost: only the agent's
+/// record says that it gave the guest its work.
+#[test]
+fn an_orb_found_running_may_have_run() {
+    let mut c = cluster(&[]);
+    let points = "fake::start=1*return(x);fake::inspect=1*off->2*return(busy)->off;\
+                  agent::spawn::after_bootstrap=return";
+    start(&mut c, "x", "", 8, &[("FAILPOINTS", points)]);
+    c.wait_connected(1);
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    let file = format!("agents/x/state/fake/{}.json", c.orb_id("amp-1"));
+    let file = c.root().join(file);
+    let runs = orbd::runtime::fake::FakeOrbState {
+        disk: true,
+        running: true,
+        ..Default::default()
+    };
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&runs).unwrap()).unwrap();
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    c.wait_agent_crash("x", Duration::from_secs(20));
+    c.start_agent("x", "fake::inspect=return(busy)");
+    assert_ne!(job.join().unwrap().code, 0);
+    c.terminate_agent("x", Duration::from_secs(30));
+    c.pools.insert("x".into(), "spot".into());
+    c.start_agent("x", "");
+    start(&mut c, "y", "", 4, &[]);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    assert_eq!(places(&c), [on("amp-1", "x")]);
+}
+
 /// A project snapshot does not draw an orb into another pool; it counts as one that is
 /// elsewhere.
 #[test]

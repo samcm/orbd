@@ -497,8 +497,7 @@ pub fn unstarted(c: &Connection, orb: OrbId, generation: u64) -> Result<Option<U
         return Ok(None);
     };
     let unstarted = rec.last_issued_generation == generation
-        && rec.observation.generation == generation
-        && rec.observation.state.never_ran()
+        && never_started(&rec)
         && open_command(c, orb)?.is_none()
         && last_active(c, orb)?.is_none()
         && !is_tombstoned(c, orb)?;
@@ -664,6 +663,11 @@ pub fn retire_orb(c: &Connection, orb: OrbId) -> Result<()> {
         params![orb.to_string(), crate::model::unix_ms_now() as i64],
     )?;
     Ok(())
+}
+
+/// Whether nothing of the orb ever ran, by its last command.
+pub fn never_started(orb: &OrbRecord) -> bool {
+    orb.observation.state.never_ran() && orb.observation.generation == orb.last_issued_generation
 }
 
 /// Whether the orb has been started: its agent has a disk for it, and is not to make one.

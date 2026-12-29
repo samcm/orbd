@@ -2078,7 +2078,8 @@ pub(super) fn sane_generation(issued: u64, said: u64) -> Option<u64> {
 
 /// Records that `orb` is at `to`, whose last command for it was `generation`, in `state`:
 /// this database is older than the agents'. Commands sent from now on are newer than any
-/// that agent took. The state is left to an open command's outcome.
+/// that agent took. The state is left to an open command's outcome; that nothing of the orb ever
+/// ran is not taken over, as the agent may be starting it just now.
 pub(super) fn adopt(
     c: &mut Connection,
     orb: OrbId,
@@ -2125,7 +2126,7 @@ pub(super) fn adopt(
         "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
         params![orb.to_string(), generation as i64],
     )?;
-    if let Some(state) = state.filter(|_| !open) {
+    if let Some(state) = state.filter(|s| !open && !s.never_ran()) {
         store::observe(
             &tx,
             orb,
@@ -2464,6 +2465,25 @@ mod tests {
         adopt(&mut c, o, &at("a"), 3, None, 100).unwrap();
         let now = store::get_orb(&c, o).unwrap().unwrap();
         assert_eq!(now.last_issued_generation, 11, "never back");
+    }
+
+    /// One that never ran, by its agent's last record, may be starting there just now.
+    #[test]
+    fn that_an_orb_never_ran_is_not_adopted() {
+        let mut c = test_connection();
+        let o = orb(&c);
+        let uncreated = OrbState::known(StableOrbState::Uncreated);
+        let sql =
+            "UPDATE orbs SET observation_json = json_set(observation_json, '$.state', json(?1))";
+        c.execute(sql, [serde_json::to_string(&uncreated).unwrap()])
+            .unwrap();
+        adopt(&mut c, o, &at("a"), 9, Some(&uncreated), 100).unwrap();
+        let now = store::get_orb(&c, o).unwrap().unwrap();
+        assert_eq!(now.last_issued_generation, 9);
+        assert!(!store::never_started(&now));
+        let ties = super::super::removal::ties(&c, &at("a"), &Default::default()).unwrap();
+        let said = ties.held.join("\n");
+        assert!(!said.contains("never started"), "{said}");
     }
 
     /// The old copy is the orb again by itself only if no command went to the target.
