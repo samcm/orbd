@@ -107,6 +107,11 @@ pub enum Msg {
         agent: String,
         shown: std::result::Result<(), String>,
     },
+    /// Whether the store can bring back `orb`, which an operator gives up.
+    Restorable {
+        orb: Box<OrbRecord>,
+        can: std::result::Result<bool, String>,
+    },
     /// `orbd orb restore` (see `super::restore`).
     RestoreOrb {
         found: Box<crate::backend::fleet::backup::Found>,
@@ -151,6 +156,8 @@ pub struct Core {
     pub backends: HashMap<BackendId, Arc<dyn ComputeBackend>>,
     pub self_tx: mpsc::Sender<Msg>,
     subs: HashMap<InvocationId, EventTx>,
+    /// What the store can bring back of orbs that an operator gives up; None: it is being asked.
+    pub(super) restorable: HashMap<OrbId, Option<super::found::Restorable>>,
     /// The jobs that were told that they wait for the store, and when.
     pub(super) told_store: HashMap<InvocationId, Instant>,
     logs: LogStore,
@@ -299,6 +306,7 @@ impl Core {
             backends,
             self_tx,
             subs: HashMap::new(),
+            restorable: HashMap::new(),
             told_store: HashMap::new(),
             logs: LogStore::default(),
             last_submit: HashMap::new(),
@@ -478,6 +486,10 @@ impl Core {
                 if let Err(err) = self.restore(*r, said, told).await {
                     tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
                 }
+            }
+            Msg::Restorable { orb, can } => {
+                self.restorable.insert(orb.id, Some((Instant::now(), can)));
+                self.evaluate_orb(&orb).await;
             }
             Msg::Proven { orb, agent, shown } => {
                 if let Err(err) = self.proven(*orb, agent, shown).await {

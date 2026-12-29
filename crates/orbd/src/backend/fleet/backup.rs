@@ -281,9 +281,15 @@ pub struct Found {
     pub counts_from: u64,
     /// The agent that the orb went to after that, which this database does not know of.
     pub on: Option<String>,
-    /// The memory it slept with is there too, and this coordinator has its key.
+    /// The memory it slept with is there too, and this coordinator has its key; or a host has a
+    /// copy with it.
     pub memory: bool,
 }
+
+/// The store lacks some of an orb's disk, and no host has a copy of it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Lost(String);
 
 /// An orb in the store, for a host that is to have a copy.
 pub struct Stored {
@@ -629,6 +635,16 @@ fn known_records(c: &Connection) -> Result<HashMap<String, bool>> {
     )?;
     let names = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a host that is not removed has a copy of `orb` as `v`, and keeps it.
+fn has_copy(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<bool> {
+    for agent in crate::coordinator::holders(c, orb, v)? {
+        if !super::registry::is_removed(c, &agent)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Why it is not certain what of an orb is needed.
@@ -1679,7 +1695,8 @@ impl Backups {
         }
     }
 
-    /// The last whole backup of `orb`. All its objects were just seen in the store.
+    /// The last whole backup of `orb`. All its objects were just seen in the store, or a host has a
+    /// copy of it, from which it is stored again.
     async fn find(&self, db: &Db, orb: OrbId) -> Result<Option<Found>> {
         self.owns().await?;
         let full = db.call(last_record(orb, true, None)).await?;
@@ -1700,14 +1717,20 @@ impl Backups {
         let r = self.open_record(&row.name, &sealed)?;
         ensure!(r.complete, "an incomplete backup is not restored");
         let missing = self.missing(&r.scope, r.disk()).await?;
+        let version = r.orb_version();
+        let copy = db.call(move |c| has_copy(c, orb, &version)).await?;
         if !missing.is_empty() {
             let n = missing.len();
-            ensure!(
-                row.deleted_ms.is_none(),
-                "the orb was deleted, and the store has nothing of its disk any more"
-            );
+            if row.deleted_ms.is_some() {
+                let why = "the orb was deleted, and the store has nothing of its disk any more";
+                bail!(Lost(why.into()));
+            }
             self.mark_bad(db, orb, missing).await?;
-            bail!("the store lacks {n} of the backup's objects, or has them damaged");
+            if !copy {
+                let why =
+                    format!("the store lacks {n} of the backup's objects, or has them damaged");
+                bail!(Lost(why));
+            }
         }
         let memory = match self.stored(db, orb, &r.orb_version()).await?.memory {
             Some(m) => {
@@ -1717,7 +1740,7 @@ impl Backups {
                 whole
             }
             None => false,
-        };
+        } || copy && r.memory.is_some();
         Ok(Some(Found {
             record: r,
             used_ms,
@@ -2983,6 +3006,15 @@ impl Handle {
     /// Fails, and says why, while the store's records have not been read.
     pub fn read(&self) -> Result<(), Status> {
         self.open().map(|_| ())
+    }
+    /// Whether [`Self::find`] finds something to restore. Err: that cannot be told now.
+    pub async fn restorable(&self, orb: OrbId) -> std::result::Result<bool, String> {
+        let b = self.open().map_err(|s| s.message().to_owned())?;
+        match b.find(&self.0.db, orb).await {
+            Ok(found) => Ok(found.is_some()),
+            Err(e) if e.is::<Lost>() => Ok(false),
+            Err(e) => Err(format!("{e:#}")),
+        }
     }
     /// The last whole backup of `orb`.
     pub async fn find(&self, orb: OrbId) -> Result<Found, Status> {

@@ -28,7 +28,7 @@ use orbd_proto::control::v1 as pb;
 use rusqlite::TransactionBehavior;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::Status as GrpcStatus;
 
 pub type Views = Arc<Mutex<Vec<pb::UnknownOrb>>>;
@@ -90,6 +90,12 @@ fn doubt(k: Option<&Known>, at: &Location, u: &Unknown) -> Option<String> {
         .then(|| "the orb's last backup is newer than that".into())
 }
 
+/// Whether the store can bring an orb back, and when it said so.
+pub(super) type Restorable = (Instant, std::result::Result<bool, String>);
+
+/// How long the store may take to say whether it can bring an orb back, and that counts.
+const FRESH: Duration = Duration::from_secs(60);
+
 /// What `--force` does where the store cannot be told of an orb's place first.
 pub(super) const SAID_LATER: &str = ". Try again; --force goes ahead, and the store hears of it \
      later: if this coordinator is lost before, a new one may take an old copy elsewhere for the orb";
@@ -118,15 +124,35 @@ impl Core {
     /// forgotten here, unless there is something to bring it back from.
     pub(super) async fn delete_left_behind(&mut self, head: &Req, orb: OrbRecord) -> Result<Step> {
         let (id, amp) = (orb.id, &orb.identity.amp_orb_id);
-        let stored = self
-            .db
-            .call(move |c| Ok(backup::last_backups(c)?.remove(&id)))
-            .await?
-            .filter(|r| r.damaged_ms.is_none());
+        let ready = self.backups.clone().filter(|b| b.is_ready());
+        let stored = match self.restorable.remove(&id) {
+            Some(Some((at, can))) if at.elapsed() < FRESH => can,
+            Some(None) => {
+                self.restorable.insert(id, None);
+                return Ok(Step::Waiting);
+            }
+            // Asked without the coordinator waiting for it.
+            _ => match ready.filter(|b| b.is_configured()) {
+                Some(store) => {
+                    self.restorable.insert(id, None);
+                    let tx = self.self_tx.clone();
+                    tokio::spawn(async move {
+                        let can = tokio::time::timeout(FRESH, store.restorable(id)).await;
+                        let can = can.unwrap_or_else(|_| Err("it does not answer".into()));
+                        let orb = Box::new(orb);
+                        let _ = tx.send(Msg::Restorable { orb, can }).await;
+                    });
+                    return Ok(Step::Waiting);
+                }
+                None => Ok(false),
+            },
+        };
         let deleted = |u: &Unknown| matches!(u.state.last_known(), StableOrbState::Deleted);
         let all = self.unknown_orbs.iter();
         let mut others = all.filter(|((at, o), u)| *o == id && *at != orb.location && !deleted(u));
-        let instead = if stored.is_some() {
+        let instead = if let Err(why) = &stored {
+            Some(format!("the store may have it, and cannot tell now: {why}"))
+        } else if stored == Ok(true) {
             Some(format!(
                 "it is in the store: `orbd orb restore {amp}` says what would be lost, and brings \
                  it back"
