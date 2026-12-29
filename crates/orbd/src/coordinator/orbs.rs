@@ -287,14 +287,11 @@ impl Orbs for OrbsService {
         request: Request<pb::CheckBackupRequest>,
     ) -> Result<Response<pb::CheckBackupResponse>, Status> {
         let r = request.into_inner();
-        let (orb, on) = self.stored_orb(&r.orb).await?;
-        let on = match r.on_agent.is_empty() {
-            true => on,
-            false => r.on_agent,
-        };
+        let (orb, own) = self.stored_orb(&r.orb).await?;
+        let on = Some(r.on_agent).filter(|a| !a.is_empty());
         let c = self
             .backups
-            .check(orb, crate::model::AgentId::new(on))
+            .check(orb, on.map(AgentId::new), AgentId::new(own))
             .await?;
         Ok(Response::new(pb::CheckBackupResponse {
             amp_orb_id: c.amp_orb_id,

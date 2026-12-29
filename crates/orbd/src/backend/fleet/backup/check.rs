@@ -2,7 +2,7 @@
 //!
 //! An agent does it, as no content passes through the coordinator: it reads every object the
 //! backup needs and checks each chunk as a restore would. It gets the orb's key for that, so
-//! it is the orb's own agent unless an operator names another.
+//! it is the orb's own agent if that is there, unless an operator names another.
 //!
 //! What a check, a restore or a new backup finds missing or damaged is remembered: the
 //! backups that need it are not current any more, so the orb is backed up again, and nothing
@@ -14,7 +14,7 @@ use crate::coordinator::db::Db;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
-use orbd_store::crypto;
+use orbd_store::{crypto, manifest::Ref};
 use rusqlite::params;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -157,8 +157,28 @@ impl Inner {
         slot.session.as_ref().map(|s| s.id)
     }
 
-    /// Has `agent` read the last whole backup of `orb`, and waits for it.
-    pub(super) async fn check_backup(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
+    /// The agents that are there and can use the store, `first` before the others.
+    fn readers(&self, first: &AgentId) -> Vec<AgentId> {
+        let st = self.lock();
+        let able = st.agents.iter().filter(|(_, s)| {
+            let runtimes = s.hello.iter().flat_map(|h| &h.runtimes);
+            !s.removed
+                && s.session.is_some()
+                && runtimes.filter_map(super::super::store_host).count() > 0
+        });
+        let mut able: Vec<_> = able.map(|(id, _)| id.clone()).collect();
+        able.sort_by_key(|id| (id != first, id.to_string()));
+        able
+    }
+
+    /// Has an agent read the last whole backup of `orb`, and waits for it: `on`, or else `own`,
+    /// where the orb is or was, or another if that one cannot.
+    pub(super) async fn check_backup(
+        &self,
+        orb: OrbId,
+        on: Option<AgentId>,
+        own: AgentId,
+    ) -> Result<Checked, Status> {
         let b = self.store_open()?;
         let failed = |e: anyhow::Error| Status::unavailable(format!("{e:#}"));
         let last = super::last_record(orb, true, None);
@@ -168,49 +188,32 @@ impl Inner {
         let r = b.open_record(&row.name, &sealed).map_err(failed)?;
         let mut out = Checked {
             amp_orb_id: row.amp_orb_id,
-            agent: agent.clone(),
+            agent: own.clone(),
             damaged: b.lacks(&self.db, &row.name, &r).await.map_err(failed)?,
             bytes: 0,
         };
-        let away = || Status::unavailable(format!("{agent} is not connected"));
-        let session = self.session_of(&agent).ok_or_else(away)?;
-        let id = format!(
-            "{ID}{}",
-            hex::encode(crypto::random::<16>().map_err(failed)?)
-        );
-        let (tx, mut rx) = oneshot::channel();
-        let check = Check {
-            agent: agent.clone(),
-            scope: r.scope.clone(),
-            heard: Instant::now(),
-            done: Some(tx),
+        let agents = match on {
+            Some(on) => vec![on],
+            None => self.readers(&own),
         };
-        b.now().checks.insert(id.clone(), check);
-        let under = Under(b, id.clone());
-        let order = pb::CheckOrder {
-            id: id.clone(),
-            store: Some((&b.access(&r.scope, &r.key, b.download)).into()),
-            manifest: serde_json::to_string(&r.disk().manifest).expect("serializes"),
-        };
-        let event = Some(pb::coordinator_event::Event::Check(order));
-        self.send_to(&agent, pb::CoordinatorEvent { event })
-            .map_err(|_| away())?;
-        let report = loop {
-            tokio::select! {
-                r = &mut rx => break r.map_err(|_| Status::unavailable("the check was given up"))?,
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        let mut report = Err(Status::unavailable(
+            "no agent is connected that can use the store",
+        ));
+        for agent in agents {
+            report = self
+                .read_back(b, &agent, &r.scope, &r.key, &r.disk().manifest)
+                .await;
+            out.agent = agent;
+            // What it found counts, also if it could not read the rest.
+            if report
+                .as_ref()
+                .is_ok_and(|r| r.error.is_empty() || !r.damaged.is_empty())
+            {
+                break;
             }
-            if self.session_of(&agent) != Some(session) {
-                return Err(Status::unavailable(format!(
-                    "{agent} disconnected during the check"
-                )));
-            }
-            let heard = b.now().checks.get(&id).map(|c| c.heard);
-            if heard.is_none_or(|h| h.elapsed() > super::SILENT) {
-                return Err(Status::unavailable(format!("{agent} does not go on")));
-            }
-        };
-        drop(under);
+        }
+        let report = report?;
+        let agent = &out.agent;
         out.bytes = report.bytes;
         out.damaged.extend(report.damaged);
         out.damaged.retain(|n| object(n, &r.scope).is_some());
@@ -234,6 +237,56 @@ impl Inner {
                 .map_err(failed)?;
         }
         Ok(out)
+    }
+
+    /// Has `agent` read all of `manifest`, and waits for what it says.
+    async fn read_back(
+        &self,
+        b: &Backups,
+        agent: &AgentId,
+        scope: &str,
+        key: &crypto::Key,
+        manifest: &Ref,
+    ) -> Result<pb::CheckReport, Status> {
+        let failed = |e: anyhow::Error| Status::unavailable(format!("{e:#}"));
+        let away = || Status::unavailable(format!("{agent} is not connected"));
+        let session = self.session_of(agent).ok_or_else(away)?;
+        let id = format!(
+            "{ID}{}",
+            hex::encode(crypto::random::<16>().map_err(failed)?)
+        );
+        let (tx, mut rx) = oneshot::channel();
+        let check = Check {
+            agent: agent.clone(),
+            scope: scope.to_owned(),
+            heard: Instant::now(),
+            done: Some(tx),
+        };
+        b.now().checks.insert(id.clone(), check);
+        let _under = Under(b, id.clone());
+        let order = pb::CheckOrder {
+            id: id.clone(),
+            store: Some((&b.access(scope, key, b.download)).into()),
+            manifest: serde_json::to_string(manifest).expect("serializes"),
+        };
+        let event = Some(pb::coordinator_event::Event::Check(order));
+        self.send_to(agent, pb::CoordinatorEvent { event })
+            .map_err(|_| away())?;
+        loop {
+            tokio::select! {
+                r = &mut rx => return r.map_err(|_| Status::unavailable("the check was given up")),
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            if self.session_of(agent) != Some(session) {
+                return Err(Status::unavailable(format!(
+                    "{agent} disconnected during the check"
+                )));
+            }
+            let heard = b.now().checks.get(&id).map(|c| c.heard);
+            if heard.is_none_or(|h| h.elapsed() > super::SILENT) {
+                return Err(Status::unavailable(format!("{agent} does not go on")));
+            }
+        }
     }
 
     /// An agent is done with a check, or found objects damaged in a restore.

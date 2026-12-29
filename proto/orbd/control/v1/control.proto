@@ -1123,7 +1123,7 @@ message RestoreOrbRequest {
 message CheckBackupRequest {
   // As RestoreOrb takes it.
   string orb = 1;
-  // Which agent reads it; empty: the orb's own.
+  // Which agent reads it; empty: the orb's own, or another if that one cannot.
   string on_agent = 2;
 }
 

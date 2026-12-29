@@ -1458,6 +1458,34 @@ fn an_old_database_and_a_moved_orb() {
     assert!(!has_orb(&c, B, id));
 }
 
+/// A backup is read back on an agent that is there and can use the store: not on one that was
+/// removed, though the orb was on it.
+#[test]
+fn a_check_after_its_agent_was_removed() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    let check = |on: &[&str]| c.admin(&[&["orb", "check-backup", "--all"], on].concat());
+    let own = check(&[]);
+    assert_ok(&own, "check");
+    assert!(own.stdout.contains("read on agent-a"), "{}", own.stdout);
+    assert_ok(&c.admin(&["agent", "remove", A]), "remove");
+    let other = check(&[]);
+    assert_ok(&other, "check on another");
+    assert!(other.stdout.contains("read on agent-b"), "{}", other.stdout);
+    let named = check(&["--on", A]);
+    assert_eq!(named.code, 5, "{}", named.stdout);
+    c.kill_agent(B);
+    wait_until(LONG, "agent-b away", || c.connected_agents() == Some(0));
+    let none = c.admin(&["orb", "check-backup", "--all"]);
+    assert_eq!(none.code, 5, "{}", none.stdout);
+    assert!(
+        none.stdout.contains("no agent is connected"),
+        "{}",
+        none.stdout
+    );
+}
+
 /// What rots in the store is found by reading it, and what is missing without; either is
 /// stored again by the next backup.
 #[test]

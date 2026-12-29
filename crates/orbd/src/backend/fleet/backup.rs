@@ -2966,10 +2966,16 @@ impl Handle {
         };
         Ok(why.or_else(unreadable))
     }
-    /// Reads the last whole backup of `orb` back, on `agent`.
-    pub async fn check(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
+    /// Reads the last whole backup of `orb` back, on the agent `on`, or if none is named on `own`
+    /// or another.
+    pub async fn check(
+        &self,
+        orb: OrbId,
+        on: Option<AgentId>,
+        own: AgentId,
+    ) -> Result<Checked, Status> {
         self.open()?;
-        self.0.check_backup(orb, agent).await
+        self.0.check_backup(orb, on, own).await
     }
     /// Has this coordinator use the bucket as it is. Returns where the key is.
     pub async fn use_bucket(&self) -> Result<String, Status> {
