@@ -44,6 +44,13 @@ pub(super) fn has_copy(c: &Connection, orb: OrbId, at: &Location) -> Result<bool
     )?)
 }
 
+/// Whether this database knows of a backup of `orb`, or of a copy of one on a host.
+pub(super) fn is_backed_up(c: &Connection, orb: OrbId) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM backups WHERE orb_id = ?1)
+                   OR EXISTS (SELECT 1 FROM copies WHERE orb_id = ?1)";
+    Ok(c.query_row(sql, [orb.to_string()], |r| r.get(0))?)
+}
+
 /// A host took a command: what it had was a copy until then, all of which it had stored itself or
 /// checked.
 pub(super) fn taken(c: &Connection, cmd: &CmdRow) -> Result<()> {

@@ -102,6 +102,39 @@ fn given_up(lost: &str) {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!((c.orb_id("amp-1"), runs(&c, A, id)), (id, true));
 }
+/// The orb's agent was removed while the coordinator runs without `backup:`. What it has a backup
+/// of is not given up, and is all there once the store is back. Then it can be deleted.
+#[test]
+fn without_its_store_nothing_that_is_in_it_is_given_up() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    assert_ok(&move_to_b(&c, &[]), "move");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    c.kill_coordinator();
+    std::fs::write(&path, yaml.split("backup:").next().unwrap()).unwrap();
+    c.start_coordinator("");
+    c.wait_connected(2);
+    lose(&mut c, B);
+    refused(
+        &c.admin(&["orb", "delete", "--force", "amp-1"]),
+        "put `backup:` back",
+    );
+    std::fs::write(&path, yaml).unwrap();
+    restart(&mut c, "", 1);
+    let delete = ["orb", "delete", "--force", "amp-1"];
+    refused(&c.admin(&delete), "delete it after that");
+    assert!(has_orb(&c, A, id));
+    assert_ok(&restore_any(&c), "restore");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!((c.orb_id("amp-1"), runs(&c, A, id)), (id, true));
+    assert_ok(&c.admin(&delete), "delete");
+    wait_until(LONG, "deleted, in the store", || store.deleted(&c));
+}
+
 fn restore_any(c: &Cluster) -> Job {
     c.admin(&["orb", "restore", "amp-1", "--lose-changes"])
 }

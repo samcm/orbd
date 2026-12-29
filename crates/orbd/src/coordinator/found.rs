@@ -147,6 +147,9 @@ impl Core {
                 None => Ok(false),
             },
         };
+        let configured = self.backups.as_ref().is_some_and(|b| b.is_configured());
+        let has = move |c: &mut _| stored::is_backed_up(c, id);
+        let backed_up = !configured && self.db.call(has).await?;
         let deleted = |u: &Unknown| matches!(u.state.last_known(), StableOrbState::Deleted);
         let all = self.unknown_orbs.iter();
         let mut others = all.filter(|((at, o), u)| *o == id && *at != orb.location && !deleted(u));
@@ -155,7 +158,13 @@ impl Core {
         } else if stored == Ok(true) {
             Some(format!(
                 "it is in the store: `orbd orb restore {amp}` says what would be lost, and brings \
-                 it back"
+                 it back. If you do not want it, delete it after that"
+            ))
+        } else if backed_up {
+            Some(format!(
+                "it has a backup, and the coordinator runs without its store: put `backup:` back \
+                 into its configuration, then `orbd orb restore {amp}` brings it back. If you do \
+                 not want it, delete it after that"
             ))
         } else if let Some(((at, _), _)) = others.next() {
             let at = name(at);
