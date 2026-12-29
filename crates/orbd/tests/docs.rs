@@ -50,7 +50,6 @@ fn the_defaults_in_the_example_are_those_of_the_code() {
     // Each stands there with its default: leaving it out changes nothing.
     for key in [
         "idle_orb_ttl_days",
-        "wake_room_orbs",
         "running_orb_disk_headroom_gib",
         "region",
         "upload_mbit",

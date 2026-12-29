@@ -1258,10 +1258,7 @@ message ListOrbsResponse {
   bool checks_threads = 2;
   // Why its last check failed; empty if it did not.
   string threads_error = 3;
-  reserved 4;
-  // Connected agents that keep room to wake orbs asleep on them from new orbs
-  // (`wake_room_orbs`).
-  repeated AgentWakeRoom wake_rooms = 5;
+  reserved 4, 5;
   // Providers whose `amp orb provider` does not keep running, so that Amp's jobs do not arrive.
   repeated ProviderDown providers_down = 6;
   // Backends that orbs live on and the coordinator's configuration lacks (`boat`): those
@@ -1324,14 +1321,6 @@ message BackendPlace {
   // run them.
   repeated string orb_types = 8;
   repeated string other_types = 9;
-}
-
-message AgentWakeRoom {
-  string agent_id = 1;
-  Resources kept = 2;
-  // Set while the agent takes no new orb of any type for it, though one would fit:
-  // what the smallest such type lacks.
-  string takes_no_new_orbs = 3;
 }
 
 message GetOrbRequest {

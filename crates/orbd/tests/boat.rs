@@ -2067,20 +2067,3 @@ fn an_unstarted_orb_leaves_boat_with_its_type() {
     assert!(c.fake_orb("agent-a", "amp-1").running);
     assert_eq!(fake.lock().unwrap().creates(), 1, "Boat was asked again");
 }
-
-/// `wake_room_orbs` is for agents: Boat's room is only a quota, and its new orbs may use
-/// all of it.
-#[test]
-fn boat_keeps_no_room_for_wakes_from_new_orbs() {
-    let (_fake, url) = FakeBoat::start();
-    let mut c = boat_cluster(&url);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("wake_room_orbs: 1\n{yaml}")).unwrap();
-    c.start_coordinator("");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
-    for orb in ["amp-2", "amp-3"] {
-        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
-    }
-}
