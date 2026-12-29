@@ -20,9 +20,12 @@
 use super::dispatch::{CLI_CHECK, ENV_DISPATCH_SOCKET, ENV_PROVIDER_ID};
 use crate::config::coordinator::CoordinatorConfig;
 use anyhow::{Context, anyhow};
+use orbd_proto::control::v1 as pb;
 use secrecy::{ExposeSecret, SecretString};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -31,6 +34,8 @@ use tokio_util::sync::CancellationToken;
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// A child that has run for this long is up: one whose token Amp rejects ends at once.
+const UP_AFTER: Duration = Duration::from_secs(10);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// After an update, how long to wait for a child to be between jobs before restarting it
 /// anyway (an interrupted job is re-handed by Amp).
@@ -62,6 +67,9 @@ const ENV_ALLOW: &[&str] = &[
     "no_proxy",
 ];
 
+/// Providers whose child does not keep running, by id.
+pub type Down = Arc<Mutex<BTreeMap<String, pb::ProviderDown>>>;
+
 struct ChildSpec {
     /// The provider id (logs and metrics label it `offering`).
     offering: String,
@@ -73,6 +81,7 @@ struct ChildSpec {
     settings: PathBuf,
     socket: PathBuf,
     verdicts: tokio::sync::mpsc::UnboundedSender<Verdict>,
+    down: Down,
 }
 
 /// The CLI provider children run. A new generation restarts them between jobs.
@@ -182,6 +191,7 @@ fn write_atomic(path: &Path, content: &str, mode: u32) -> anyhow::Result<()> {
 pub fn spawn_all(
     config: &CoordinatorConfig,
     dispatch_socket: &Path,
+    down: Down,
     shutdown: CancellationToken,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let children: Vec<_> = config
@@ -226,6 +236,7 @@ pub fn spawn_all(
             settings: settings.clone(),
             socket: dispatch_socket.to_owned(),
             verdicts: verdict_tx.clone(),
+            down: down.clone(),
         });
     }
     drop(verdict_tx);
@@ -404,6 +415,10 @@ impl CliControl {
 }
 
 impl ChildSpec {
+    fn down(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, pb::ProviderDown>> {
+        self.down.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The fields needed to run the CLI itself (no token, no offering).
     fn clone_for_cli(&self) -> ChildSpec {
         ChildSpec {
@@ -415,6 +430,7 @@ impl ChildSpec {
             settings: self.settings.clone(),
             socket: PathBuf::new(),
             verdicts: self.verdicts.clone(),
+            down: self.down.clone(),
         }
     }
 }
@@ -566,15 +582,17 @@ pub(crate) fn read_token(path: &Path) -> anyhow::Result<SecretString> {
     Ok(SecretString::from(t.to_owned()))
 }
 
+/// Logs what the child says. Returns its last line, once it has closed `reader`.
 fn forward_lines(
     offering: String,
     stream: &'static str,
     reader: impl AsyncRead + Unpin + Send + 'static,
     generation: u64,
     verdicts: tokio::sync::mpsc::UnboundedSender<Verdict>,
-) {
+) -> tokio::task::JoinHandle<Option<String>> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
+        let mut last = None;
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some((good, orb)) = parse_cli_check(&line) {
                 let _ = verdicts.send(Verdict {
@@ -585,8 +603,10 @@ fn forward_lines(
                 continue;
             }
             tracing::info!(offering = %offering, stream, "amp provider: {line}");
+            last = Some(line);
         }
-    });
+        last
+    })
 }
 
 fn signal_group(child: &Child, sig: nix::sys::signal::Signal) {
@@ -649,21 +669,33 @@ async fn run_once(
             spec.verdicts.clone(),
         );
     }
-    if let Some(e) = child.stderr.take() {
+    let said = child.stderr.take().map(|e| {
         forward_lines(
             spec.offering.clone(),
             "stderr",
             e,
             active.generation,
             spec.verdicts.clone(),
-        );
-    }
+        )
+    });
+    let up = tokio::time::sleep(UP_AFTER);
+    tokio::pin!(up);
+    let mut is_up = false;
     let mut update_due: Option<tokio::time::Instant> = None;
     let mut idle_poll = tokio::time::interval(Duration::from_secs(1));
     let result = loop {
         tokio::select! {
             status = child.wait() => {
-                break Err(anyhow!("amp provider exited: {}", status?));
+                // A job it left running may hold its output open.
+                let said = tokio::time::timeout(Duration::from_secs(1), async { said?.await.ok()? });
+                break Err(match said.await.ok().flatten() {
+                    Some(line) => anyhow!("{line} ({})", status?),
+                    None => anyhow!("amp provider exited: {}", status?),
+                });
+            }
+            _ = &mut up, if !is_up => {
+                is_up = true;
+                spec.down().remove(&spec.offering);
             }
             _ = shutdown.cancelled() => {
                 stop_child(&mut child).await;
@@ -704,7 +736,15 @@ async fn supervise(
                 backoff = BACKOFF_START;
                 continue;
             }
-            Err(e) => tracing::warn!(offering = %spec.offering, error = %e, "amp provider stopped"),
+            Err(e) => {
+                tracing::warn!(offering = %spec.offering, error = %e, "amp provider stopped");
+                let down = pb::ProviderDown {
+                    provider_id: spec.offering.clone(),
+                    token_file: spec.token_file.display().to_string(),
+                    why: format!("{e:#}"),
+                };
+                spec.down().insert(spec.offering.clone(), down);
+            }
         }
         if started.elapsed() >= STABLE_AFTER {
             backoff = BACKOFF_START;

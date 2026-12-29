@@ -35,6 +35,7 @@ pub struct OrbsService {
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
+    pub(super) providers_down: crate::amp::provider::Down,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -83,6 +84,11 @@ impl Orbs for OrbsService {
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
+            providers_down: {
+                let down = self.providers_down.lock();
+                let down = down.unwrap_or_else(|e| e.into_inner());
+                down.values().cloned().collect()
+            },
             checks_threads: self.threads.is_some(),
             threads_error: self
                 .threads

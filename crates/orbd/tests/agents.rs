@@ -1327,3 +1327,40 @@ fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
     assert_ok(&c.admin(&["agent", "remove", "agent-a"]), "remove");
     assert_eq!(renew("agent-a", &key), Err(PermissionDenied), "removed");
 }
+
+/// `orbd status` names a provider whose token Amp rejects, until it takes one.
+#[test]
+fn status_names_a_provider_whose_token_amp_rejects() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.serve_orb_types("");
+    let amp = c.root().join("amp");
+    // As the real one does.
+    let script = "#!/bin/sh\ncase \"$*\" in *--version*) echo 1; exit;; esac\n\
+                  [ \"$AMP_ORB_PROVIDER_TOKEN\" = good ] && exec sleep 1000\n\
+                  echo 'Error: Amp rejected the orb provider token' >&2\nexit 1\n";
+    std::fs::write(&amp, script).unwrap();
+    std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = c.coordinator_config();
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let yaml = yaml.replace("/nonexistent/amp", &amp.display().to_string());
+    std::fs::write(&config, yaml).unwrap();
+    c.start_all();
+    let said = |c: &Cluster| c.admin(&["status", "--check"]);
+    let rejected = "stopped: Error: Amp rejected the orb provider token";
+    wait_until(Duration::from_secs(20), "it is named", || {
+        said(&c).stdout.contains(rejected)
+    });
+    let j = said(&c);
+    assert_eq!(j.code, 6, "{}", j.stdout);
+    let file = c.root().join("homelab-token");
+    assert!(
+        j.stdout.contains(&file.display().to_string()),
+        "{}",
+        j.stdout
+    );
+    std::fs::write(&file, "good\n").unwrap();
+    wait_until(Duration::from_secs(60), "no longer", || {
+        !said(&c).stdout.contains("no jobs from Amp")
+    });
+}
