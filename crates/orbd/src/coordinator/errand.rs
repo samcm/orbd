@@ -399,11 +399,8 @@ impl Core {
         }
         let source = match orb.location.stored() {
             Some(v) => self.home_pool(orb, v).await?,
-            None => match self.orb_host(&orb.location, orb).pool {
-                // Of an agent that is gone, or was never known here.
-                None => self.pool_of_type(orb),
-                its => its,
-            },
+            // Not known of an agent that is gone, or was never known here.
+            None => self.belongs(orb, self.orb_host(&orb.location, orb).pool),
         };
         if !change_pool && (host.pool.is_none() || source != host.pool) {
             let from = match orb.location.stored() {

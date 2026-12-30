@@ -235,6 +235,15 @@ orb_types:
         write(&path, format!("{head}{sections}orb_types:\n{types}"));
     }
 
+    /// Orbs of pool `default` go to `to` when its own agents are full (before the coordinator
+    /// starts).
+    pub fn overflow_into(&self, to: &str) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let pools = format!("pools: {{ default: {{ overflow: {to} }}, {to}: {{}} }}\n");
+        write(&path, pools + &yaml);
+    }
+
     /// Agents may be silent for 15 s, not 3, before their session ends: on a busy machine a
     /// test then sees them connected throughout. Before the coordinator starts.
     pub fn patient(&self) {

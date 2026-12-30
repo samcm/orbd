@@ -9,9 +9,10 @@
 //! Which host: one that runs such orbs and has room, by the same rules as for a new orb. If the
 //! orb sleeps, only hosts that can restore its memory count, as long as one is there; one that
 //! went away a moment ago, as in a restart, is waited for. If there is none, any will do, and
-//! the orb boots from its disk.
+//! the orb boots from its disk. If none of the orb's pool can, the same goes for the pool that
+//! this overflows into ([`Core::place_stored`]).
 
-use super::core::{Core, Only, PlacementReport, Refusal, Step, demand, plus, refuse};
+use super::core::{Core, Only, PlacementReport, Refusal, Step, demand, overflows, plus, refuse};
 use super::hosts::{RESEND, name};
 use super::store;
 use super::types::*;
@@ -148,7 +149,6 @@ pub(crate) fn trip(
 
 /// The hosts that come into question for an orb in the store.
 pub(super) struct Hosts {
-    pool: Option<PoolId>,
     /// Those that can fetch it and run it.
     there: Vec<Location>,
     /// Why those that are closed can't.
@@ -169,6 +169,15 @@ pub(super) enum Able {
     Closed(String),
     /// On none, or it has no memory.
     Nowhere,
+}
+
+/// Where an orb of the store goes.
+struct Place {
+    at: Location,
+    /// Whether its memory is restored there.
+    memory: bool,
+    /// That it goes to the pool that its own overflows into, and why.
+    overflowed: Option<String>,
 }
 
 type Tried = std::result::Result<Step, Refusal>;
@@ -208,7 +217,11 @@ impl Core {
             Err(_) if settling => return Ok(Ok(Step::Waiting)),
             Err(e) => return Ok(Err(also(r, &format!("{e:#}")))),
         };
-        let (to, memory) = match self.place_stored(orb, &s, settling).await? {
+        let Place {
+            at: to,
+            memory,
+            overflowed,
+        } = match self.place_stored(orb, &s, settling).await? {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(Ok(Step::Waiting)),
             Err(no) => return Ok(Err(also(r, &no.message))),
@@ -222,6 +235,9 @@ impl Core {
             .await?;
         if let Some(n) = self.pulls.queued(orb.id) {
             m += &format!(", after {n} others");
+        }
+        if let Some(why) = overflowed {
+            m += &format!("; {why}");
         }
         if !memory && asleep(orb) {
             m += &format!(". {}", boots_from_disk(&s));
@@ -433,6 +449,7 @@ impl Core {
             amp_endpoint: orb.identity.amp_endpoint.clone(),
             backend_id: orb.location.backend_id().clone(),
             pool: pool.unwrap_or_default(),
+            overflow: None,
             spec: orb.spec.template.clone(),
             spill_to: Vec::new(),
         };
@@ -517,13 +534,14 @@ impl Core {
         self.send_progress(head.invocation_id, m);
     }
 
-    /// The hosts that come into question for `orb`, which is in the store as `s`. While
-    /// `settling`, one that has not been heard of yet may still come.
+    /// The hosts of `pool` (None: any) that come into question for `orb`, which is in the store
+    /// as `s`. While `settling`, one that has not been heard of yet may still come.
     pub(super) async fn hosts_for(
         &self,
         orb: &OrbRecord,
         s: &Stored,
         settling: bool,
+        pool: Option<&PoolId>,
     ) -> Result<Hosts> {
         let backend = self.backend_of(&orb.location);
         let all = backend.map(|b| b.orb_hosts(&orb.spec.template.target));
@@ -535,10 +553,9 @@ impl Core {
             .filter(|f| f.when.elapsed() < AVOID && f.version == version)
             .filter(|f| s.memory.is_some() || !f.memory)
             .collect();
-        let pool = self.home_pool(orb, &version).await?;
-        let at_home = |h: &OrbHost| h.pool.is_none() || pool.is_none() || h.pool == pool;
+        let in_it = |h: &OrbHost| h.pool.is_none() || pool.is_none() || h.pool.as_ref() == pool;
         let fits =
-            |h: &OrbHost| at_home(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs);
+            |h: &OrbHost| in_it(h) && h.store.as_ref().is_some_and(|h| h.needs == s.record.needs);
         let restores = |h: &OrbHost| match (&s.memory, &h.store) {
             (Some(m), Some(h)) => m.needs == h.memory,
             _ => false,
@@ -592,7 +609,6 @@ impl Core {
             able
         };
         Ok(Hosts {
-            pool,
             there,
             closed,
             able,
@@ -607,25 +623,78 @@ impl Core {
         self.pulls.started.elapsed() < crate::wait(SETTLE)
     }
 
-    /// The host that is to have the orb, and whether it can restore its memory. None: to be
-    /// asked again in a moment.
+    /// Where the orb is to go: to a host of its own pool or, if none takes it, of the one that
+    /// this overflows into. None: to be asked again in a moment.
     async fn place_stored(
         &mut self,
         orb: &OrbRecord,
         s: &Stored,
         settling: bool,
-    ) -> Result<std::result::Result<Option<(Location, bool)>, Refusal>> {
+    ) -> Result<std::result::Result<Option<Place>, Refusal>> {
         self.pulls.failed.retain(|_, f| {
             f.retain(|f| f.when.elapsed() < AVOID);
             !f.is_empty()
         });
+        let v = s.record.orb_version();
+        let pool = self.home_pool(orb, &v).await?;
+        let own = self.place_in(orb, s, settling, pool.clone()).await?;
+        let Some(over) = self.overflow_of(orb, pool.as_ref()) else {
+            return Ok(own);
+        };
+        let programs = s.memory.is_some() && asleep(orb);
+        // Its disk may then lack files.
+        let needs_memory = programs && !s.record.synced;
+        let no = match own {
+            Ok(Some(p)) if needs_memory && !p.memory => {
+                let hosts = self.hosts_for(orb, s, settling, Some(&over));
+                if matches!(hosts.await?.able, Able::Nowhere) {
+                    return Ok(Ok(Some(p)));
+                }
+                let m =
+                    "none there can restore its memory, which may hold files that its disk lacks";
+                refuse(FailureCode::BackendUnavailable, m)
+            }
+            Err(r) => r,
+            ok => return Ok(ok),
+        };
+        let there = self.place_in(orb, s, settling, Some(over.clone())).await?;
+        let mut p = match there {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(Ok(None)),
+            Err(r) => return Ok(Err(also(no, &r.message))),
+        };
+        if programs && !p.memory {
+            // One of its own pool that has it, and takes it only now, keeps them.
+            let mut report = PlacementReport::default();
+            report.last_resort = true;
+            let at_a_copy = self.room_at_a_copy(orb, &v, true, &mut report).await?;
+            if needs_memory || at_a_copy.is_ok() {
+                return Ok(Err(no));
+            }
+        }
+        p.overflowed = Some(overflows(&p.at, &over, &no));
+        Ok(Ok(Some(p)))
+    }
+
+    /// The same among the hosts of `pool`.
+    async fn place_in(
+        &self,
+        orb: &OrbRecord,
+        s: &Stored,
+        settling: bool,
+        pool: Option<PoolId>,
+    ) -> Result<std::result::Result<Option<Place>, Refusal>> {
+        let to = |at, memory| Place {
+            at,
+            memory,
+            overflowed: None,
+        };
         let Hosts {
-            pool,
             there,
             closed,
             able,
             failed,
-        } = self.hosts_for(orb, s, settling).await?;
+        } = self.hosts_for(orb, s, settling, pool.as_ref()).await?;
         let able = match able {
             Able::Here(able) => able,
             Able::Soon => return Ok(Ok(None)),
@@ -667,13 +736,13 @@ impl Core {
         {
             let (at, pool) = (vec![at.clone()], pool.clone());
             if let Ok(at) = self.room_to_fetch(orb, at, s.bytes(memory), pool).await? {
-                return Ok(Ok(Some((at, memory))));
+                return Ok(Ok(Some(to(at, memory))));
             }
         }
         let placed = self
             .room_to_fetch(orb, hosts, s.bytes(memory), pool)
             .await?;
-        Ok(placed.map(|at| Some((at, memory))).map_err(|mut r| {
+        Ok(placed.map(|at| Some(to(at, memory))).map_err(|mut r| {
             if memory {
                 r.message += ". Only these can restore its memory: pause something there";
             }
@@ -788,14 +857,19 @@ impl Core {
         let Ok(s) = store.stored(orb.id, v).await else {
             return Ok(());
         };
-        let hosts = self.hosts_for(orb, &s, self.settling()).await?;
+        let pool = match self.orb_host(&at, orb).pool {
+            None => self.home_pool(orb, v).await?,
+            its => its,
+        };
+        let hosts = self.hosts_for(orb, &s, self.settling(), pool.as_ref());
+        let hosts = hosts.await?;
         let mut others = match (memory, hosts.able) {
             (true, Able::Here(able)) => able,
             (true, _) => Vec::new(),
             (false, _) => hosts.there,
         };
         others.retain(|h| *h != at);
-        let room = self.room_to_fetch(orb, others, s.bytes(memory), hosts.pool);
+        let room = self.room_to_fetch(orb, others, s.bytes(memory), pool);
         if room.await?.is_ok() {
             let why = format!(
                 "it got nothing from the store for {} s",
@@ -1053,10 +1127,10 @@ impl Core {
 /// Of an orb that sleeps, and starts where its memory is not restored.
 pub(super) fn boots_from_disk(s: &Stored) -> &'static str {
     match s.record.synced {
-        true => "No agent is there that can restore its memory: it boots from its disk",
+        true => "Its memory cannot be restored there: it boots from its disk",
         false => {
-            "No agent is there that can restore its memory: it boots from its disk, which may lack \
-             what was written last"
+            "Its memory cannot be restored there: it boots from its disk, which may lack what was \
+             written last"
         }
     }
 }

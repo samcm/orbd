@@ -8,7 +8,7 @@ use crate::coordinator::epoch;
 use crate::model::{PoolId, unix_ms_now};
 use orbd_proto::control::v1 as pb;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,9 +21,10 @@ pub struct AgentJson {
     pub agent_id: String,
     /// connected, disconnected or removed.
     pub state: String,
-    pub overflow: bool,
     /// Null until it has connected since the coordinator started.
     pub pool: Option<String>,
+    /// The pools that overflow into that.
+    pub overflow_of: Vec<String>,
     pub orbs: u32,
     pub running_orbs: u32,
     pub vcpus: u32,
@@ -69,7 +70,11 @@ pub struct FilesJson {
 }
 
 impl AgentJson {
-    fn from_pb(a: &pb::AgentInfo) -> Self {
+    fn from_pb(a: &pb::AgentInfo, types: &[pb::OrbTypePool]) -> Self {
+        let from = types
+            .iter()
+            .filter(|t| t.overflow == a.pool && !a.pool.is_empty());
+        let overflow_of: BTreeSet<_> = from.map(|t| t.pool.clone()).collect();
         let cap = a.capacity.unwrap_or_default();
         let held = a.reserved.unwrap_or_default();
         let disk = |v: u64| a.disk_reported.then_some(v);
@@ -91,8 +96,8 @@ impl AgentJson {
                 (false, false) => "disconnected",
             }
             .into(),
-            overflow: a.overflow,
             pool: Some(a.pool.clone()).filter(|p| !p.is_empty()),
+            overflow_of: overflow_of.into_iter().collect(),
             orbs: a.orbs,
             running_orbs: a.running_orbs,
             vcpus: cap.vcpus,
@@ -164,7 +169,8 @@ impl Listed {
             return String::new();
         }
         match &a.pool {
-            Some(p) => format!(" (pool {p})"),
+            Some(p) if a.overflow_of.is_empty() => format!(" (pool {p})"),
+            Some(p) => format!(" (pool {p}, overflow of {})", a.overflow_of.join(", ")),
             None => " (pool not known until it connects)".into(),
         }
     }
@@ -192,6 +198,7 @@ impl Listed {
         let mut l = Lack {
             orb_type: &t.orb_type,
             pool: &t.pool,
+            overflow: &t.overflow,
             nobody: true,
             closed: vec![],
             away: vec![],
@@ -206,7 +213,7 @@ impl Listed {
                 }
                 continue;
             };
-            let here = *pool == t.pool;
+            let here = *pool == t.pool || *pool == t.overflow;
             l.nobody &= !here;
             if !t.able_agents.contains(&a.agent_id) {
                 continue;
@@ -227,7 +234,8 @@ impl Listed {
     }
 
     fn unused(&self, pool: &str) -> bool {
-        self.orb_type_pools.iter().all(|t| t.pool != pool)
+        let mut types = self.orb_type_pools.iter();
+        types.all(|t| t.pool != pool && t.overflow != pool)
     }
 
     /// Orb types that no agent can take now, and agents in a pool of no type.
@@ -235,16 +243,19 @@ impl Listed {
         let named = self.named_pools();
         let lacks = self.lacks();
         // Types that lack an agent for the same reason are one problem.
-        let mut causes: BTreeMap<(&str, Cause), Vec<&str>> = BTreeMap::new();
+        let mut causes: BTreeMap<(&str, &str, Cause), Vec<&str>> = BTreeMap::new();
         for l in &lacks {
-            let types = causes.entry((l.pool, l.cause(named))).or_default();
+            let types = causes
+                .entry((l.pool, l.overflow, l.cause(named)))
+                .or_default();
             types.push(l.orb_type);
         }
         let mut out = Vec::new();
-        for ((pool, cause), types) in causes {
-            let of = match named {
-                true => format!(" of pool {pool}"),
-                false => String::new(),
+        for ((pool, overflow, cause), types) in causes {
+            let of = match (named, overflow) {
+                (true, "") => format!(" of pool {pool}"),
+                (true, to) => format!(" of pool {pool}, or {to}, which it overflows into,"),
+                (false, _) => String::new(),
             };
             let what = format!(
                 "no agent{of} can take new orbs of type {} now: {}",
@@ -294,8 +305,10 @@ impl Listed {
 /// An orb type that no agent can take now, and the agents that could if something changed.
 struct Lack<'a> {
     orb_type: &'a str,
+    /// Agents of either will do.
     pool: &'a str,
-    /// No agent is known to be in its pool.
+    overflow: &'a str,
+    /// No agent is known to be in them.
     nobody: bool,
     /// Closed ones that can run it and are in its pool, or that have not connected since the
     /// coordinator started: whether they could is not known.
@@ -416,7 +429,9 @@ async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
         .map_err(|s| CliError::from_status(&s, Some("listing agents")))?
         .into_inner();
     Ok(Listed {
-        agents: r.agents.iter().map(AgentJson::from_pb).collect(),
+        agents: (r.agents.iter())
+            .map(|a| AgentJson::from_pb(a, &r.orb_type_pools))
+            .collect(),
         restored: Some(r.restored_unix_ms).filter(|ms| *ms > 0),
         orb_type_pools: r.orb_type_pools,
         wakes_agents: r.wakes_agents,
@@ -445,8 +460,7 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
     }
     let mut out = String::new();
     for a in &listed.agents {
-        let overflow = if a.overflow { " (overflow)" } else { "" };
-        let mut state = format!("{}{overflow}{}", a.state, listed.pool_of(a));
+        let mut state = format!("{}{}", a.state, listed.pool_of(a));
         if let Some(closed) = a.closed() {
             state += &format!(", {closed}");
         }
@@ -616,7 +630,7 @@ pub enum Severity {
 
 pub const PROBLEM_KINDS_HELP: &str = "\
 Problem kinds (stable; `kind` in --json), worst first:
-  agent_disconnected  an agent is gone (error; warning with no orbs; info for overflow agents)
+  agent_disconnected  an agent is gone (error; warning with no orbs)
   agent_refuses       an agent has seen a coordinator with a higher epoch and refuses this one
   provider_down       `amp orb provider` does not keep running, so jobs from Amp do not arrive,
                       e.g. because Amp rejects the provider's token
@@ -839,9 +853,8 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             continue;
         }
         if a.state == "disconnected" {
-            let severity = match (a.overflow, a.orbs) {
-                (true, _) => Severity::Info,
-                (false, 0) => Severity::Warning,
+            let severity = match a.orbs {
+                0 => Severity::Warning,
                 _ => Severity::Error,
             };
             out.push(
@@ -849,13 +862,8 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                     severity,
                     "agent_disconnected",
                     format!(
-                        "{id} is disconnected: none of its {} orbs can wake or pause{}",
-                        a.orbs,
-                        if a.overflow {
-                            " (an overflow agent, often off)"
-                        } else {
-                            ""
-                        }
+                        "{id} is disconnected: none of its {} orbs can wake or pause",
+                        a.orbs
                     ),
                 )
                 .agent(id)
@@ -905,11 +913,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
         if !room.is_empty() {
             out.push(
                 Problem::new(
-                    if a.overflow {
-                        Severity::Info
-                    } else {
-                        Severity::Warning
-                    },
+                    Severity::Warning,
                     "agent_memory_full",
                     format!(
                         "{id}: {} of {} memory booked by {} running orbs; {} asleep orbs active in the last {days}d would be refused if woken now",
@@ -1694,9 +1698,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             vec![
                 a.agent_id.clone(),
                 format!(
-                    "{}{}{}{}",
+                    "{}{}{}",
                     a.state,
-                    if a.overflow { " (overflow)" } else { "" },
                     of_agents.pool_of(a),
                     a.closed().map_or("", |_| ", closed")
                 ),
@@ -1829,12 +1832,12 @@ mod tests {
         }
     }
 
-    fn agent(id: &str, state: &str, free: u64, reserve: u64, overflow: bool) -> AgentJson {
+    fn agent(id: &str, state: &str, free: u64, reserve: u64) -> AgentJson {
         AgentJson {
             agent_id: id.into(),
             state: state.into(),
-            overflow,
             pool: None,
+            overflow_of: vec![],
             orbs: 2,
             running_orbs: 1,
             vcpus: 32,
@@ -1903,12 +1906,13 @@ mod tests {
         let of = |t: &str| pb::OrbTypePool {
             orb_type: t.into(),
             pool: pool.into(),
+            overflow: String::new(),
             off_agents: false,
             able_agents: able.clone().map(|a| a.0.into()).collect(),
         };
         let agent = |a: &(&str, &str, bool, bool)| {
             let state = if a.2 { "connected" } else { "disconnected" };
-            let mut made = agent(a.0, state, 0, 0, false);
+            let mut made = agent(a.0, state, 0, 0);
             made.pool = Some(a.1.to_owned()).filter(|p| p != "?");
             made
         };
@@ -1983,6 +1987,18 @@ mod tests {
         says(&away, Warning, "not connected: s", "start s");
         let unable = listed("spot", &[("s", "spot", true, false)]);
         says(&unable, Warning, "none can run them", "start one that can");
+        // One of the pool that it overflows into does as well, and is no pool of no type.
+        let over = |agents| {
+            let mut l = listed("spot", agents);
+            (l.orb_type_pools.iter_mut()).for_each(|t| t.overflow = "desk".into());
+            l
+        };
+        let l = over(&[("s", "spot", false, true), ("d", "desk", true, true)]);
+        assert!(l.placement_problems().is_empty());
+        let l = over(&[("s", "spot", true, false), ("d", "desk", false, true)]);
+        let what = "no agent of pool spot, or desk, which it overflows into, can take new orbs of \
+                    type t, u now: not connected: d";
+        assert_eq!(lacking(&l), [(Warning, what.into(), "start d".into())]);
         let nobody = "no agent is known to be in it";
         let start = "start one that can run them with ORBD_POOL=sopt, or correct `pool` of the orb \
                      types";
@@ -2060,10 +2076,9 @@ mod tests {
     #[test]
     fn problems_worst_first() {
         let agents = [
-            agent("a", "connected", 500 * G, 44 * G, false),
-            agent("b", "disconnected", 500 * G, 44 * G, false),
-            agent("c", "connected", 40 * G, 44 * G, false),
-            agent("laptop", "disconnected", 500 * G, 44 * G, true),
+            agent("a", "connected", 500 * G, 44 * G),
+            agent("b", "disconnected", 500 * G, 44 * G),
+            agent("c", "connected", 40 * G, 44 * G),
         ];
         let orbs = [
             // Restored by an agent restart lately, but Amp has not driven it for 2 days.
@@ -2114,7 +2129,6 @@ mod tests {
                 (Severity::Warning, "agent_memory_full", vec!["amp-recent"]),
                 (Severity::Warning, "orb_undriven", vec!["amp-orphan"]),
                 (Severity::Warning, "orb_failing", vec!["amp-nopause"]),
-                (Severity::Info, "agent_disconnected", vec![]),
                 (Severity::Info, "orb_failing", vec!["amp-fits"]),
                 (Severity::Info, "orbs_idle", vec!["amp-old", "amp-stale"]),
             ]

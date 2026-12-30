@@ -118,7 +118,6 @@ impl Admin for AdminService {
                     reserved: Some(used.held.into()),
                     orbs: used.orbs,
                     running_orbs: used.running,
-                    overflow: s.hello.as_ref().is_some_and(|h| h.overflow),
                     refused_epoch: s.refused.unwrap_or_default(),
                     heard: s.heard(),
                     missing_start: s.missing_start,

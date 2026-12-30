@@ -239,6 +239,7 @@ impl AgentSlot {
 struct OrbType {
     id: String,
     pool: PoolId,
+    overflow: Option<PoolId>,
     /// It, and what it spills to, on agents.
     places: Vec<SpecTemplate>,
     /// It also has a place off the agents, for which their pools do not matter.
@@ -249,14 +250,16 @@ impl OrbType {
     /// Those of `config`.
     fn all(config: &CoordinatorConfig) -> anyhow::Result<Vec<Self>> {
         let all = config.orb_types.iter().map(|t| {
-            let (places, others): (Vec<_>, Vec<_>) = t
-                .places(config.boat.as_ref())?
+            let all = config.places(t)?;
+            let (pool, overflow) = (all[0].pool.clone(), all[0].overflow.clone());
+            let (places, others): (Vec<_>, Vec<_>) = all
                 .into_iter()
                 .map(|o| o.spec)
                 .partition(|s| matches!(s.target, ExecutionTarget::Fleet { .. }));
             Ok(Self {
                 id: t.id.to_string(),
-                pool: t.pool.clone().unwrap_or_default(),
+                pool,
+                overflow,
                 places,
                 elsewhere: !others.is_empty(),
             })
@@ -279,6 +282,10 @@ impl OrbType {
         pb::OrbTypePool {
             orb_type: self.id.clone(),
             pool: self.pool.to_string(),
+            overflow: self
+                .overflow
+                .as_ref()
+                .map_or(String::new(), |p| p.to_string()),
             off_agents: self.elsewhere,
             able_agents: able.map(|(id, _)| id.to_string()).collect(),
         }
@@ -1047,7 +1054,6 @@ impl ComputeBackend for FleetBackend {
                     .project_snapshot
                     .as_ref()
                     .is_some_and(|k| slot.snapshots.contains(k.as_str())),
-                overflow: slot.hello.as_ref().is_some_and(|h| h.overflow),
                 pool: slot.pool(),
             });
         }

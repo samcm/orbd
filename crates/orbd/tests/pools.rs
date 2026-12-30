@@ -102,24 +102,99 @@ fn new_orbs_go_only_to_their_pool() {
     assert_eq!(places(&c), all);
 }
 
-/// Overflow agents are the last choice among those of the pool, and no choice for another.
-#[test]
-fn overflow_applies_within_a_pool() {
-    let mut c = cluster(&[("spot-1", "spot", 4)]);
-    let overflow = [("ORBD_OVERFLOW", "true")];
-    start(&mut c, "base-spare", "", 64, &overflow);
-    start(&mut c, "spot-spare", "spot", 4, &overflow);
-    c.wait_connected(3);
-    for orb in ["amp-1", "amp-2"] {
-        assert_ok(&c.dispatch("spawn", orb, &SPOT), orb);
+/// The same, but orbs of the default pool overflow into `spot`.
+fn overflowing(agents: &[(&str, &str, u64)], spot: &str) -> Cluster {
+    let mut c = Cluster::new(&[], 1);
+    c.patient();
+    c.serve_orb_types(spot);
+    c.overflow_into("spot");
+    c.start_coordinator("");
+    for (id, pool, vcpus) in agents {
+        start(&mut c, id, pool, *vcpus, &[]);
     }
-    assert_eq!(
-        places(&c),
-        [on("amp-1", "spot-1"), on("amp-2", "spot-spare")]
+    c.wait_connected(agents.len());
+    c
+}
+
+/// New orbs go to the other pool only when their own is full, and are told so; orbs of its own
+/// types never leave it.
+#[test]
+fn a_full_pool_overflows_into_another() {
+    let c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    let j = c.dispatch("spawn", "amp-2", &[]);
+    assert_ok(&j, "amp-2");
+    for why in [
+        "the orb goes to desk of pool spot, as no agent of its own pool takes it: ",
+        "no host in pool default has capacity",
+    ] {
+        assert!(j.stderr.contains(why), "{why}: {}", j.stderr);
+    }
+    let show = c.admin(&["orb", "show", "amp-2"]).stdout;
+    assert!(show.contains("desk (overflow)"), "{show}");
+    let list = c.admin(&["agent", "list"]).stdout;
+    let says = "desk\tconnected (pool spot, overflow of default)";
+    assert!(list.contains(says), "{list}");
+
+    // Room at home: the next one goes there, and amp-2 stays where it is.
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "wake");
+    assert_ok(&c.dispatch("spawn", "amp-4", &SPOT), "amp-4");
+    refused(&c, "amp-5", &SPOT, "no host in pool spot has capacity");
+    assert_eq!(places(&c), [on("amp-2", "desk"), on("amp-4", "desk")]);
+    let j = c.dispatch("spawn", "amp-3", &[]);
+    assert_ok(&j, "amp-3");
+    assert!(!j.stderr.contains("of pool spot"), "{}", j.stderr);
+    assert!(places(&c).contains(&on("amp-3", "base")));
+
+    // With the agent of its own closed the type still has one.
+    assert_ok(&c.admin(&["agent", "close", "base"]), "close");
+    assert_eq!(pool_problems(&c), []);
+    assert_ok(&c.dispatch("spawn", "amp-6", &[]), "amp-6");
+    assert!(places(&c).contains(&on("amp-6", "desk")));
+    refused(
+        &c,
+        "amp-7",
+        &[],
+        "; spill: fake-2vcpu-2gb@spot/fake: no host",
     );
-    refused(&c, "amp-3", &SPOT, "no host in pool spot has capacity");
-    assert_ok(&c.dispatch("spawn", "amp-4", &[]), "amp-4");
-    assert_eq!(places(&c)[2], on("amp-4", "base-spare"));
+}
+
+/// An orb goes nowhere it cannot run, and one that never started there is where it belongs.
+#[test]
+fn overflow_needs_an_agent_that_can_run_the_orb() {
+    let mut c = overflowing(&[("base", "", 2)], "    arch: arm64\n    pool: spot\n");
+    c.set_agent_yaml("mac", "runtime:\n  fake:\n    arch: arm64\n");
+    start(&mut c, "mac", "spot", 64, &[]);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    refused(&c, "amp-2", &[], "arm64 hosts cannot run amd64 orbs");
+    let once = [("FAILPOINTS", "agent::admit=1*return")];
+    start(&mut c, "desk", "spot", 8, &once);
+    c.wait_connected(3);
+    assert_ne!(c.dispatch("spawn", "amp-2", &[]).code, 0);
+    let id = c.orb_id("amp-2");
+    let shown = json(&c, &["orb", "show", "amp-2", "--json"]);
+    assert!(shown["placed_anew"].is_null(), "{shown}");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    assert_eq!(
+        (c.orb_id("amp-2"), &places(&c)[1]),
+        (id, &on("amp-2", "desk"))
+    );
+}
+
+/// Its setting is gone: an agent that still has it does not start as if it had none.
+#[test]
+fn an_agent_with_the_old_overflow_setting_does_not_start() {
+    let mut c = cluster(&[]);
+    c.start_agent_with_env("spare", &[("ORBD_OVERFLOW", "false")]);
+    c.wait_agent_crash("spare", Duration::from_secs(20));
+    let log = std::fs::read_to_string(c.root().join("agent-spare.log")).unwrap();
+    assert!(
+        log.contains("ORBD_OVERFLOW is no longer a setting"),
+        "{log}"
+    );
 }
 
 fn problem(severity: &str, what: &str) -> (String, String) {

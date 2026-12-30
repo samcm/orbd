@@ -59,10 +59,12 @@ on their host: they do not go to the [store](store.md) and cannot be moved.
 New orbs go to the host with the most room, but not to one that is much busier than another. The same
 goes for orbs that wake from the [store](store.md) on another host. `orbd status` shows how busy each is.
 
-- **Overflow:** a host with `-e ORBD_OVERFLOW=true` gets new orbs only when no other has room. Use it for
-  a laptop.
 - **Pool:** an orb type with `pool: spot` goes only to hosts with `-e ORBD_POOL=spot`. The name is yours
   to choose. Hosts and types without one are in the pool `default`.
+- **Overflow:** with `pools: { default: { overflow: desktop } }` in `orbd.yaml`, orbs of pool `default` go
+  to hosts of pool `desktop` when none of their own can take them. Those that wake from the store do too,
+  from their files if their programs cannot be restored there. After the next sleep they prefer their own
+  pool again, also at that price.
 
 First [set the pool on the agents](#change-an-agents-settings), then change `orb_types`. Orbs that exist
 stay where they are.

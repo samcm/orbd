@@ -95,8 +95,6 @@ pub struct PlacementCandidate {
     pub load: Option<crate::model::LoadReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
-    /// The location takes new orbs only when no other location of its pool fits them.
-    pub overflow: bool,
     /// The pool it is in; None if that is not known.
     pub pool: Option<PoolId>,
 }

@@ -151,8 +151,6 @@ pub struct AgentSection {
     pub metrics_listen: Option<SocketAddr>,
     /// Overrides the coordinator URL from enrollment (`ORBD_COORDINATOR_URL`).
     pub coordinator_url: Option<String>,
-    /// New orbs come here only when no other agent of its pool fits them (`ORBD_OVERFLOW`).
-    pub overflow: bool,
     /// Only new orbs whose type names this pool come here (`ORBD_POOL`).
     pub pool: crate::model::PoolId,
     /// Memory checkpoints of orbs asleep longer than this are dropped, so they cold-boot
@@ -635,7 +633,6 @@ impl AgentSection {
             egress: Egress::default(),
             metrics_listen: None,
             coordinator_url: None,
-            overflow: false,
             pool: crate::model::PoolId::default(),
             checkpoint_max_age: None,
             sleep_hold: Self::sleep_hold_minutes(None),

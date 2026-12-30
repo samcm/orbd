@@ -451,10 +451,6 @@ struct AgentArgs {
     /// Prometheus listener, e.g. `127.0.0.1:9465`.
     #[arg(long, env = "ORBD_METRICS_LISTEN")]
     metrics_listen: Option<std::net::SocketAddr>,
-    /// Take new orbs only when no other agent of its pool fits them, e.g. on a laptop or workstation
-    /// that is not always on (an orb stays on its agent until an operator moves it).
-    #[arg(long, env = "ORBD_OVERFLOW")]
-    overflow: bool,
     /// Take only new orbs whose orb type has this `pool` in the coordinator's
     /// configuration: any name of lowercase letters, digits, `-` and `.`. Orb types without
     /// one use the pool `default`.
@@ -836,6 +832,12 @@ fn main() -> anyhow::Result<()> {
                 Some(Err(e)) => anyhow::bail!(e),
                 None => {}
             }
+            anyhow::ensure!(
+                std::env::var_os("ORBD_OVERFLOW").is_none(),
+                "ORBD_OVERFLOW is no longer a setting: remove it. An agent takes the overflow of \
+                 another pool if the coordinator's configuration says so of its own (ORBD_POOL): \
+                 `pools: {{ default: {{ overflow: <its pool> }} }}`"
+            );
             let mut config = match &a.config {
                 Some(p) => orbd::config::agent::AgentConfig::load(p)?,
                 None => Default::default(),
@@ -853,7 +855,6 @@ fn main() -> anyhow::Result<()> {
             };
             s.metrics_listen = a.metrics_listen;
             s.coordinator_url = a.coordinator_url;
-            s.overflow = a.overflow;
             s.pool = a.pool;
             s.refuse_nested_kvm = !a.nested_kvm;
             s.allow_unfenced_egress = a.allow_unfenced_egress;

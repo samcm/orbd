@@ -88,47 +88,6 @@ fn agents_dial_any_coordinator_url() {
     );
 }
 
-/// An overflow agent (`ORBD_OVERFLOW`) gets a new orb only when no other agent fits it,
-/// even with more room than they have.
-#[test]
-fn overflow_agents_take_new_orbs_only_when_the_others_are_full() {
-    let mut c = Cluster::new(&["agent-a"], 2);
-    c.start_all();
-    c.start_agent_with_env(
-        "spare",
-        &[
-            ("ORBD_OVERFLOW", "true"),
-            ("ORBD_CAPACITY_VCPUS", "16"),
-            ("ORBD_CAPACITY_MEMORY_MIB", "16384"),
-        ],
-    );
-    c.wait_connected(2);
-    wait_until(Duration::from_secs(20), "spare reported its disk", || {
-        c.metrics()
-            .unwrap_or_default()
-            .contains("orbd_agent_disk_free_bytes{agent=\"spare\"}")
-    });
-    let list = c.admin(&["agent", "list"]);
-    assert!(
-        list.stdout.contains("spare\tconnected (overflow)"),
-        "{}",
-        list.stdout
-    );
-
-    for orb in ["amp-1", "amp-2"] {
-        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
-    }
-    assert_eq!(c.fake_orbs("agent-a").len(), 2, "agent-a fills first");
-    assert!(c.fake_orbs("spare").is_empty(), "spare stays empty");
-
-    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
-    assert_eq!(
-        c.fake_orbs("spare").len(),
-        1,
-        "agent-a is full: spare takes it"
-    );
-}
-
 /// Agents report their architecture and orbs only go to agents of theirs. An orb
 /// type with both puts a new orb on the arm64 agent once the amd64
 /// one is full, and the orb stays there; one for arm64 never uses an amd64 agent.
@@ -779,14 +738,16 @@ fn an_orb_two_hosts_refused_reaches_a_third() {
     assert_eq!(c.logs().matches(PLACED_ANEW).count(), 2);
 }
 
-/// A refusal never moves an orb onto an overflow agent: the always-on agent that
-/// refused it is the only one of its kind that fits, so the orb stays there.
+/// A refusal never moves an orb to the overflow pool: the agent that refused it is the only one of
+/// its own pool that fits, so the orb stays there.
 #[test]
-fn a_refusal_does_not_move_an_orb_onto_an_overflow_agent() {
+fn a_refusal_does_not_move_an_orb_to_the_overflow_pool() {
     let mut c = Cluster::new(&["agent-a"], 2);
+    c.overflow_into("spare");
+    c.pools.insert("spare".into(), "spare".into());
     c.start_coordinator("");
     picky(&mut c, "agent-a", 4);
-    c.start_agent_with_env("spare", &[("ORBD_OVERFLOW", "true")]);
+    c.start_agent("spare", "");
     c.wait_connected(2);
     assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
     let first = c.orb_id("amp-1");
@@ -794,7 +755,7 @@ fn a_refusal_does_not_move_an_orb_onto_an_overflow_agent() {
     assert_eq!(c.orb_id("amp-1"), first);
     assert!(
         c.fake_orbs("spare").is_empty(),
-        "nothing on the overflow agent"
+        "nothing in the overflow pool"
     );
 }
 

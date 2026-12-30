@@ -3543,6 +3543,87 @@ fn a_stored_orb_heeds_pools_and_closed_agents() {
     assert_eq!(on(&c), A);
 }
 
+/// A stored orb whose own pool is full wakes in the pool that this overflows into: with its
+/// programs if they can be restored there, else from its files. After its next sleep it wakes in
+/// its own again.
+#[test]
+fn a_stored_orb_overflows_into_another_pool_and_comes_back() {
+    for same_cpu in [true, false] {
+        let store = Store::new("");
+        let mut c = Cluster::new(&[A, B], 2);
+        c.overflow_into("spot");
+        c.pools.insert(B.into(), "spot".into());
+        if !same_cpu {
+            c.set_agent_yaml(B, OTHER_CPU);
+        }
+        let c = asleep_in(c, &store, &[A, B], 2, "");
+        stored_on(&c, A);
+        let restores = "the orb woke from memory, with its programs";
+        let wake = |at: &str, with_programs: bool| {
+            let j = c.dispatch("spawn", "amp-1", &[]);
+            assert_ok(&j, at);
+            let i = info_of(&c, "amp-1");
+            assert_eq!(
+                (&i["agent_id"], &i["overflow_agent"]),
+                (&at.into(), &(at == B).into())
+            );
+            assert_eq!(said(&j).contains(restores), with_programs, "{}", said(&j));
+            assert_eq!(said(&j).contains("boots from its disk"), !with_programs);
+            said(&j)
+        };
+        let sleep = || {
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            wait_until(LONG, "stored", || info_of(&c, "amp-1")["stored"] == true);
+        };
+        if !same_cpu {
+            // Better a closed agent that has it than to lose its programs.
+            assert_ok(&c.admin(&["agent", "close", A]), "close");
+            wake(A, true);
+            sleep();
+            assert_ok(&c.admin(&["agent", "open", A]), "open");
+        }
+        assert_ok(&c.admin(&["agent", "close", B]), "close");
+        for orb in ["amp-2", "amp-3"] {
+            assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        }
+        assert_ne!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+        assert_ok(&c.admin(&["agent", "open", B]), "open");
+        assert_eq!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+        let why = wake(B, same_cpu);
+        assert!(
+            why.contains("the orb goes to agent-b of pool spot, as no agent of"),
+            "{why}"
+        );
+        sleep();
+        // Its own pool is still full: where it slept, and nothing is fetched.
+        wake(B, true);
+        sleep();
+        assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
+        wake(A, same_cpu);
+    }
+}
+
+/// An agent without the store takes new orbs that overflow, and none from the store.
+#[test]
+fn an_overflow_pool_without_the_store_takes_only_new_orbs() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 1);
+    c.overflow_into("spot");
+    c.pools.insert(B.into(), "spot".into());
+    let mut c = asleep_in(c, &store, &[A], 2, "");
+    stored_on(&c, A);
+    c.start_agent_with(
+        B,
+        "",
+        &[("ORBD_STORE", "off"), ("ORBD_CAPACITY_VCPUS", "8")],
+    );
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    assert_ne!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    assert_eq!(info_of(&c, "amp-3")["agent_id"], B);
+}
+
 /// The store's data is all there, only not for an agent that cannot get at it. Two wakes went there;
 /// one on another agent is none of their business, and then that one takes them, too.
 #[test]

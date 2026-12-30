@@ -34,6 +34,10 @@ orb_types:
 #      ports: ["tcp:443"]
 #      allow: ["tcp:140.82.112.0/20:22"]
 
+# Pools whose orbs go to the hosts of another pool when none of their own can take them. One that
+# no orb type is in must be named too: `{ default: { overflow: laptop }, laptop: {} }`.
+#pools: {}
+
 # Orbs that slept this long are deleted, with all work that was not pushed. 0: never.
 #idle_orb_ttl_days: 30
 # Disk that a host keeps free for each running orb to grow.
