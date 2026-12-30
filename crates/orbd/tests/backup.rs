@@ -2962,17 +2962,22 @@ fn a_host_that_restarts_is_waited_for() {
     assert_eq!(info(&c)["agent_id"], A);
 }
 
-/// An agent takes a wake, runs the orb, and is cut off. The job's deadline passes, and an operator
-/// removes the agent: what the orb did there is given up only on the operator's word.
+/// A wake that would not be through before its job ends is not begun. An agent takes the next one,
+/// runs the orb, and is cut off. The job's deadline passes, and an operator removes the agent: what
+/// the orb did there is given up only on the operator's word.
 #[test]
 fn a_wake_that_was_taken_is_not_undone() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 2);
     stored_on(&c, A);
+    // It has 3 s, and needs 4.
+    let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "11000")]);
+    refused(&j, "the orb is on agent-a now, but this job has only");
+    assert!(!c.fake_orb(A, "amp-1").running);
     c.kill_agent(A);
     c.start_agent(A, "agent::spawn::after_start=return");
     c.wait_connected(2);
-    let job = c.dispatch_bg("spawn", "amp-1", &SOON);
+    let job = c.dispatch_bg("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "16000")]);
     c.wait_agent_crash(A, LONG);
     assert!(c.fake_orb(A, "amp-1").running, "it ran there");
     assert_ne!(job.join().unwrap().code, 0);

@@ -34,6 +34,9 @@ const CANCEL_EVERY: Duration = Duration::from_secs(5);
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 const RETIRED_EVERY: Duration = Duration::from_secs(10);
 const RECLAIM_EVERY: Duration = Duration::from_secs(60);
+/// What must be left of a job to wake an orb: with less, as after a long fetch, it would be cut off
+/// halfway.
+const WAKE: Duration = Duration::from_secs(20);
 pub(super) const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated dispatch request (see `service`).
@@ -1197,6 +1200,20 @@ impl Core {
         }
         if let Some(w) = &mut self.waker {
             w.forget(head.invocation_id);
+        }
+        let left = head.work_deadline_ms.saturating_sub(unix_ms_now());
+        if spawn
+            && let Some(o) = orb.as_ref().filter(|o| super::pull::asleep(o))
+            && u128::from(left) < crate::wait(WAKE).as_millis()
+        {
+            let at = super::hosts::name(plan.to.as_ref().unwrap_or(&o.location));
+            let m = format!(
+                "the orb is on {at} now, but this job has only {} s left, too few to wake it. It \
+                 stays asleep: send the message again",
+                left / 1000
+            );
+            let r = refuse(FailureCode::DeadlineExceeded, m);
+            return self.finish_refused(head, orb.as_ref(), r).await;
         }
         let op = plan.operation_id;
         let p = plan;
