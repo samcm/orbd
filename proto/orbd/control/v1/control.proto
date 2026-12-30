@@ -515,15 +515,15 @@ message MemoryTask {
   bytes key = 2;
 }
 
-// Where in the store an orb's backups are, the key they are encrypted with, and how this one
-// transfer goes there.
+// Where in the store an orb's backups are, the key they are encrypted with, and whom to trust as
+// the store.
 message StoreAccess {
   string scope = 1;
   bytes key = 2;
   // PEM: the authorities whose certificates count for the store; empty: the host's own.
   string ca = 3;
-  // The most it sends or receives; 0: no limit.
-  uint64 bytes_per_sec = 4;
+  reserved 4;
+  reserved "bytes_per_sec";
 }
 
 message EnrollRequest {

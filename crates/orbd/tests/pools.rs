@@ -132,9 +132,6 @@ fn a_full_pool_overflows_into_another() {
     }
     let show = c.admin(&["orb", "show", "amp-2"]).stdout;
     assert!(show.contains("desk (overflow)"), "{show}");
-    let list = c.admin(&["agent", "list"]).stdout;
-    let says = "desk\tconnected (pool spot, overflow of default)";
-    assert!(list.contains(says), "{list}");
 
     // Room at home: the next one goes there, and amp-2 stays where it is.
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
@@ -159,6 +156,21 @@ fn a_full_pool_overflows_into_another() {
         &[],
         "; spill: fake-2vcpu-2gb@spot/fake: no host",
     );
+}
+
+/// The coordinator restarts, and the overflow pool is back first: new orbs wait for their own.
+#[test]
+fn new_orbs_do_not_overflow_while_agents_reconnect() {
+    let mut c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
+    c.kill_agent("base");
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_secs(1));
+    c.start_agent("base", "");
+    assert_ok(&job.join().unwrap(), "amp-1");
+    assert_eq!(places(&c), [on("amp-1", "base")]);
 }
 
 /// An orb goes nowhere it cannot run, and one that never started there is where it belongs.

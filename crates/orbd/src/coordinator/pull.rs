@@ -27,10 +27,15 @@ use std::time::{Duration, Instant};
 /// How long this process waits for the store to open, and for agents to connect, after its
 /// start.
 const SETTLE: Duration = Duration::from_secs(60);
+/// How long new orbs do not overflow after that, as agents may still connect.
+const RECONNECT: Duration = Duration::from_secs(10);
 /// How long a host that could restore an orb's memory may be away before the orb goes without.
 const RESTART: Duration = Duration::from_secs(150);
-/// How long one that fetches an orb may be away before another does.
+/// How long one that fetches an orb may be away before another does, if one can.
 const GONE: Duration = Duration::from_secs(30);
+/// And how long if none can: so long it goes on by itself when it is back
+/// (`agent::objects::PATIENCE`).
+const LOST: Duration = Duration::from_secs(15 * 60);
 /// How long a host that could not fetch an orb is not asked again.
 const AVOID: Duration = Duration::from_secs(600);
 /// How many orbs an agent fetches at a time: with more, all would be too late for the jobs that
@@ -69,6 +74,8 @@ struct Failed {
     why: String,
     version: OrbVersion,
     memory: bool,
+    /// Only because it went away or stopped: back, it may try again.
+    away: bool,
 }
 
 impl Pulls {
@@ -154,6 +161,8 @@ pub(super) struct Hosts {
     /// Why those that are closed can't.
     closed: Vec<String>,
     pub(super) able: Able,
+    /// Whether one that is away or stops now, and will soon be back, can restore its memory.
+    soon: bool,
     /// Why the last one that tried could not fetch it.
     failed: Option<String>,
 }
@@ -163,7 +172,7 @@ pub(super) struct Hosts {
 pub(super) enum Able {
     /// On these.
     Here(Vec<Location>),
-    /// On one that went away a moment ago, or may still come.
+    /// On one that went away a moment ago, is about to, or may still come.
     Soon,
     /// Only on one that has it and is closed: why.
     Closed(String),
@@ -185,7 +194,13 @@ type Tried = std::result::Result<Step, Refusal>;
 impl Core {
     /// `head`, a start, was refused for `r`. If its orb is in the store, a host is to fetch it;
     /// gives `r` back, with why not, if none can.
-    pub(super) async fn pull(&mut self, head: &Req, orb: &OrbRecord, r: Refusal) -> Result<Tried> {
+    pub(super) async fn pull(
+        &mut self,
+        head: &Req,
+        orb: &OrbRecord,
+        r: Refusal,
+        report: &mut PlacementReport,
+    ) -> Result<Tried> {
         let lasting = matches!(
             r.code,
             FailureCode::BackendUnavailable
@@ -221,7 +236,7 @@ impl Core {
             at: to,
             memory,
             overflowed,
-        } = match self.place_stored(orb, &s, settling).await? {
+        } = match self.place_stored(orb, &s, settling, report).await? {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(Ok(Step::Waiting)),
             Err(no) => return Ok(Err(also(r, &no.message))),
@@ -282,7 +297,8 @@ impl Core {
             Ok(s) => s,
             Err(e) => return Ok(Err(also(r, &format!("{e:#}")))),
         };
-        let no = match self.place_stored(&orb, &s, self.settling()).await? {
+        let placed = self.place_stored(&orb, &s, self.settling(), &mut report);
+        let no = match placed.await? {
             Ok(Some(_)) => return Ok(Ok(())),
             Ok(None) => {
                 return wait("an agent that can restore its memory is away: it is waited for");
@@ -520,6 +536,7 @@ impl Core {
         }
         t.told = Some(Instant::now());
         let far = match (queued, t.still) {
+            _ if t.away.is_some() => "it is not connected".to_owned(),
             (Some(n), _) => format!("waits for {n} others"),
             (None, Some(since)) => {
                 let secs = since.elapsed().as_secs();
@@ -562,7 +579,8 @@ impl Core {
         };
         let (mut there, mut closed, mut here) = (Vec::new(), Vec::new(), Vec::new());
         for (at, h) in &all {
-            if !h.connected || h.removed || !fits(h) || failed.iter().any(|f| f.at == *at) {
+            let failed = failed.iter().any(|f| f.at == *at && !f.away);
+            if !h.connected || h.draining || h.removed || !fits(h) || failed {
                 continue;
             }
             if let Some(c) = self.closed(at) {
@@ -580,18 +598,18 @@ impl Core {
                     && self.closed(at).is_none()
                     && fits(h)
                     && restores(h)
-                    && h.away.is_some_and(|a| a < crate::wait(RESTART))
+                    && (h.draining || h.away.is_some_and(|a| a < crate::wait(RESTART)))
             })
         };
-        let unknown = || {
-            let mut all = all.iter();
-            all.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
-        };
+        let soon = s.memory.is_some()
+            && (back_soon()
+                || (settling
+                    && self.may_come(orb.location.backend_id(), &orb.spec.template.target)));
         let able = if s.memory.is_none() {
             Able::Nowhere
         } else if !here.is_empty() {
             Able::Here(here)
-        } else if back_soon() || (settling && unknown()) {
+        } else if soon {
             Able::Soon
         } else {
             // A closed one that has it is better than none that keeps its programs.
@@ -612,10 +630,24 @@ impl Core {
             there,
             closed,
             able,
+            soon,
             failed: failed
                 .last()
                 .map(|f| format!("{} could not fetch it: {}", name(&f.at), f.why)),
         })
+    }
+
+    /// Whether there are hosts that have not been heard of since this process started.
+    fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
+        let hosts = self.backends.get(backend).map(|b| b.orb_hosts(target));
+        let mut hosts = hosts.unwrap_or_default().into_iter();
+        hosts.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
+    }
+
+    /// Whether to wait, right after the start, for hosts of a new orb's own pool: some may not
+    /// have connected yet.
+    pub(super) fn own_pool_may_come(&self, o: &Offering) -> bool {
+        self.pulls.started.elapsed() < crate::wait(RECONNECT) && self.may_come(&o.backend_id, &o.spec.target)
     }
 
     /// Whether this process has only just started, and may not know much yet.
@@ -624,12 +656,14 @@ impl Core {
     }
 
     /// Where the orb is to go: to a host of its own pool or, if none takes it, of the one that
-    /// this overflows into. None: to be asked again in a moment.
+    /// this overflows into. There it loses its programs only if none that keeps them is there or
+    /// soon back. None: to be asked again in a moment.
     async fn place_stored(
         &mut self,
         orb: &OrbRecord,
         s: &Stored,
         settling: bool,
+        report: &mut PlacementReport,
     ) -> Result<std::result::Result<Option<Place>, Refusal>> {
         self.pulls.failed.retain(|_, f| {
             f.retain(|f| f.when.elapsed() < AVOID);
@@ -658,20 +692,31 @@ impl Core {
             ok => return Ok(ok),
         };
         let there = self.place_in(orb, s, settling, Some(over.clone())).await?;
-        let mut p = match there {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(Ok(None)),
-            Err(r) => return Ok(Err(also(no, &r.message))),
+        let loses = match &there {
+            Ok(Some(p)) => !p.memory,
+            Ok(None) => return Ok(there),
+            Err(_) => true,
         };
-        if programs && !p.memory {
-            // One of its own pool that has it, and takes it only now, keeps them.
-            let mut report = PlacementReport::default();
-            report.last_resort = true;
-            let at_a_copy = self.room_at_a_copy(orb, &v, true, &mut report).await?;
+        if programs && loses {
+            let own = self.hosts_for(orb, s, settling, pool.as_ref());
+            if own.await?.soon {
+                return Ok(Ok(None));
+            }
+            // A closed one of its own pool that has it, or one that fetched it for this.
+            let mut copy = PlacementReport::default();
+            copy.last_resort = true;
+            copy.overflows = !needs_memory;
+            let at_a_copy = self.room_at_a_copy(orb, &v, true, &mut copy).await?;
             if needs_memory || at_a_copy.is_ok() {
+                report.overflows = copy.overflows;
                 return Ok(Err(no));
             }
         }
+        let mut p = match there {
+            Ok(Some(p)) => p,
+            Err(r) => return Ok(Err(also(no, &r.message))),
+            none => return Ok(none),
+        };
         p.overflowed = Some(overflows(&p.at, &over, &no));
         Ok(Ok(Some(p)))
     }
@@ -694,6 +739,7 @@ impl Core {
             closed,
             able,
             failed,
+            ..
         } = self.hosts_for(orb, s, settling, pool.as_ref()).await?;
         let able = match able {
             Able::Here(able) => able,
@@ -925,17 +971,6 @@ impl Core {
         if let Some(s) = &self.backups {
             s.fetched(t.id);
         }
-        if let Some(why) = why {
-            tracing::warn!(%orb, at = %name(&t.at), %why, "an agent could not fetch an orb from the store");
-            let f = self.pulls.failed.entry(orb).or_default();
-            f.push(Failed {
-                at: t.at,
-                when: Instant::now(),
-                why,
-                version: t.version,
-                memory: t.memory,
-            });
-        }
         let o = self
             .db
             .call(move |c| {
@@ -944,10 +979,38 @@ impl Core {
             })
             .await?;
         crate::crash_point!("coordinator::pull::ended");
-        if let Some(o) = o {
-            self.evaluate_orb(&o).await;
+        let Some(o) = o else {
+            return Ok(());
+        };
+        if let Some(why) = why {
+            tracing::warn!(%orb, at = %name(&t.at), %why, "an agent could not fetch an orb from the store");
+            let host = self.orb_host(&t.at, &o);
+            self.pulls.failed.entry(orb).or_default().push(Failed {
+                at: t.at,
+                when: Instant::now(),
+                why,
+                version: t.version,
+                memory: t.memory,
+                away: !host.connected || host.draining,
+            });
         }
+        self.evaluate_orb(&o).await;
         Ok(())
+    }
+
+    /// Whether another host would fetch `orb` now, without the programs that the one that is on
+    /// it would keep only if that one is `long` away.
+    async fn another_would(&mut self, orb: &OrbRecord, long: bool) -> Result<bool> {
+        let (Some(v), Some(store)) = (orb.location.stored(), self.backups.clone()) else {
+            return Ok(false);
+        };
+        let keeps = self.pulls.trips.get(&orb.id).is_some_and(|t| t.memory);
+        let Ok(s) = store.stored(orb.id, v).await else {
+            return Ok(false);
+        };
+        let mut report = PlacementReport::default();
+        let placed = self.place_stored(orb, &s, false, &mut report).await?;
+        Ok(matches!(placed, Ok(Some(p)) if p.memory || !keeps || long))
     }
 
     pub(super) async fn recover_trips(&mut self) -> Result<()> {
@@ -1024,7 +1087,13 @@ impl Core {
             } else if !host.connected {
                 (t.ordered, t.shown) = (None, None);
                 let since = t.away.get_or_insert_with(Instant::now).elapsed();
-                if since > crate::wait(GONE) && !settling {
+                let long = since > crate::wait(RESTART);
+                if since > crate::wait(GONE)
+                    && !settling
+                    && (sent
+                        || since > crate::wait(LOST)
+                        || self.another_would(&orb, long).await?)
+                {
                     self.end_trip(id, Some("it went away".into())).await?;
                 }
             } else {

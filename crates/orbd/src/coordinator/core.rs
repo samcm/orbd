@@ -1133,7 +1133,7 @@ impl Core {
         };
         let planned = match (planned, &orb) {
             (Err(r), Some(o)) if replaced.is_none() && head.action.starts() => {
-                match self.pull(head, o, r).await? {
+                match self.pull(head, o, r, &mut report).await? {
                     Ok(step) => return Ok(step),
                     Err(r) if o.location.stored().is_some() => {
                         report.last_resort = true;
@@ -1148,6 +1148,11 @@ impl Core {
         };
         if replaced.is_some() {
             orb = None;
+        }
+        if report.overflowed.is_some()
+            && offering.as_ref().is_some_and(|o| self.own_pool_may_come(o))
+        {
+            return Ok(Step::Waiting);
         }
         // Nobody asks for this one again, and its host may not have come back to this process yet.
         if matches!(head.action, ReqAction::Resume)
@@ -1869,6 +1874,7 @@ impl Core {
                     snapshot: snapshot_placement,
                     wake_in_vain: false,
                     last_resort: false,
+                    overflows: false,
                     loses: None,
                     overflowed,
                 };
@@ -3793,6 +3799,8 @@ pub(super) struct PlacementReport {
     wake_in_vain: bool,
     /// No host can take the orb that should: one that has it and should not may.
     pub(super) last_resort: bool,
+    /// Nor may one of its own pool: one that fetched it to start it without its programs may.
+    pub(super) overflows: bool,
     /// What to say of an orb that starts without the programs it slept with.
     pub(super) loses: Option<&'static str>,
     /// What to say of a new orb that went to the pool that its own overflows into.

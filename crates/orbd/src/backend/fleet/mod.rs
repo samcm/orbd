@@ -1246,6 +1246,7 @@ impl ComputeBackend for FleetBackend {
         Some(super::OrbHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
+            draining: slot.session.as_ref().is_some_and(|s| s.draining),
             away: match (&slot.session, &slot.heartbeat) {
                 (None, Some((_, at))) => Some(at.elapsed()),
                 _ => None,

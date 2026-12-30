@@ -119,19 +119,10 @@ impl Beat {
     }
 }
 
-/// Its own limit, and one that it may share with others.
-type Paces = Arc<[Option<Arc<Pace>>; 2]>;
-
-/// How long to wait before `bytes` more may go by each of `paces`.
-fn wait(paces: &Paces, bytes: usize) -> Duration {
-    let waits = paces.iter().flatten().map(|p| p.wait(bytes));
-    waits.max().unwrap_or_default()
-}
-
-/// A body of known length that goes out as `paces` allow.
+/// A body of known length that goes out as `pace` allows.
 struct Paced {
     data: Bytes,
-    paces: Paces,
+    pace: Arc<Pace>,
     wait: Option<Pin<Box<tokio::time::Sleep>>>,
     beat: Beat,
     sent: Arc<AtomicU64>,
@@ -148,7 +139,7 @@ impl http_body::Body for Paced {
         }
         let n = self.data.len().min(PIECE);
         if self.wait.is_none() {
-            let wait = wait(&self.paces, n);
+            let wait = self.pace.wait(n);
             self.wait = Some(Box::pin(tokio::time::sleep(wait)));
         }
         std::task::ready!(self.wait.as_mut().expect("just set").as_mut().poll(cx));
@@ -167,7 +158,7 @@ pub struct Remote<S> {
     pub signer: S,
     http: reqwest::Client,
     /// Shared by everything sent and received.
-    paces: Paces,
+    pace: Arc<Pace>,
     /// How long tries go on after the last success.
     pub patience: Duration,
     stall: Duration,
@@ -176,24 +167,17 @@ pub struct Remote<S> {
 }
 
 impl<S: Signer> Remote<S> {
-    /// `bytes_per_sec`: the most it sends and receives, 0: no limit. `ca`: see [`client`].
-    pub fn new(signer: S, bytes_per_sec: u64, patience: Duration, ca: &str) -> Result<Self> {
+    /// `pace`: what it keeps to, with everyone else who has the same. `ca`: see [`client`].
+    pub fn new(signer: S, pace: Arc<Pace>, patience: Duration, ca: &str) -> Result<Self> {
         Ok(Self {
             signer,
             http: client(ca)?,
-            paces: Arc::new([Some(Arc::new(Pace::new(bytes_per_sec))), None]),
+            pace,
             patience,
             stall: STALL,
             last_success: Mutex::new(Instant::now()),
             sent: Arc::default(),
         })
-    }
-
-    /// Keeps to `pace` as well, together with everyone else who does.
-    pub fn sharing(mut self, pace: &Arc<Pace>) -> Self {
-        let own = self.paces[0].clone();
-        self.paces = Arc::new([own, Some(pace.clone())]);
-        self
     }
 
     /// Sends one request, once. Ok only if the store did it.
@@ -217,7 +201,7 @@ impl<S: Signer> Remote<S> {
             r = r.header("content-length", data.len());
             r = r.body(reqwest::Body::wrap(Paced {
                 data,
-                paces: self.paces.clone(),
+                pace: self.pace.clone(),
                 wait: None,
                 beat: beat.clone(),
                 sent: self.sent.clone(),
@@ -232,7 +216,7 @@ impl<S: Signer> Remote<S> {
             let most = if ok { most } else { 8 << 10 };
             let mut got = BytesMut::new();
             while let Some(b) = a.chunk().await.map_err(bare)? {
-                tokio::time::sleep(wait(&self.paces, b.len())).await;
+                tokio::time::sleep(self.pace.wait(b.len())).await;
                 beat.beat();
                 if got.len() as u64 + b.len() as u64 > most {
                     ensure!(!ok, "more than was asked for");

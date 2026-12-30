@@ -8,7 +8,7 @@ use crate::coordinator::epoch;
 use crate::model::{PoolId, unix_ms_now};
 use orbd_proto::control::v1 as pb;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,8 +23,6 @@ pub struct AgentJson {
     pub state: String,
     /// Null until it has connected since the coordinator started.
     pub pool: Option<String>,
-    /// The pools that overflow into that.
-    pub overflow_of: Vec<String>,
     pub orbs: u32,
     pub running_orbs: u32,
     pub vcpus: u32,
@@ -70,11 +68,7 @@ pub struct FilesJson {
 }
 
 impl AgentJson {
-    fn from_pb(a: &pb::AgentInfo, types: &[pb::OrbTypePool]) -> Self {
-        let from = types
-            .iter()
-            .filter(|t| t.overflow == a.pool && !a.pool.is_empty());
-        let overflow_of: BTreeSet<_> = from.map(|t| t.pool.clone()).collect();
+    fn from_pb(a: &pb::AgentInfo) -> Self {
         let cap = a.capacity.unwrap_or_default();
         let held = a.reserved.unwrap_or_default();
         let disk = |v: u64| a.disk_reported.then_some(v);
@@ -97,7 +91,6 @@ impl AgentJson {
             }
             .into(),
             pool: Some(a.pool.clone()).filter(|p| !p.is_empty()),
-            overflow_of: overflow_of.into_iter().collect(),
             orbs: a.orbs,
             running_orbs: a.running_orbs,
             vcpus: cap.vcpus,
@@ -169,8 +162,7 @@ impl Listed {
             return String::new();
         }
         match &a.pool {
-            Some(p) if a.overflow_of.is_empty() => format!(" (pool {p})"),
-            Some(p) => format!(" (pool {p}, overflow of {})", a.overflow_of.join(", ")),
+            Some(p) => format!(" (pool {p})"),
             None => " (pool not known until it connects)".into(),
         }
     }
@@ -429,9 +421,7 @@ async fn list_agents(socket: &Path) -> Result<Listed, CliError> {
         .map_err(|s| CliError::from_status(&s, Some("listing agents")))?
         .into_inner();
     Ok(Listed {
-        agents: (r.agents.iter())
-            .map(|a| AgentJson::from_pb(a, &r.orb_type_pools))
-            .collect(),
+        agents: r.agents.iter().map(AgentJson::from_pb).collect(),
         restored: Some(r.restored_unix_ms).filter(|ms| *ms > 0),
         orb_type_pools: r.orb_type_pools,
         wakes_agents: r.wakes_agents,
@@ -1837,7 +1827,6 @@ mod tests {
             agent_id: id.into(),
             state: state.into(),
             pool: None,
-            overflow_of: vec![],
             orbs: 2,
             running_orbs: 1,
             vcpus: 32,

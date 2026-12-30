@@ -151,8 +151,8 @@ pub(super) async fn upload(
     rec: &dyn Recorder,
 ) -> Result<PutReport> {
     let signs = Signs::new(sh, id).await?;
-    let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
-    let store = store.sharing(&sh.store_pace.upload);
+    let pace = sh.store_pace.upload.clone();
+    let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
     let options = PutOptions {
         read: Arc::new(Pace::new(READ)),
         on_thread: crate::runtime::vm::idle_thread,
@@ -180,8 +180,8 @@ impl Version {
         token: &CancellationToken,
     ) -> Result<Self> {
         let signs = Signs::new(sh, id).await?;
-        let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
-        let store = store.sharing(&sh.store_pace.download);
+        let pace = sh.store_pace.download.clone();
+        let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
         let (access, scope) = (access.clone(), &access.scope);
         let keys = ScopeKeys::new(scope, &access.key);
         let manifest = tokio::select! {

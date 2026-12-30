@@ -240,7 +240,7 @@ orb_types:
     pub fn overflow_into(&self, to: &str) {
         let path = self.root().join("coordinator.yaml");
         let yaml = std::fs::read_to_string(&path).unwrap();
-        let pools = format!("pools: {{ default: {{ overflow: {to} }}, {to}: {{}} }}\n");
+        let pools = format!("pools: {{ default: {{ overflow: {to} }} }}\n");
         write(&path, pools + &yaml);
     }
 

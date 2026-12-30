@@ -227,8 +227,8 @@ impl Core {
     /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
     /// the store, is asked only if no other host can take the orb. One that cannot restore its
     /// memory does not count while any other host can ([`Able`]), with a copy or without. In the
-    /// pool that the orb's overflows into, only one that fetched it for this does
-    /// (`Core::place_stored`).
+    /// pool that the orb's overflows into, only one that fetched it for this does, and without
+    /// the memory only if `report.overflows` (`Core::place_stored`).
     pub(super) async fn room_at_a_copy(
         &self,
         orb: &OrbRecord,
@@ -291,15 +291,16 @@ impl Core {
                     .as_ref()
                     .is_some_and(|h| Some(&h.memory) != needs)
             });
+            let sent = sent && report.overflows;
             let told = errand.is_some() || sent || named.is_some_and(|(_, loses)| *loses);
             if loses.is_some() && keeps && !told {
                 no = away(format!("{its} has the orb, but cannot restore its memory"));
                 continue;
             }
-            let last = (named.is_none(), overflowed);
+            let last = (named.is_none(), loses.is_some(), overflowed);
             hosts.push((last, at, loses.map(pull::boots_from_disk)));
         }
-        // The one first that an operator named, and those of its own pool.
+        // The one first that an operator named, and those that keep its programs.
         hosts.sort_by_key(|(last, ..)| *last);
         for (_, at, loses) in hosts {
             match self.room_at(orb, &at, starts).await? {

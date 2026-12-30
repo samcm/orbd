@@ -244,7 +244,8 @@ enum OrbCommand {
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
-        /// Also move it to an agent of another pool, which the orb then belongs to.
+        /// Also move it to an agent of another pool. The orb then belongs to that one, unless its
+        /// own overflows into it.
         #[arg(long)]
         change_pool: bool,
         /// Give the orb's unfinished move up: it stays where it is, and is woken if it ran.

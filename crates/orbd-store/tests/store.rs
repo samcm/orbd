@@ -48,8 +48,11 @@ struct Env {
     task: AtomicU8,
 }
 fn remote(s3: &S3) -> Remote<Bucket> {
+    paced(s3, Default::default())
+}
+fn paced(s3: &S3, pace: Arc<Pace>) -> Remote<Bucket> {
     let b = Bucket::new(&s3.url, "b", "r", "key", "secret".to_owned().into()).unwrap();
-    Remote::new(b, 0, Duration::from_secs(5), "").unwrap()
+    Remote::new(b, pace, Duration::from_secs(5), "").unwrap()
 }
 fn keys() -> ScopeKeys {
     ScopeKeys::new(SCOPE, &[7; 32])
@@ -369,12 +372,12 @@ async fn long_listings_are_read_to_the_end() {
     assert!(e.remote.list("none/").await.unwrap().is_empty());
 }
 
-/// Transfers that share a limit keep to it together, whatever each may do alone.
+/// Transfers that share a limit keep to it together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_limit() {
     let s3 = S3::start().await;
     let pace = Arc::new(Pace::new(4 << 20));
-    let [a, b] = [(); 2].map(|()| remote(&s3).sharing(&pace));
+    let [a, b] = [(); 2].map(|()| paced(&s3, pace.clone()));
     a.check().await.unwrap();
     b.check().await.unwrap();
     let data = Bytes::from(noise(2 << 20));
@@ -400,7 +403,7 @@ async fn a_real_store() {
     };
     let v: Vec<_> = at.split(',').collect();
     let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
-    let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
+    let remote = Remote::new(b, Default::default(), Duration::from_secs(20), "").unwrap();
     println!("bound by {:?}", remote.check().await.unwrap());
     let e = Env {
         remote: Arc::new(remote),
@@ -440,7 +443,7 @@ async fn how_fast() {
     if let Ok(at) = std::env::var("ORBD_TEST_S3") {
         let v: Vec<_> = at.split(',').collect();
         let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
-        let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
+        let remote = Remote::new(b, Default::default(), Duration::from_secs(20), "").unwrap();
         remote.check().await.unwrap();
         e.remote = Arc::new(remote);
         e.task = rand::rng().random::<u8>().into();

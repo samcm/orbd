@@ -113,7 +113,7 @@ pub struct CoordinatorConfig {
 pub struct PoolConfig {
     /// Orbs of the orb types of this pool, new ones and those that wake from the store, go to
     /// the agents of that one when none of this pool can take them.
-    pub overflow: Option<PoolId>,
+    pub overflow: PoolId,
 }
 
 /// `backup:`: where orbs at rest are backed up to (see `backend::fleet::backup`).
@@ -136,11 +136,6 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit.
-    #[serde(default)]
-    pub upload_mbit: u64,
-    #[serde(default)]
-    pub download_mbit: u64,
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
@@ -493,36 +488,20 @@ impl CoordinatorConfig {
     /// it. The first has the type's id, and the others spill from it: `<id>@arm64`,
     /// `<id>@desktop/arm64`, `<id>@boat`.
     pub fn places(&self, t: &OrbTypeConfig) -> Result<Vec<Offering>, ConfigError> {
-        let overflow = self.pools.get(&t.pool()).and_then(|p| p.overflow.as_ref());
+        let overflow = self.pools.get(&t.pool()).map(|p| &p.overflow);
         t.places(overflow, self.boat.as_ref())
     }
 
     fn check_pools(&self) -> Result<(), ConfigError> {
-        for (name, p) in &self.pools {
+        for (name, PoolConfig { overflow: to }) in &self.pools {
             check_pool(name, "pools")?;
-            let Some(to) = &p.overflow else {
-                continue;
-            };
-            let bad = |why: String| {
-                let m = format!("pools: {name} cannot overflow into {to}: {why}");
-                Err(ConfigError::Invalid(m))
-            };
             check_pool(to, &format!("pools: overflow of {name}"))?;
-            let typed = |p: &PoolId| self.orb_types.iter().any(|t| t.pool() == *p);
-            if to == name {
-                return bad("it is the same pool".into());
-            }
-            if self.pools.get(to).is_some_and(|p| p.overflow.is_some()) {
-                return bad(format!("{to} overflows too, and orbs go one step only"));
-            }
-            if !typed(name) {
-                return bad(format!("no orb type is in pool {name}"));
-            }
-            if !typed(to) && !self.pools.contains_key(to) {
-                return bad(format!(
-                    "no orb type is in pool {to}. If that is no mistake, as its agents only take \
-                     what overflows, add `{to}: {{}}` to pools"
-                ));
+            // Itself included.
+            if self.pools.contains_key(to) {
+                return Err(ConfigError::Invalid(format!(
+                    "pools: {name} cannot overflow into {to}, which overflows too: orbs go one \
+                     step only"
+                )));
             }
         }
         Ok(())
@@ -843,7 +822,7 @@ mod tests {
         }
     }
 
-    /// A pool overflows one step into one that exists: its types get places there, before Boat;
+    /// A pool overflows one step into another: its types get places there, before Boat;
     /// other pools and those of the other one do not.
     #[test]
     fn pools_overflow() {
@@ -866,20 +845,11 @@ mod tests {
             "d desk",
         ];
         assert_eq!(all, places);
-        load("{ default: { overflow: laptop }, laptop: {} }").unwrap();
         for (bad, why) in [
+            ("{ desk: { overflow: desk } }", "one step only"),
             (
-                "{ default: { overflow: dsek } }",
-                "no orb type is in pool dsek",
-            ),
-            (
-                "{ spot: { overflow: desk } }",
-                "no orb type is in pool spot",
-            ),
-            ("{ desk: { overflow: desk } }", "the same pool"),
-            (
-                "{ default: { overflow: desk }, desk: { overflow: default } }",
-                "orbs go one step only",
+                "{ default: { overflow: desk }, desk: { overflow: spot } }",
+                "one step only",
             ),
             ("{ default: { overflow: Desk } }", "invalid pool"),
             ("{ default: { spill: desk } }", "spill"),
