@@ -88,6 +88,15 @@ TimeoutStopSec=360
 
 Then run `systemctl daemon-reload`.
 
+## Give a slow disk time to save
+
+An agent that stops saves the memory of its running orbs, one after the other. Orbs not saved in time
+lose their programs, but keep their files. The quick start allows 5 minutes. An SSD that writes 80 MB/s
+needs about 13 seconds per GiB.
+
+To allow more, raise `--stop-timeout` and `ORBD_STOP_SECS` to the same number of seconds. Keep Docker's
+`TimeoutStopSec` above it.
+
 ## Metrics and alerts
 
 Set `metrics_listen: 0.0.0.0:9464` in `orbd.yaml`, and `-e ORBD_METRICS_LISTEN=0.0.0.0:9465` for an agent.
@@ -112,6 +121,7 @@ unit:
 ExecStart=/usr/local/bin/orbd agent
 KillMode=process
 TimeoutStopSec=300
+Environment=ORBD_STOP_SECS=300
 Restart=on-failure
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/net/tun rw

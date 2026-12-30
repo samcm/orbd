@@ -1144,3 +1144,63 @@ fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
     assert!(log.contains(why), "{log}");
     assert!(!log.contains("enable that runtime"), "{log}");
 }
+
+/// While an agent that stops saves one orb, those that wait stand still. That costs them
+/// nothing: they are saved in their turn, and if the agent ends before that and their VMs do
+/// not, they run on, with their clocks set.
+#[test]
+fn orbs_that_wait_to_be_saved_stand_still() {
+    for killed in [false, true] {
+        let mut c = Cluster::new(&["agent-a"], 3);
+        c.start_coordinator("");
+        c.start_agent("agent-a", "fake::checkpoint_and_stop::delay=return(3000)");
+        c.wait_connected(1);
+        let orbs = ["amp-1", "amp-2", "amp-3"];
+        for orb in orbs {
+            assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        }
+        c.signal_agent("agent-a", "TERM");
+        wait_until(Duration::from_millis(2500), "two stand still", || {
+            let all = c.fake_orbs("agent-a");
+            assert!(all.iter().all(|o| o.running), "none is saved yet");
+            all.iter().filter(|o| o.still).count() == 2
+        });
+        if killed {
+            c.kill_agent("agent-a");
+        }
+        restart_drained(&mut c);
+        for orb in orbs {
+            wait_until(
+                Duration::from_secs(10),
+                "it runs with its clock set",
+                || {
+                    let o = c.fake_orb("agent-a", orb);
+                    o.running && !o.still && o.counters.resyncs == 1
+                },
+            );
+            let o = c.fake_orb("agent-a", orb).counters;
+            let saves = u64::from(!killed);
+            assert_eq!((o.boots, o.checkpoints, o.restores), (1, saves, saves));
+        }
+    }
+}
+
+/// `ORBD_STOP_SECS`: the agent ends by itself before the process manager kills it, and says
+/// what it could not save.
+#[test]
+fn an_agent_takes_no_longer_to_stop_than_it_may() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_coordinator("");
+    let slow = "fake::checkpoint_and_stop::delay=return(100000)";
+    c.start_agent_with("agent-a", slow, &[("ORBD_STOP_SECS", "30")]);
+    c.wait_connected(1);
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    let status = c.terminate_agent("agent-a", Duration::from_secs(29));
+    assert!(status.success());
+    for orb in ["amp-1", "amp-2"] {
+        let o = c.fake_orb("agent-a", orb);
+        assert_eq!((o.running, o.counters.cold_stops), (false, 1), "{orb}");
+    }
+}

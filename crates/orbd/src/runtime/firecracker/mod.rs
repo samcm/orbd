@@ -602,9 +602,10 @@ impl FirecrackerRuntime {
                     self.kill(orb, &proc).await?;
                     return Ok(None);
                 }
-                // An interrupted save (no snapshot request is executing any more: the
-                // GET above waited for it) or a restore whose resume was lost.
-                tracing::warn!(orb = %orb, "resuming a VM left paused by an interrupted operation");
+                // It stood still for its turn to be saved, or an interrupted save (no snapshot
+                // request is executing any more: the GET above waited for it) or a restore
+                // whose resume was lost.
+                tracing::info!(orb = %orb, "resuming a paused VM");
                 cps.discard_tmps()?;
                 api.set_state("Resumed", API_TIMEOUT)
                     .await
@@ -1633,6 +1634,19 @@ impl Runtime for FirecrackerRuntime {
             ),
         );
         Ok(done)
+    }
+
+    async fn stand_still(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
+        let _lock = bounded(ctx, self.locks.lock(orb)).await?;
+        if !matches!(self.reconcile(orb).await?, Observed::Running(_)) {
+            return Ok(());
+        }
+        let until = (Instant::now() + PREPARE_SLEEP_TIMEOUT).min(ctx.work_deadline);
+        let connector = self.connector(orb);
+        bounded(ctx, channel::prepare_sleep(&connector, until))
+            .await?
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
+        self.pause(orb, ctx).await
     }
 
     async fn cold_stop(&self, orb: &OrbDefinition, ctx: &OpContext) -> Result<(), RuntimeError> {
