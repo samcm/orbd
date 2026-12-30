@@ -2572,6 +2572,30 @@ fn an_orb_wakes_on_another_host() {
     });
 }
 
+/// The coordinator dies as it has written a backup down, and its agent says which copies it has
+/// before it hears of that: the coordinator knows of the copy all the same.
+#[test]
+fn a_backup_whose_agent_was_not_answered() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    let copies = |c: &Cluster| info(c)["copies_on"].clone();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    restart(&mut c, "coordinator::backup::saved=return", 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.wait_coordinator_crash(LONG);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.hold = Some(String::new()));
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(LONG, "agent-a's word", || {
+        copies(&c) == serde_json::json!([])
+    });
+    assert_eq!(info(&c)["stored"], true);
+    s.with(|s| s.hold = None);
+    wait_until(LONG, "the copy", || copies(&c) == serde_json::json!([A]));
+}
+
 /// Whatever dies in a wake elsewhere, the job that waits for it gets its orb, with its memory,
 /// and nothing is left but that.
 #[test]

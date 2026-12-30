@@ -2533,7 +2533,7 @@ impl Inner {
         };
         let id = hex::encode(manifest.id);
         let ending = format!("-{id}-{}", if r.complete { "full" } else { "part" });
-        let like = format!("%{ending}");
+        let (like, by) = (format!("%{ending}"), self.location(agent));
         // It was, and the answer got lost, or this process ended before it was all written down.
         let done: Option<(Row, bool)> = self
             .db
@@ -2543,6 +2543,10 @@ impl Inner {
                     return Ok(None);
                 };
                 let settled = store::get_orb(c, r.orb)?.is_some_and(|o| r.is_current(&o));
+                if settled {
+                    // An agent that was not answered has said since that it has no copy.
+                    crate::coordinator::add_copy(c, r.orb, &by, &r.version)?;
+                }
                 Ok(Some((r, settled)))
             })
             .await
