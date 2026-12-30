@@ -1616,17 +1616,21 @@ fn a_backup_bigger_than_it_says() {
     // As an agent would have it that says so of its own backup.
     let plain = orbd_store::crypto::open_record(&key, &name, &sealed).unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
-    v["used_bytes"] = 4096.into();
+    let used = &mut v["disks"][0]["used_bytes"];
+    assert!(used.as_u64().unwrap() > 40 * MIB, "{used}");
+    *used = 4096.into();
     let sealed = orbd_store::crypto::seal_record(&key, &name, v.to_string().as_bytes()).unwrap();
     db.execute("UPDATE backups SET sealed = ?1", [sealed])
         .unwrap();
+    // With its memory there would be room enough.
+    db.execute("DELETE FROM memories", []).unwrap();
     drop(db);
     c.start_coordinator("");
     c.wait_connected(2);
     store_open(&c);
     let id = c.orb_id("amp-1");
     lose(&mut c, A);
-    assert_ne!(restore(&c, &[]).code, 0);
+    refused(&restore(&c, &[]), "and 4096 were announced");
     let wrote = std::fs::metadata(payload_file(&state_dir(&c, B), id));
     assert_eq!(wrote.map_or(0, |m| m.blocks()), 0);
 }
@@ -1674,7 +1678,14 @@ fn a_lost_coordinator_and_its_hosts() {
     }
     c.wait_connected(2);
 
-    wait_until(LONG, "the one that ran", || c.orb_rows().len() == 1);
+    wait_until(LONG, "the one that ran, and what else they have", || {
+        let status = c.admin(&["status"]).stdout;
+        let lists = |orb: &str| {
+            let mut lines = status.lines();
+            lines.any(|l| l.contains("orbs that the coordinator does not know") && l.contains(orb))
+        };
+        c.orb_rows().len() == 1 && lists("amp-1") && lists("amp-3")
+    });
     // A copy of what is stored: another agent might have used the orb since.
     let l = "orbd orb locate amp-1 --on agent-a";
     refused(&c.dispatch("spawn", "amp-1", &[]), l);
@@ -1693,11 +1704,12 @@ fn a_lost_coordinator_and_its_hosts() {
         false => B,
     };
     refused(&c.dispatch("spawn", "amp-4", &[]), "confirm-hosts");
-    let status = c.admin(&["status"]).stdout;
     let lists = format!("{on} has orbs that the coordinator does not know: amp-3");
-    for says in ["it makes no new orbs", &lists] {
-        assert!(status.contains(says), "{status}");
-    }
+    // The agent says what it has a moment after it is connected.
+    wait_until(LONG, "a status that says so", || {
+        let status = c.admin(&["status"]).stdout;
+        status.contains("it makes no new orbs") && status.contains(&lists)
+    });
     let l = c.admin(&["orb", "locate", "amp-3", "--on", on]);
     assert_ok(&l, "locate");
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "spawn");
