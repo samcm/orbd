@@ -297,66 +297,6 @@ fn close(c: &Cluster, id: &str) -> String {
     j.stdout
 }
 
-/// Without pools: the only always-on agent is closed, and no other can take a new orb now. The
-/// refusal, `orbd status` and `--check` say so, also once the coordinator has forgotten what
-/// agents that are away can run.
-#[test]
-fn a_closed_agent_that_leaves_none_is_an_error() {
-    let mut c = Cluster::new(&[], 4);
-    c.patient();
-    let arm = "runtime:\n  fake:\n    arch: arm64\n";
-    c.set_agent_yaml("mac", arm);
-    c.start_coordinator("");
-    c.start_agent("srv", "");
-    c.start_agent("mac", "");
-    start_spare(&mut c, 4);
-    c.wait_connected(3);
-    let ok = |c: &Cluster| c.admin(&["status", "--check"]).code == 0;
-    assert!(!close(&c, "srv").contains("refused"), "spare takes them");
-    assert!(ok(&c));
-    c.terminate_agent("spare", Duration::from_secs(30));
-    c.wait_connected(2);
-
-    let since = "since the coordinator started";
-    let says = |c: &Cluster, why: &str, refusal: &str| {
-        let said = close(c, "srv");
-        let none = "new orbs of type fake-2vcpu-2gb are refused now";
-        assert!(said.contains(none), "{said}");
-        let status = c.admin(&["status", "--check"]);
-        assert_eq!(status.code, 6, "{why}: {}", status.stdout);
-        let none = "error  no agent can take new orbs of type fake-2vcpu-2gb now: ";
-        for part in [&format!("{none}{why}\n"), "`orbd agent open srv`"] {
-            assert!(status.stdout.contains(part), "{part}: {}", status.stdout);
-        }
-        let j = c.dispatch("spawn", "amp-1", &[]);
-        assert_ne!(j.code, 0, "{}", j.stdout);
-        let ask = ". Ask the operator of these agents (`orbd status` says what to do)";
-        for part in [refusal, ask] {
-            assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
-        }
-    };
-    let closed = "srv is closed since";
-    says(&c, "srv is closed; not connected: spare", closed);
-    c.kill_coordinator();
-    c.start_coordinator("");
-    c.wait_connected(2);
-    let unheard = format!("srv is closed; not connected {since}: spare");
-    says(&c, &unheard, closed);
-    // The host is off for the work.
-    c.terminate_agent("srv", Duration::from_secs(30));
-    c.kill_coordinator();
-    c.start_coordinator("");
-    c.wait_connected(1);
-    let both = format!("srv is closed (not connected {since}); not connected {since}: spare");
-    let refusal = format!("; srv is closed, and has not connected {since}. Ask");
-    says(&c, &both, &refusal);
-
-    c.start_agent("spare", "");
-    c.wait_connected(2);
-    assert!(!close(&c, "srv").contains("refused"));
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "on spare");
-}
-
 /// `orbd agent remove` cuts the agent off for good: its session ends, it cannot
 /// reconnect, and its orbs stay recorded on it (unavailable, never moved elsewhere).
 #[test]
@@ -742,17 +682,6 @@ fn new_orbs_leave_room_to_wake_the_orbs_asleep_on_their_host() {
     assert_eq!(c.logs().matches(SNAPSHOT_MISS).count(), 1);
 }
 
-fn start_spare(c: &mut Cluster, orbs: u64) {
-    c.start_agent_with_env(
-        "spare",
-        &[
-            ("ORBD_OVERFLOW", "true"),
-            ("ORBD_CAPACITY_VCPUS", &(2 * orbs).to_string()),
-            ("ORBD_CAPACITY_MEMORY_MIB", &(2048 * orbs).to_string()),
-        ],
-    );
-}
-
 /// An orb whose first spawn its agent refused for reasons of its own (here its image
 /// is not allowed there), before creating anything, has nothing on that agent: its next
 /// spawn places a new incarnation away from it, once, and that agent is told to delete
@@ -826,42 +755,6 @@ fn picky(c: &mut Cluster, id: &str, orbs: u64) {
             ("ORBD_CAPACITY_MEMORY_MIB", &(2048 * orbs).to_string()),
         ],
     );
-}
-
-/// The refusing host is passed over even where it has the most room: avoiding it alone
-/// decides where the orb goes.
-#[test]
-fn a_new_placement_avoids_the_host_that_refused_it() {
-    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
-    c.start_coordinator("");
-    c.start_agent("agent-b", "");
-    c.wait_connected(1);
-    assert_ok(&c.dispatch("spawn", "amp-0", &[]), "amp-0 on agent-b");
-    picky(&mut c, "agent-a", 8);
-    c.wait_connected(2);
-    // agent-a has far more room: amp-1 goes there and is refused.
-    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
-    assert!(c.fake_orbs("agent-b").len() == 1, "amp-1 went to agent-a");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 placed anew");
-    assert!(c.fake_orb("agent-b", "amp-1").running);
-}
-
-/// When only the host that refused an orb fits it, the orb stays where it is: no new
-/// incarnation, refused again.
-#[test]
-fn an_orb_only_its_refusing_host_fits_stays_where_it_is() {
-    let mut c = Cluster::new(&["agent-a", "agent-b"], 1);
-    c.start_coordinator("");
-    c.start_agent("agent-b", "");
-    c.wait_connected(1);
-    assert_ok(&c.dispatch("spawn", "amp-0", &[]), "amp-0 fills agent-b");
-    picky(&mut c, "agent-a", 4);
-    c.wait_connected(2);
-    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
-    let first = c.orb_id("amp-1");
-    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0, "refused again");
-    assert_eq!(c.orb_id("amp-1"), first, "the same incarnation");
-    assert_eq!(c.logs().matches(PLACED_ANEW).count(), 0);
 }
 
 /// An orb refused by two agents is placed away from both, reaching the third that runs

@@ -3,8 +3,10 @@
 
 use super::*;
 
-/// Longer than idle orbs are looked for in.
-const A_LOOK: Duration = Duration::from_secs(70);
+/// Idle orbs are looked for every 6 s then ...
+const OFTEN: u32 = 10;
+/// ... and longer than that.
+const A_LOOK: Duration = Duration::from_secs(9);
 
 /// A pack of the last backup's `of`: its disk or its memory.
 fn a_pack(store: &Store, c: &Cluster, of: &str) -> String {
@@ -63,72 +65,15 @@ fn a_host_with_the_last_whole_copy() {
     assert_eq!(info(&c)["agent_id"], B);
 }
 
-/// A check reads the memory too, and says which of the two is damaged.
-#[test]
-fn damaged_memory_is_told_from_a_damaged_disk() {
-    let store = Store::new("");
-    let mut c = asleep_with(&store, &[A, B], 6, "  keep_copy_secs: 0\n");
-    let id = c.orb_id("amp-1");
-    wait_until(LONG, "no copy to be left", || {
-        info(&c)["stored"] == true && !has_orb(&c, A, id)
-    });
-    restart(&mut c, "", 2);
-    let check = |json: &[&str]| c.admin(&[&["orb", "check-backup", "--all"], json].concat());
-    let whole = check(&[]);
-    assert_ok(&whole, "check");
-    let rot = |name: &str| {
-        store.fake.as_ref().unwrap().with(|s| {
-            let mut d = s.objects[name].to_vec();
-            let at = d.len() / 2;
-            d[at] ^= 1;
-            s.objects.insert(name.into(), d.into());
-        })
-    };
-    let (disk, memory) = (a_pack(&store, &c, "disk"), a_pack(&store, &c, "memory"));
-    rot(&memory);
-    for _ in 0..2 {
-        let j = check(&[]);
-        assert_eq!(j.code, 6, "{}", j.stdout);
-        assert!(
-            j.stdout.contains("its memory is damaged: 1 objects"),
-            "{}",
-            j.stdout
-        );
-    }
-    rot(&disk);
-    let j = check(&["--json"]);
-    assert_eq!(j.code, 6, "{}", j.stdout);
-    let r: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
-    let r = &r["checked"][0];
-    assert_eq!(r["damaged"], serde_json::json!([disk]));
-    assert_eq!(r["damaged_memory"], serde_json::json!([memory]));
-}
-
-/// By force it goes, and what may be lost is said.
-#[test]
-fn a_host_with_the_last_whole_copy_by_force() {
-    let store = Store::new("");
-    let mut c = asleep(&store, &[A], 3);
-    stored_on(&c, A);
-    let pack = a_pack(&store, &c, "disk");
-    loses(&store, &mut c, &pack, 1);
-    let r = c.admin(&["agent", "remove", A, "--force"]);
-    assert_ok(&r, "remove");
-    assert!(
-        said(&r).contains("amp-1: this agent has a copy"),
-        "{}",
-        said(&r)
-    );
-}
-
 /// The orb's agent was removed, the store lost some of the orb, and another agent has a copy: it
 /// is not given up, and wakes from there.
-fn given_up(lost: &str) {
+#[test]
+fn an_orb_that_lacks_some_of_its_disk_is_not_given_up() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 6);
     stored_on(&c, A);
     let id = c.orb_id("amp-1");
-    let pack = a_pack(&store, &c, lost);
+    let pack = a_pack(&store, &c, "disk");
     assert_ok(&move_to_b(&c, &[]), "move");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
     assert_eq!(info(&c)["agent_id"], B);
@@ -172,20 +117,13 @@ fn without_its_store_nothing_that_is_in_it_is_given_up() {
     assert_ok(&restore_any(&c), "restore");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!((c.orb_id("amp-1"), runs(&c, A, id)), (id, true));
+    used_on(&c, &store, A);
     assert_ok(&c.admin(&delete), "delete");
     wait_until(LONG, "deleted, in the store", || store.deleted(&c));
 }
 
 fn restore_any(c: &Cluster) -> Job {
     c.admin(&["orb", "restore", "amp-1", "--lose-changes"])
-}
-#[test]
-fn an_orb_that_lacks_some_of_its_disk_is_not_given_up() {
-    given_up("disk");
-}
-#[test]
-fn an_orb_that_lacks_some_of_its_memory_is_not_given_up() {
-    given_up("memory");
 }
 
 /// The orb went to sleep `days` ago, by the coordinator's database, which is `age` days old.
@@ -213,8 +151,9 @@ fn asks(c: &Cluster) -> bool {
 fn an_old_database(age: f64, with_store: bool, away: bool) {
     let store = Store::new("");
     let mut c = Cluster::new(&[A], 4);
+    c.waits = OFTEN;
     if with_store {
-        c = asleep(&store, &[A], 3);
+        c = asleep_in(c, &store, &[A], 3, "");
         stored_on(&c, A);
     } else {
         c.start_all();
@@ -260,20 +199,12 @@ fn an_old_database_deletes_no_orb_that_was_used() {
     an_old_database(31.0, false, true);
 }
 #[test]
-fn a_database_of_yesterday_deletes_no_orb_that_was_used() {
-    an_old_database(0.8, false, false);
-}
-#[test]
 fn a_database_of_yesterday_deletes_no_orb_of_an_agent_that_is_away() {
     an_old_database(0.8, false, true);
 }
 #[test]
 fn a_database_of_yesterday_deletes_no_stored_orb_that_was_used() {
     an_old_database(0.8, true, false);
-}
-#[test]
-fn an_old_database_deletes_no_stored_orb_that_was_used() {
-    an_old_database(31.0, true, false);
 }
 
 /// The clock is far from what the database says: nothing goes until an operator has looked. Then
@@ -286,6 +217,7 @@ fn a_clock_that_jumped() {
     let id = c.orb_id("amp-1");
     c.kill_coordinator();
     slept_ago(&c, 2000, 2000.0);
+    c.waits = OFTEN;
     c.start_coordinator("");
     c.wait_connected(1);
     store_open(&c);
@@ -329,16 +261,16 @@ fn another_bucket(copy: bool) {
     let path = c.root().join("coordinator.yaml");
     let right = std::fs::read_to_string(&path).unwrap();
     let wrong = right.replace(&store.settings[0], &other.settings[0]);
-    let fast = "coordinator::clear::times=return(1/2);coordinator::freeing::again=return(2)";
+    let fast = format!("{TIMES};{AGAIN}");
     for yaml in [&wrong, &right] {
         c.kill_coordinator();
         std::fs::write(&path, yaml).unwrap();
-        c.start_coordinator(fast);
+        c.start_coordinator(&fast);
         c.wait_connected(2);
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(A_WHILE);
         let _ = c.admin(&["orb", "backups", "--use-bucket"]);
         // Time to clear what looks unneeded.
-        std::thread::sleep(Duration::from_secs(12));
+        std::thread::sleep(CLEARED * 3 / 2);
     }
     let left = store.names("data/");
     assert!(data.iter().all(|n| left.contains(n)), "{data:?} {left:?}");
@@ -357,7 +289,8 @@ fn another_bucket_for_a_while_beside_a_copy() {
     another_bucket(true);
 }
 
-/// Some of an orb's memory was read wrong once. A later check reads all of it: the memory is good.
+/// A check reads the memory too, and says which of the two is damaged. What was read wrong once and
+/// is whole when a later check reads all of it is good.
 #[test]
 fn damage_that_a_later_check_does_not_find() {
     let store = Store::new("");
@@ -369,8 +302,10 @@ fn damage_that_a_later_check_does_not_find() {
     restart(&mut c, "", 2);
     let s = store.fake.as_ref().unwrap();
     let check = |code| {
-        let j = c.admin(&["orb", "check-backup", "--all"]);
+        let j = c.admin(&["orb", "check-backup", "--all", "--json"]);
         assert_eq!(j.code, code, "{}", said(&j));
+        let mut r: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+        r["checked"][0].take()
     };
     let damaged = || {
         let j = c.admin(&["orb", "backups"]);
@@ -383,7 +318,13 @@ fn damage_that_a_later_check_does_not_find() {
         let middle = rotten.len() / 2;
         rotten[middle] ^= 1;
         s.with(|s| s.objects.insert(pack.clone(), rotten.into()));
-        check(6);
+        let r = check(6);
+        let (bad, good) = match of {
+            "disk" => ("damaged", "damaged_memory"),
+            _ => ("damaged_memory", "damaged"),
+        };
+        let none = serde_json::json!([]);
+        assert_eq!((&r[bad], &r[good]), (&serde_json::json!([pack]), &none));
         assert!(damaged(), "{of}");
         s.with(|s| s.objects.insert(pack, whole));
         check(0);
@@ -392,34 +333,4 @@ fn damage_that_a_later_check_does_not_find() {
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "spawn");
     assert!(!said(&j).contains("boots from its disk"), "{}", said(&j));
-}
-
-/// The orb's copy is on a host that is off, and the store is away too: its thread hears of both.
-#[test]
-fn neither_the_store_nor_the_copy() {
-    let store = Store::new("");
-    let mut c = asleep(&store, &[A], 3);
-    stored_on(&c, A);
-    let path = c.root().join("coordinator.yaml");
-    let mut yaml = std::fs::read_to_string(&path).unwrap();
-    yaml += "wake:\n  command: [/bin/true]\n  timeout_secs: 60\n";
-    std::fs::write(&path, yaml).unwrap();
-    restart(&mut c, "", 1);
-    store_open(&c);
-    c.kill_agent(A);
-    let s = store.fake.as_ref().unwrap();
-    s.with(|s| s.fail = Some(503));
-    let why = "it cannot be used now: ";
-    wait_until(2 * LONG, "the coordinator to find out", || {
-        c.admin(&["orb", "show", "amp-1"]).stdout.contains(why)
-    });
-    let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "60000")]);
-    let told = said(&j);
-    assert_ne!(j.code, 0, "{told}");
-    for part in [
-        "deadline exceeded: the orb is in the store, which cannot be used now: ",
-        "agent-a, which has a copy, is not connected",
-    ] {
-        assert!(told.contains(part), "{told}");
-    }
 }

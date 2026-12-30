@@ -1123,7 +1123,7 @@ impl Backups {
             None => String::new(),
         };
         Ok(Self {
-            remote: Remote::new(bucket, 0, PATIENCE, &ca)?,
+            remote: Remote::new(bucket, 0, crate::wait(PATIENCE), &ca)?,
             key_file: c
                 .key_file
                 .clone()
@@ -1679,13 +1679,13 @@ impl Backups {
 
     /// Waits a while as long as agents fetch orbs, unless `orb` is about to be moved.
     async fn let_fetches_pass(&self, orb: OrbId) {
-        let until = Instant::now() + GIVE_WAY;
+        let until = Instant::now() + crate::wait(GIVE_WAY);
         loop {
             {
                 let now = self.now();
                 let mut all = now.restores.values();
-                let busy =
-                    all.any(|(_, got)| got.elapsed() < FETCHING) && !now.hurried.contains(&orb);
+                let busy = all.any(|(_, got)| got.elapsed() < crate::wait(FETCHING))
+                    && !now.hurried.contains(&orb);
                 if !busy || Instant::now() >= until {
                     return;
                 }
@@ -1989,7 +1989,7 @@ impl Inner {
     async fn count_backups(&self, b: &Backups) {
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(COUNT) => {}
+                _ = tokio::time::sleep(crate::wait(COUNT)) => {}
                 _ = self.shutdown.cancelled() => return,
             }
             let read = self.db.call(|c| {
@@ -2028,7 +2028,7 @@ impl Inner {
             let mut clearing = clear::Clearing::default();
             while b.is_open() {
                 tokio::select! {
-                    _ = tokio::time::sleep(TICK) => {}
+                    _ = tokio::time::sleep(crate::wait(TICK)) => {}
                     _ = self.shutdown.cancelled() => return,
                 }
                 if !b.is_open() {
@@ -2074,7 +2074,7 @@ impl Inner {
 
     /// Tries until the store is open. False: the coordinator stops.
     async fn open_store(&self, b: &Backups) -> bool {
-        let mut wait = Duration::from_secs(5);
+        let mut wait = crate::wait(Duration::from_secs(5));
         loop {
             let ask = b.now().use_bucket.take();
             let r = tokio::select! {

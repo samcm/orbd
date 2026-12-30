@@ -32,6 +32,8 @@ type EventTx = mpsc::Sender<Result<pb::DispatchEvent, GrpcStatus>>;
 const RESUBMIT_EVERY: Duration = Duration::from_secs(5);
 const CANCEL_EVERY: Duration = Duration::from_secs(5);
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
+const RETIRED_EVERY: Duration = Duration::from_secs(10);
+const RECLAIM_EVERY: Duration = Duration::from_secs(60);
 pub(super) const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated dispatch request (see `service`).
@@ -2749,7 +2751,7 @@ impl Core {
                 if self
                     .last_cancel
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= CANCEL_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(CANCEL_EVERY))
                 {
                     self.send_cancel(op, key, cmd.location.clone());
                 }
@@ -2757,7 +2759,7 @@ impl Core {
                 && self
                     .last_submit
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= RESUBMIT_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(RESUBMIT_EVERY))
             {
                 self.submit_command(op).await;
             }
@@ -2767,7 +2769,7 @@ impl Core {
                 && self
                     .last_reconcile
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= RECONCILE_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(RECONCILE_EVERY))
             {
                 self.start_reconcile(op);
             }
@@ -2835,11 +2837,17 @@ impl Core {
                 );
             }
         }
-        if self.ticks.is_multiple_of(10) {
+        if self
+            .ticks
+            .is_multiple_of(crate::wait(RETIRED_EVERY).as_secs())
+        {
             // One that was given up may have ended its open command.
             self.cleanup_retired(None).await?;
         }
-        if self.ticks.is_multiple_of(60) {
+        if self
+            .ticks
+            .is_multiple_of(crate::wait(RECLAIM_EVERY).as_secs())
+        {
             self.reclaim_idle(now).await?;
         }
         let (queued, active, pools) = self
