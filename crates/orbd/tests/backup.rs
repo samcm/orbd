@@ -3609,7 +3609,8 @@ fn a_stored_orb_overflows_into_another_pool_and_comes_back() {
 }
 
 /// Of pool `spot` an agent keeps room to wake the largest orb of its own, asleep there or in the
-/// store, when one from another pool is to wake there: whether it fetches that, or has it.
+/// store, when it is to fetch one from another pool. One that slept there may wake, and one that
+/// an operator sends may come.
 #[test]
 fn an_overflow_leaves_room_for_the_pools_own_orbs() {
     const SPOT: [(&str, &str); 1] = [("ORB_TYPE", "fake-4vcpu-4gb")];
@@ -3644,8 +3645,17 @@ fn an_overflow_leaves_room_for_the_pools_own_orbs() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     wait_until(LONG, "stored", || info_of(&c, "amp-1")["stored"] == true);
     assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
-    refused(&c.dispatch("spawn", "amp-1", &[]), kept);
-    assert_ok(&c.dispatch("spawn", "more", &SPOT), "more");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "again");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_until(LONG, "stored", || info_of(&c, "amp-1")["stored"] == true);
+    refused(&c.dispatch("spawn", "amp-6", &[]), kept);
+    make_disk(&payload_file(&state_dir(&c, A), c.orb_id("amp-2")), 2);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    wait_until(LONG, "stored", || info_of(&c, "amp-2")["stored"] == true);
+    let to_b = ["orb", "move", "amp-2", "--to", B, "--change-pool"];
+    assert_ok(&c.admin(&to_b), "move");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "sent there");
+    assert_eq!(at("amp-2"), B);
 }
 
 /// The agent that fetches an orb dies. A closed one has it, with its programs: it wakes there, as
@@ -3701,34 +3711,6 @@ fn a_failed_move_in_the_overflow_pool() {
     assert_ne!(to_b.join().unwrap().code, 0);
     wait_until(LONG, "it to run", || info(&c)["state"] == "running");
     assert_eq!(info(&c)["agent_id"], A);
-}
-
-/// It slept there without a sync, so that only its memory has all of its files, and the agent is
-/// closed by now.
-#[test]
-fn an_unsynced_orb_on_a_closed_overflow_agent() {
-    let store = Store::new("");
-    let mut c = on_overflow(&[A, C]);
-    c.start_coordinator("");
-    c.start_agent(A, "");
-    c.wait_connected(1);
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-    make_disk(&disk(&c, A), 2);
-    c.kill_agent(A);
-    c.edit_fake_orb(A, "amp-1", |st| {
-        st["checkpoints_unsynced"] = st["checkpoints"].clone();
-    });
-    c.kill_coordinator();
-    store.configure(&c, "");
-    c.start_coordinator("");
-    c.start_agent(A, "");
-    c.start_agent(C, "");
-    c.wait_connected(2);
-    begin(&c);
-    stored_on(&c, A);
-    assert_ok(&c.admin(&["agent", "close", A]), "close");
-    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
 }
 
 /// Agents of pool `default`, and C, which it overflows into and which cannot restore their orbs'

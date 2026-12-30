@@ -5,7 +5,7 @@
 
 use super::db::Db;
 use super::logs::{self, LogStore};
-use super::pull::Latest;
+use super::pull::{Latest, Pulled};
 use super::store::{self, Applied, CreatePlan, DeleteLeft, End};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
@@ -1061,10 +1061,7 @@ impl Core {
         {
             return Ok(step);
         }
-        let mut report = PlacementReport {
-            resumes: matches!(head.action, ReqAction::Resume),
-            ..Default::default()
-        };
+        let mut report = PlacementReport::default();
         // An orb that never started has nothing on its host (its agent said so), so
         // nothing ties it there once that host will not take it: its spawn then places a
         // new incarnation like a new orb, away from every host that refused it. At once
@@ -1118,9 +1115,21 @@ impl Core {
             offering = Some(o2);
             planned = Some(Ok(p));
         }
+        // The copy that an orb of the store starts from.
+        let mut copy = None;
+        if head.action.starts()
+            && let Some(o) = orb.as_ref().filter(|o| o.location.stored().is_some())
+        {
+            match self.pull(head, o, &mut report).await? {
+                Pulled::Copy(at) => copy = Some(at),
+                Pulled::Step(step) => return Ok(step),
+                Pulled::Refused(r) => planned = Some(Err(r)),
+            }
+        }
         let planned = match planned {
             Some(p) => p,
             None => {
+                report.copy = copy;
                 let p = self
                     .plan(head, offering.as_ref(), orb.as_ref(), &mut report, &[])
                     .await?;
@@ -1138,21 +1147,6 @@ impl Core {
                     _ => p,
                 }
             }
-        };
-        let planned = match (planned, &orb) {
-            (Err(r), Some(o)) if replaced.is_none() && head.action.starts() => {
-                match self.pull(head, o, r, &mut report).await? {
-                    Ok(step) => return Ok(step),
-                    Err(r) if o.location.stored().is_some() => {
-                        report.last_resort = true;
-                        self.plan(head, None, orb.as_ref(), &mut report, &[])
-                            .await?
-                            .map_err(|_| r)
-                    }
-                    Err(r) => Err(r),
-                }
-            }
-            (p, _) => p,
         };
         if replaced.is_some() {
             orb = None;
@@ -1744,18 +1738,19 @@ impl Core {
         match orb {
             Some(orb) => {
                 let starts = head.action.starts();
-                let cand = match orb.location.stored() {
-                    None => self.room_at(orb, &orb.location, starts).await?,
-                    Some(v) => {
-                        let found = self.room_at_a_copy(orb, v, starts, report).await?;
-                        plan.to = found.as_ref().ok().map(|c| c.location.clone());
-                        found
-                    }
+                // An orb of the store starts from the copy that was chosen ([`Core::pull`]).
+                let cand = match (orb.location.stored(), &report.copy) {
+                    (Some(v), None) => self.at_a_copy(orb, v).await?,
+                    (Some(_), Some(at)) => self.room_at(orb, at, starts).await?,
+                    (None, _) => self.room_at(orb, &orb.location, starts).await?,
                 };
                 let cand = match cand {
                     Ok(c) => c,
                     Err(r) => return Ok(Err(r)),
                 };
+                if orb.location.stored().is_some() {
+                    plan.to = Some(cand.location.clone());
+                }
                 if starts {
                     plan.reservation = Some((
                         cand.location.backend_id().to_string(),
@@ -2204,7 +2199,8 @@ impl Core {
 
     /// What `cand` would lack to wake the largest orb of its own pool ([`Self::wake_room`]), asleep
     /// there or in the store, once it runs a guest, an orb of a pool that overflows into it, that
-    /// needs `demand`. Not to wake all of them: then it would hardly ever take one.
+    /// needs `demand`. Not to wake all of them: then it would hardly ever take one. Orbs that it
+    /// could not run even if it were empty do not count.
     async fn short_for_its_own(
         &self,
         cand: &PlacementCandidate,
@@ -2212,39 +2208,26 @@ impl Core {
         demand: Resources,
     ) -> Result<Vec<(FailureCode, String)>> {
         let b = cand.location.backend_id().to_string();
-        let own = self.offerings.values();
-        let own = own.filter(|o| Some(&o.pool) == cand.pool.as_ref());
+        let cap = cand.capacity_ceiling;
+        let own = self.offerings.values().filter(|o| {
+            Some(&o.pool) == cand.pool.as_ref() && cand.capabilities.check(&o.spec).is_empty()
+        });
         let own: Vec<_> = own.map(|o| o.id.to_string()).collect();
         let p = cand.capacity_pool.clone();
         let headroom = self.policy.running_orb_disk_headroom;
         let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
         let room = self
             .db
-            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &[], Some(&own)))
+            .call(move |c| {
+                let own = Some((own.as_slice(), cap));
+                store::largest_wake(c, &b, &p, headroom, since, &[], own)
+            })
             .await?;
         let mut short = shortfalls(cand, used, plus(demand, room));
         for (_, why) in &mut short {
             *why = format!("with room kept to wake an orb of its own pool, {why}");
         }
         Ok(short)
-    }
-
-    /// Whether `cand`, which has room for `orb` and a copy of it, has it for a guest.
-    pub(super) async fn room_as_a_guest(
-        &self,
-        orb: &OrbRecord,
-        cand: PlacementCandidate,
-    ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
-        let used = self.pool_used(&cand, Some(orb.id)).await?;
-        let need = self.demand(&orb.spec.template);
-        let short = self.short_for_its_own(&cand, &used, need).await?;
-        Ok(match short.first() {
-            None => Ok(cand),
-            Some((code, _)) => {
-                let its = super::hosts::name(&cand.location);
-                Err(refuse(*code, format!("{its}: {}", describe(&short))))
-            }
-        })
     }
 
     /// Re-seals a queued request's guest env under the new operation id.
@@ -3877,13 +3860,8 @@ pub(super) struct PlacementReport {
     /// Refused for what waking agents does not change: those that can run it are closed, and
     /// none is away.
     wake_in_vain: bool,
-    /// No host can take the orb that should: one that has it and should not may.
-    pub(super) last_resort: bool,
-    /// Nor may one of its own pool: one of the pool that this overflows into may, also without
-    /// its programs.
-    pub(super) overflows: bool,
-    /// The orb is to go on where it was, with its programs or not at all.
-    pub(super) resumes: bool,
+    /// The host whose copy an orb of the store starts from.
+    copy: Option<Location>,
     /// What to say of an orb that starts without the programs it slept with.
     pub(super) loses: Option<&'static str>,
     /// What to say of a new orb that went to the pool that its own overflows into.

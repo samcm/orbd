@@ -687,7 +687,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
 /// orb, less what `releases` reports its wake frees, for the checkpoint generation it
 /// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
 /// asleep or stopped (not faulted) since `since_ms` or later, not retired, and no
-/// delete begun. `types`: only orbs of these, and also those in the store.
+/// delete begun. `only`: orbs of these types, also those in the store,
+/// that a host of this size can run.
 pub fn largest_wake(
     c: &Connection,
     backend: &str,
@@ -695,7 +696,7 @@ pub fn largest_wake(
     headroom: u64,
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
-    types: Option<&[String]>,
+    only: Option<(&[String], Resources)>,
 ) -> Result<Resources> {
     let releases = serde_json::to_string(
         &releases
@@ -729,7 +730,10 @@ pub fn largest_wake(
                     OR ?6 IS NOT NULL
                        AND json_extract(o.location_json, '$.kind') = 'stored'
                        AND json_extract(o.location_json, '$.backend_id') = ?1)
-               AND (?6 IS NULL OR o.offering_id IN (SELECT value FROM json_each(?6)))
+               AND (?6 IS NULL
+                    OR o.offering_id IN (SELECT value FROM json_each(?6))
+                       AND json_extract(o.spec_json, '$.template.resources.vcpus') <= ?7
+                       AND json_extract(o.spec_json, '$.template.resources.memory_bytes') <= ?8)
                AND json_extract(o.observation_json, '$.state.kind') = 'known'
                AND json_extract(o.observation_json, '$.state.state.kind')
                    IN ('sleeping', 'disk_only_stopped')
@@ -745,7 +749,10 @@ pub fn largest_wake(
             headroom as i64,
             since_ms as i64,
             releases,
-            types.map(serde_json::to_string).transpose()?
+            only.map(|(types, _)| serde_json::to_string(types))
+                .transpose()?,
+            only.map(|(_, size)| size.vcpus),
+            only.map(|(_, size)| size.memory_bytes as i64)
         ],
         |r| {
             Ok(Resources {
@@ -2886,6 +2893,15 @@ pub(crate) mod tests {
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
             largest_wake(&c, "fleet", "a", 10 * GIB, since, releases, None).unwrap()
         };
+        // For a guest: only orbs of some types, and that fit a host of this size.
+        let own = |types: &[&str], size| {
+            let types: Vec<_> = types.iter().map(|t| t.to_string()).collect();
+            largest_wake(&c, "fleet", "a", 10 * GIB, since, &[], Some((&types, size))).unwrap()
+        };
+        let its = big.offering_id.as_str();
+        assert_eq!(own(&[its], res(8, 32, 0)), res(8, 32, 42));
+        assert_eq!(own(&[its], res(4, 32, 0)), res(2, 4, 14));
+        assert_eq!(own(&["other"], res(8, 32, 0)), Resources::default());
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
         let releases = [(big.id, freed(9, 32))];

@@ -8,8 +8,7 @@
 //!
 //! [`BackendEvent::Copies`]: crate::backend::BackendEvent::Copies
 
-use super::core::{Core, PlacementReport, Refusal, refuse};
-use super::pull::{self, Able};
+use super::core::{Core, Refusal, refuse};
 use super::store;
 use super::types::*;
 use crate::backend::PlacementCandidate;
@@ -197,7 +196,7 @@ impl Core {
     }
 
     /// Whether the copy at `at` was fetched there, and the orb not used since.
-    async fn was_fetched(&self, orb: OrbId, at: &Location) -> Result<bool> {
+    pub(super) async fn was_fetched(&self, orb: OrbId, at: &Location) -> Result<bool> {
         let sql = "SELECT EXISTS (SELECT 1 FROM copies
                    WHERE orb_id = ?1 AND agent = ?2 AND fetched = 1)";
         let ids = [orb.to_string(), super::hosts::name(at)];
@@ -232,111 +231,22 @@ impl Core {
             .collect())
     }
 
-    /// A host with a copy of `orb`, stored as `v`, that can run a command for it; one that
-    /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
-    /// the store, is asked only if no other host can take the orb. One that cannot restore its
-    /// memory does not count while any other host can ([`Able`]), with a copy or without.
-    ///
-    /// The host that an orb slept on may always wake it. Only is one in the pool that the orb's
-    /// overflows into not the first choice, unless it fetched the orb for this:
-    /// `Core::place_stored` says when it is its turn (`report`). A start that is to go on where
-    /// the orb was (`report.resumes`) does not ask.
-    pub(super) async fn room_at_a_copy(
+    /// A host with a copy of `orb`, stored as `v`, that can run a command for it that does not
+    /// start it.
+    pub(super) async fn at_a_copy(
         &self,
         orb: &OrbRecord,
         v: &OrbVersion,
-        starts: bool,
-        report: &mut PlacementReport,
     ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
-        let mut no = None;
-        let pool = self.home_pool(orb, v).await?;
-        let s = match (&self.backups, starts) {
-            (Some(s), true) => s.stored(orb.id, v).await.ok(),
-            _ => None,
-        };
-        let s = s.filter(|s| s.memory.is_some());
-        let keeps = match &s {
-            Some(s) => {
-                let hosts = self.hosts_for(orb, s, self.settling(), pool.as_ref());
-                let able = hosts.await?.able;
-                !matches!(able, Able::Nowhere)
-            }
-            None => false,
-        };
-        let mut hosts = Vec::new();
-        let errand = self.errands.get(&orb.id).map(|e| &e.to);
-        let prefer = match errand {
-            Some(_) => None,
-            None => self.preferred(orb, v).await?,
-        };
-        let overflow = self.overflow_of(orb, pool.as_ref());
+        let mut found = Err(refuse(
+            FailureCode::BackendUnavailable,
+            "the orb is in the store, and no host has a copy of it",
+        ));
         for at in self.copies_of(orb, v).await? {
-            if starts && errand.is_some_and(|to| *to != at) {
-                continue;
-            }
-            let (host, its) = (self.orb_host(&at, orb), super::hosts::name(&at));
-            let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
-            let overflowed = overflow.is_some() && host.pool == overflow;
-            let turn = report.resumes || report.overflows || report.last_resort;
-            let turn = overflowed && (turn || self.was_fetched(orb.id, &at).await?);
-            if let (Some(p), Some(pool)) = (&host.pool, &pool)
-                && p != pool
-                && errand.is_none()
-                && !turn
-            {
-                no = away(format!("{its} is in pool {p}, and the orb in {pool}"));
-                continue;
-            }
-            let passed_over = match (self.closed(&at), &host.store) {
-                (Some(c), _) => Some(c.refusal(&its)),
-                // Its orbs stay on it: that it has a copy is from before.
-                (None, None) => Some(format!("{its} does without the store")),
-                (None, Some(_)) => None,
-            };
-            let last_resort = passed_over.is_some();
-            if let Some(m) = passed_over.filter(|_| starts && !report.last_resort) {
-                no = away(m);
-                continue;
-            }
-            let named = prefer.as_ref().filter(|(a, _)| *a == its);
-            let loses = s.as_ref().filter(|s| {
-                let needs = s.memory.as_ref().map(|m| &m.needs);
-                host.store
-                    .as_ref()
-                    .is_some_and(|h| Some(&h.memory) != needs)
-            });
-            let told = errand.is_some()
-                || overflowed && report.overflows
-                || named.is_some_and(|(_, loses)| *loses);
-            if loses.is_some() && (report.resumes || keeps && !told) {
-                no = away(format!("{its} has the orb, but cannot restore its memory"));
-                continue;
-            }
-            let last = (named.is_none(), loses.is_some(), last_resort, overflowed);
-            hosts.push((last, at, loses.map(pull::boots_from_disk)));
-        }
-        // The one first that an operator named, and those that keep its programs.
-        hosts.sort_by_key(|(last, ..)| *last);
-        for ((.., overflowed), at, loses) in hosts {
-            let room = match self.room_at(orb, &at, starts).await? {
-                Ok(c) if starts && overflowed && !report.resumes => {
-                    self.room_as_a_guest(orb, c).await?
-                }
-                room => room,
-            };
-            match room {
-                Ok(c) => {
-                    report.loses = loses;
-                    return Ok(Ok(c));
-                }
-                Err(r) => no = Some(r),
+            if found.is_err() {
+                found = self.room_at(orb, &at, false).await?;
             }
         }
-        Ok(Err(no.unwrap_or_else(|| {
-            refuse(
-                FailureCode::BackendUnavailable,
-                "the orb is in the store, and no host has a copy of it",
-            )
-        })))
+        Ok(found)
     }
 }

@@ -773,12 +773,7 @@ orb_types:
     }
 
     /// Edits the fake state of `amp_orb` on `agent`. Stop the agent first.
-    pub fn edit_fake_orb(
-        &self,
-        agent: &str,
-        amp_orb: &str,
-        edit: impl FnOnce(&mut serde_json::Value),
-    ) {
+    fn edit_fake_orb(&self, agent: &str, amp_orb: &str, edit: impl FnOnce(&mut serde_json::Value)) {
         let file = self
             .root()
             .join("agents")
