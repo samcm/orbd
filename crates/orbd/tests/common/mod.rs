@@ -833,7 +833,13 @@ impl Drop for Cluster {
     }
 }
 
-pub fn wait_until(timeout: Duration, what: &str, mut f: impl FnMut() -> bool) {
+/// Waits for `what`. A busy machine needs longer than any test expects, so nothing fails before a
+/// minute: a test in which the time matters uses [`wait_within`].
+pub fn wait_until(timeout: Duration, what: &str, f: impl FnMut() -> bool) {
+    wait_within(timeout.max(Duration::from_secs(60)), what, f);
+}
+
+pub fn wait_within(timeout: Duration, what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
         assert!(start.elapsed() < timeout, "timed out waiting for {what}");

@@ -1082,7 +1082,7 @@ fn orbs_stand_still_until_they_are_saved_or_the_next_agent_comes() {
         if killed {
             c.kill_agent("agent-a");
         }
-        wait_until(Duration::from_secs(29), "the agent stopped", || {
+        wait_within(Duration::from_secs(29), "the agent stopped", || {
             !c.agent_runs("agent-a")
         });
         for orb in orbs {
