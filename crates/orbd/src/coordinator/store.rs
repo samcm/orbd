@@ -1255,8 +1255,9 @@ pub fn pool_used(
 }
 
 /// The vCPUs of a pool's orbs that began to run less than `window` before `now`, each less the
-/// part of the window that it has run: what an average over the window does not show yet. A
-/// start of an orb that was started before is not one: it ran already.
+/// part of the window that it has run: what an average over the window does not show yet. An orb
+/// that ran already did not begin: its host says so, and until it does, or if the start failed,
+/// that is so if it was started before and is not known to have stopped since.
 pub fn vcpus_not_seen(
     c: &Connection,
     backend: &str,
@@ -1268,13 +1269,18 @@ pub fn vcpus_not_seen(
     Ok(c.query_row(
         "SELECT COALESCE(SUM(vcpus * unseen), 0) / CAST(?4 AS REAL) FROM (
             SELECT r.vcpus, MIN(MAX(c.created_ms) - ?3, ?4) AS unseen
-            FROM reservations r JOIN commands c ON c.orb_id = r.orb_id
+            FROM reservations r JOIN orbs o ON o.id = r.orb_id
+            JOIN commands c ON c.orb_id = r.orb_id
             LEFT JOIN commands p ON p.orb_id = c.orb_id AND p.generation = c.generation - 1
             WHERE r.backend_id = ?1 AND r.pool = ?2 AND r.kind = 'running'
                 AND c.created_ms > ?3
                 AND json_extract(c.action_json, '$.kind') IN ('spawn', 'resume')
-                AND COALESCE(json_extract(p.action_json, '$.kind'), '')
-                    NOT IN ('spawn', 'resume')
+                AND COALESCE(
+                    json_extract(c.outcome_json, '$.result.Ok.start') <> 'already_running',
+                    COALESCE(json_extract(p.action_json, '$.kind'), '')
+                            NOT IN ('spawn', 'resume')
+                        OR json_extract(o.observation_json, '$.state.state.kind')
+                            IS NOT 'running')
             GROUP BY r.orb_id)",
         params![
             backend,
@@ -2222,6 +2228,31 @@ pub(crate) mod tests {
             add("running", &slept);
         }
         assert_eq!(seen(20_000), 8.0);
+        // Again after a crash: while it starts, and once its host says how it did.
+        let again = [(Action::Spawn, 1_000), (Action::Spawn, 30_000)];
+        add("running", &again);
+        assert_eq!(seen(30_000), 0.0);
+        let set = |sql: &str| c.execute(sql, []).unwrap();
+        set(
+            "UPDATE orbs SET observation_json = replace(observation_json, 'running', 'uncreated')
+             WHERE rowid = (SELECT max(rowid) FROM orbs)",
+        );
+        assert_eq!(seen(30_000), 4.0);
+        set("UPDATE orbs SET observation_json = replace(observation_json, 'uncreated', 'running')");
+        for (start, counts) in [
+            (StartKind::ExistingDiskColdBoot, 4.0),
+            (StartKind::AlreadyRunning, 0.0),
+        ] {
+            let spawned = ActionResult::Spawned {
+                start,
+                bootstrap_generation: 1,
+                warning: None,
+            };
+            let outcome = serde_json::json!({ "result": { "Ok": spawned } });
+            c.execute("UPDATE commands SET outcome_json = ?1", [js(&outcome)])
+                .unwrap();
+            assert_eq!(seen(30_000), counts);
+        }
         let b = vcpus_not_seen(&c, "fleet", "agent-b", window, 20_000).unwrap();
         assert_eq!(b, 0.0);
     }

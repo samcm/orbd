@@ -631,8 +631,8 @@ message Heartbeat {
   // (Firecracker). Held sleeps are current as of this heartbeat; checkpoints on disk
   // as of the last measurement. An orb not listed frees nothing known.
   repeated WakeRelease wake_releases = 13;
-  // The host's CPU threads, and how busy they are, averaged over two minutes and without
-  // what runs at low priority. 0 threads: not known (just started, or an older agent).
+  // The host's CPU threads, and how busy they are, averaged over two minutes (on Linux
+  // without what runs at low priority). 0 threads: not known (just started, or an older agent).
   uint32 cpu_threads = 14;
   uint32 cpu_busy_percent = 15;
 }

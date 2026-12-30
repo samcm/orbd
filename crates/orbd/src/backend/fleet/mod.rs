@@ -101,9 +101,9 @@ const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the store may take to show all orbs of which an agent has a copy, and if the agent is
 /// removed whatever it says.
 const SHOW: Duration = Duration::from_secs(120);
+const SHOW_FORCED: Duration = Duration::from_secs(15);
 /// From here on a host's load is logged.
 const BUSY_PERCENT: u32 = 80;
-const SHOW_FORCED: Duration = Duration::from_secs(15);
 
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
@@ -130,35 +130,20 @@ impl State {
     /// While a host is busy, logs how busy each one is and what its orbs have booked, every
     /// [`LOAD_WINDOW`]: over time, whether moving orbs that run would help.
     fn log_load(&mut self) {
-        if self.load_logged.is_some_and(|t| t.elapsed() < LOAD_WINDOW) {
-            return;
-        }
-        let there = self.agents.iter().filter(|(_, s)| s.session.is_some());
-        let known: Vec<_> = there
-            .filter_map(|(id, s)| {
-                let (hb, _) = s.heartbeat.as_ref()?;
-                Some((id, load_report(hb)?.busy_percent, hb))
-            })
-            .collect();
-        if !known.iter().any(|(_, busy, _)| *busy >= BUSY_PERCENT) {
-            return;
-        }
-        let said = known.iter().map(|(id, busy, hb)| {
-            let (booked, of) = (
-                hb.reserved.unwrap_or_default(),
-                hb.capacity.unwrap_or_default(),
-            );
-            let gib = |b: u64| b / crate::model::GIB;
-            format!(
-                "{id} {busy}% ({}/{} vCPUs, {}/{} GiB booked)",
-                booked.vcpus,
-                of.vcpus,
-                gib(booked.memory_bytes),
-                gib(of.memory_bytes)
-            )
+        let known = self.agents.iter().filter_map(|(id, s)| {
+            let booked = s.heartbeat.as_ref()?.0.reserved.unwrap_or_default();
+            Some((id, s.load()?.busy_percent, booked))
         });
-        let hosts = said.collect::<Vec<_>>().join(", ");
-        tracing::info!(%hosts, "a host is busy");
+        let known: Vec<_> = known.collect();
+        let due = self.load_logged.is_none_or(|t| t.elapsed() >= LOAD_WINDOW);
+        if !due || known.iter().all(|(_, busy, _)| *busy < BUSY_PERCENT) {
+            return;
+        }
+        let said = known.iter().map(|(id, busy, r)| {
+            let gib = r.memory_bytes / crate::model::GIB;
+            format!("{id} {busy}% ({} vCPUs, {gib} GiB booked)", r.vcpus)
+        });
+        tracing::info!(hosts = %said.collect::<Vec<_>>().join(", "), "a host is busy");
         self.load_logged = Some(Instant::now());
     }
 }
@@ -227,6 +212,15 @@ impl AgentSlot {
             snapshots: HashSet::new(),
             renewed: None,
         }
+    }
+
+    /// None: it did not say, or not lately.
+    fn load(&self) -> Option<LoadReport> {
+        let (hb, at) = self.heartbeat.as_ref()?;
+        (hb.cpu_threads > 0 && at.elapsed() < LOAD_WINDOW).then_some(LoadReport {
+            threads: hb.cpu_threads,
+            busy_percent: hb.cpu_busy_percent,
+        })
     }
 
     /// It has said what it holds since the coordinator started.
@@ -307,7 +301,6 @@ impl FleetBackend {
         };
         let mut state = State {
             restored: db.call(|c| epoch::restored(c)).await?,
-            load_logged: None,
             ..Default::default()
         };
         for row in db.call(|c| registry::load(c)).await? {
@@ -941,14 +934,6 @@ fn disk_report(hb: &pb::Heartbeat) -> crate::model::DiskReport {
     }
 }
 
-/// None: it did not say.
-fn load_report(hb: &pb::Heartbeat) -> Option<LoadReport> {
-    (hb.cpu_threads > 0).then_some(LoadReport {
-        threads: hb.cpu_threads,
-        busy_percent: hb.cpu_busy_percent,
-    })
-}
-
 fn event_type(ev: &pb::agent_event::Event) -> &'static str {
     use pb::agent_event::Event as E;
     match ev {
@@ -1057,7 +1042,7 @@ impl ComputeBackend for FleetBackend {
                         available_bytes: hb.memory_available_bytes,
                         reserve_bytes: hb.memory_reserve_bytes,
                     }),
-                load: slot.heartbeat.as_ref().and_then(|(hb, _)| load_report(hb)),
+                load: slot.load(),
                 has_project_snapshot: request
                     .project_snapshot
                     .as_ref()
@@ -1413,4 +1398,31 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         definitions: definitions.collect(),
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_load_that_is_old_is_not_known() {
+        let db = crate::coordinator::db::test_connection();
+        db.execute(
+            "INSERT INTO agents(id, key_sha256, cert_not_after_ms, enrolled_ms)
+             VALUES ('agent-a', '', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let mut slot = AgentSlot::new(registry::load(&db).unwrap().remove(0));
+        let mut load = |age| {
+            let hb = pb::Heartbeat {
+                cpu_threads: 4,
+                ..Default::default()
+            };
+            slot.heartbeat = Some((hb, Instant::now() - age));
+            slot.load().is_some()
+        };
+        assert!(load(Duration::ZERO));
+        assert!(!load(LOAD_WINDOW));
+    }
 }

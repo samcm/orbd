@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 /// Nothing is said before this much has been seen: a host just started is not known to be idle.
 const MIN_SEEN: Duration = Duration::from_secs(60);
-/// Readings closer together than this are not kept.
-const APART: Duration = Duration::from_secs(1);
 
 /// CPU time since boot, summed over all CPUs, in ticks. They wrap, as macOS's do after some weeks.
-/// Work at low priority (nice, as orbd's own uploads) counts as idle: it gives way to orbs.
+/// On Linux work at low priority (nice, as orbd's own uploads) counts as idle: it gives way to
+/// orbs. macOS does not tell it apart, so there it counts as busy.
 #[derive(Clone, Copy)]
 struct Ticks {
     busy: u32,
@@ -36,10 +35,12 @@ impl Load {
     }
 
     fn note(&mut self, now: Instant, ticks: Ticks) -> Option<u32> {
+        // Without readings in between, the average would be that of a longer time.
         let last = self.seen.back();
-        if last.is_none_or(|(at, _)| now.duration_since(*at) >= APART) {
-            self.seen.push_back((now, ticks));
+        if last.is_some_and(|(at, _)| now.duration_since(*at) > LOAD_WINDOW) {
+            self.seen.clear();
         }
+        self.seen.push_back((now, ticks));
         while self
             .seen
             .get(1)
@@ -51,8 +52,13 @@ impl Load {
         if now.duration_since(since) < MIN_SEEN {
             return None;
         }
-        let busy = u64::from(ticks.busy.wrapping_sub(first.busy));
-        let all = busy + u64::from(ticks.idle.wrapping_sub(first.idle));
+        // Linux's time waiting for disks may go back a little: that is no wrap.
+        let passed = |now: u32, then: u32| {
+            let ticks = now.wrapping_sub(then);
+            (ticks <= u32::MAX / 2).then_some(u64::from(ticks))
+        };
+        let busy = passed(ticks.busy, first.busy)?;
+        let all = busy + passed(ticks.idle, first.idle)?;
         (all > 0).then(|| (busy * 100 / all) as u32)
     }
 }
@@ -86,11 +92,11 @@ fn parse_stat(stat: &str) -> Option<(u32, Ticks)> {
 
 #[cfg(target_os = "macos")]
 fn host_cpu() -> Option<(u32, Ticks)> {
-    let [user, system, idle, nice] = orbd_vm::sysctl::cpu_ticks()?;
+    let [user, system, idle, _] = orbd_vm::sysctl::cpu_ticks()?;
     let threads = u32::try_from(orbd_vm::sysctl::u64("hw.logicalcpu")?).ok()?;
     let ticks = Ticks {
         busy: user.wrapping_add(system),
-        idle: idle.wrapping_add(nice),
+        idle,
     };
     Some((threads, ticks))
 }
@@ -115,23 +121,22 @@ mod tests {
         // Idle from here on.
         assert_eq!(l.note(s(120), at(6000, 6000)), Some(50));
         assert_eq!(l.note(s(180), at(6000, 12000)), Some(0));
-        // A gap (the coordinator was away) is averaged over as a whole.
-        assert_eq!(l.note(s(1180), at(56000, 62000)), Some(50));
-        assert!(l.seen.len() <= 3, "{}", l.seen.len());
+        // The coordinator was away for long: what was before says nothing about now.
+        assert_eq!(l.note(s(1180), at(6000, 112000)), None);
+        assert_eq!(l.note(s(1240), at(12000, 112000)), Some(100));
+        assert_eq!(l.seen.len(), 2);
     }
 
-    /// Readings in quick succession do not pile up, and counters may wrap.
+    /// Counters may wrap; one that goes back a little did not.
     #[test]
-    fn readings_are_few_and_may_wrap() {
-        let (mut l, t0) = (Load::default(), Instant::now());
-        let first = u32::MAX - 100;
-        let mut last = None;
-        for i in 0..4000u32 {
-            let ticks = at(first.wrapping_add(i), i * 3);
-            last = l.note(t0 + Duration::from_millis(50) * i, ticks);
-        }
-        assert_eq!(last, Some(25));
-        assert!(l.seen.len() <= 122, "{}", l.seen.len());
+    fn counters_may_wrap_or_go_back() {
+        let minute = |idle: [u32; 2]| {
+            let (mut l, t0) = (Load::default(), Instant::now());
+            l.note(t0, at(u32::MAX - 100, idle[0]));
+            l.note(t0 + MIN_SEEN, at(899, idle[1]))
+        };
+        assert_eq!(minute([5, 3005]), Some(25));
+        assert_eq!(minute([5, 4]), None);
     }
 
     #[test]

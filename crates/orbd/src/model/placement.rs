@@ -96,7 +96,7 @@ pub const LOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120)
 #[serde(deny_unknown_fields)]
 pub struct LoadReport {
     pub threads: u32,
-    /// Of all threads, averaged over [`LOAD_WINDOW`]. Not what runs at low priority.
+    /// Of all threads, averaged over [`LOAD_WINDOW`]. On Linux, not what runs at low priority.
     pub busy_percent: u32,
 }
 

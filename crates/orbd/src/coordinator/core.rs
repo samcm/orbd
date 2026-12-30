@@ -1625,10 +1625,11 @@ impl Core {
         Ok(used)
     }
 
-    /// How busy a host is, in percent, if that is known: what it reported, and what of its
-    /// orbs that report cannot show yet, as if they used all of their vCPUs. So several orbs
-    /// started at once do not all go to the host that was the least busy before.
-    async fn load(&self, cand: &PlacementCandidate) -> Result<Option<u32>> {
+    /// How busy a host would be with an orb of `vcpus` more, in percent, if that is known: what
+    /// it reported, and that orb and those which that report cannot show yet, as if they used all
+    /// of their vCPUs. So several orbs started at once do not all go to the host that was the
+    /// least busy before, and a small host is not taken for as good as a large one.
+    async fn load(&self, cand: &PlacementCandidate, vcpus: u32) -> Result<Option<u32>> {
         let Some(report) = cand.load else {
             return Ok(None);
         };
@@ -1641,8 +1642,9 @@ impl Core {
             .db
             .call(move |c| store::vcpus_not_seen(c, &b, &p, LOAD_WINDOW, now))
             .await?;
-        let vcpus = started + f64::from(self.arriving(&cand.location, None).vcpus);
-        let unseen = vcpus * 100.0 / f64::from(report.threads.max(1));
+        let arriving = self.arriving(&cand.location, None).vcpus;
+        let unseen =
+            (started + f64::from(arriving + vcpus)) * 100.0 / f64::from(report.threads.max(1));
         Ok(Some(report.busy_percent.saturating_add(unseen as u32)))
     }
 
@@ -2099,7 +2101,7 @@ impl Core {
                     room_score(&cand, &used)
                 };
                 let avoided = avoid.iter().any(|a| same_host(a, &cand.location));
-                let load = self.load(&cand).await?;
+                let load = self.load(&cand, demand.vcpus).await?;
                 fitting.push(Fit {
                     cand,
                     score,
@@ -3388,9 +3390,9 @@ pub(super) struct Fit {
 ///    was created.
 /// 2. Not a host to avoid (one that refused this orb): only among hosts of the same
 ///    kind, so a refusal never moves an orb onto an overflow host.
-/// 3. One that still leaves room to wake its own orbs: without the store they cannot wake
-///    anywhere else, and with it they wake faster there. Ahead of the project snapshot:
-///    missing it costs a new orb a slower first boot.
+/// 3. One that still leaves room to wake the orbs asleep there that are not in the store: they
+///    cannot wake anywhere else. Ahead of the project snapshot: missing it costs a new orb a
+///    slower first boot.
 /// 4. Not one much busier ([`LOAD_MARGIN`]) than the least busy one. One whose load is not
 ///    known passes: it is judged by the rest, as if nobody's were. Ahead of the project
 ///    snapshot: that is the one host that threads of a project would all go to.

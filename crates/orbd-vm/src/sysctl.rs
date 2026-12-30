@@ -58,8 +58,8 @@ pub fn u64(name: &str) -> Option<u64> {
     }
 }
 
-/// CPU time since boot, summed over all CPUs, in ticks that wrap: user, system, idle, nice.
-/// (Not a sysctl on macOS.)
+/// CPU time since boot, summed over all CPUs, in ticks that wrap: user, system, idle, and nice,
+/// which macOS leaves at 0. (Not a sysctl.)
 pub fn cpu_ticks() -> Option<[u32; 4]> {
     unsafe extern "C" {
         fn mach_host_self() -> libc::c_uint;
