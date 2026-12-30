@@ -485,13 +485,18 @@ impl Core {
             Latest::No(r) => return Ok(Next::Failed(r.message)),
         }
         if self.copies_of(orb, v).await?.contains(&e.to) {
+            let Some(store) = store else {
+                return Ok(Next::Failed(match connected {
+                    true => format!("{its} has it, and does without the store now"),
+                    false => format!("{its} has it, and is not connected"),
+                }));
+            };
             let asleep = asleep(orb);
             let memory = match &self.backups {
                 Some(s) => s.stored(orb.id, v).await.ok().and_then(|s| s.memory),
                 None => None,
             };
-            let keeps =
-                asleep && memory.is_some_and(|m| store.is_some_and(|s| s.memory == m.needs));
+            let keeps = asleep && memory.is_some_and(|m| store.memory == m.needs);
             return Ok(match (e.ran && keeps, e.woken) {
                 (true, false) => Next::Wake,
                 (true, true) => Next::Failed(format!("{its} has it, and did not wake it: {last}")),
