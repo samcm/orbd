@@ -43,10 +43,10 @@ docker cp orbd:/var/lib/orbd/backup.key .
 ## Keep programs across hosts
 
 Programs go on only on a host like the one where the orb slept. These must be the same: CPU model,
-microcode, host kernel, Firecracker, and the agent's state directory. If there is no such host, the
-orb starts from its disk. If there is one and it is full, the orb goes to the
-[pool that its own overflows into](setup.md#steer-orbs-with-pools). Without such a pool the wake is
-refused, and the refusal says what you can do.
+microcode, host kernel, Firecracker, and the agent's state directory. If there is no such host, or
+it stays away, the orb starts from its disk. If there is one and it is full, an orb whose
+[pool overflows](setup.md#steer-orbs-with-pools) goes on in the other pool, or else starts from its disk,
+in its own pool first. Without such a pool the wake is refused, and the refusal says what you can do.
 
 Hosts trust the memory that other hosts stored. An agent with `-e ORBD_FOREIGN_MEMORY=refuse` does not:
 there, orbs of other hosts start from their disks.

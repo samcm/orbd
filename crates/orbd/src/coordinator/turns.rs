@@ -100,9 +100,9 @@ pub(super) fn turns(orb: Needs, hosts: &[Host]) -> Vec<Turn<'_>> {
     out.extend(soon(&|h, at_once| at_once && !h.guest));
     out.extend((orb.coming == Some(true)).then(coming));
     // Its own pool also at the price of its programs, if none there could ever keep them.
-    let mut home = copy(&|h| open(h) && !h.guest && !home_is_able);
-    home.extend(fetch(&|h| !h.keeps && !h.guest && !home_is_able));
-    if !only_with_memory {
+    let mut home = copy(&|h| open(h) && !h.keeps && !h.guest);
+    home.extend(fetch(&|h| !h.keeps && !h.guest));
+    if !only_with_memory && !home_is_able {
         out.append(&mut home);
     }
     out.extend(copy(&|h| open(h) && h.keeps && h.guest));
@@ -110,11 +110,18 @@ pub(super) fn turns(orb: Needs, hosts: &[Host]) -> Vec<Turn<'_>> {
     out.extend(soon(&|_, _| true));
     out.extend(orb.coming.map(|_| coming()));
     out.extend(copy(&|h| closed(h) && h.keeps));
-    // Without them. If nobody can ever restore its memory, its disk is all there is.
+    // Without them. Files that only its memory has are given up if none of these hosts can restore
+    // it: one that stayed away for longer than the wait does not count, nor a closed one without
+    // a copy.
     if orb.resumes || orb.unsynced && hosts.iter().any(Host::able) {
         return out;
     }
-    out.append(&mut home);
+    // Its own pool first here too, but it is refused rather than started at that price if only its
+    // own pool could take it.
+    let overflows = |h: &Host| open(h) && h.guest && !h.keeps && (h.copy || h.fetches);
+    if !home_is_able || hosts.iter().any(overflows) {
+        out.append(&mut home);
+    }
     out.extend(copy(&|h| open(h) && !h.keeps && h.guest));
     out.extend(copy(&|h| {
         closed(h) && !h.keeps && (h.guest || !home_is_able)
@@ -203,7 +210,8 @@ mod tests {
             (SYNCED, "over copy lossy", "+h-  +h-  +h-  +h-  +h-"),
             (SYNCED, "over none", "+h-  +h-  +h-  +h-  +h-"),
             (SYNCED, "over none lossy", "+h-  +h-  +h-  +h-  +h-"),
-            // One whose disk may lack some: only if nobody could restore them.
+            // One whose disk may lack some: only if none of the hosts here could restore them. One
+            // that is away (longer than the wait), or closed without a copy, is not one of those.
             (UNSYNCED, "copy", "x    no   x    ..   +h-"),
             (UNSYNCED, "copy lossy", "x-   +h-  +h-  +h-  +h-"),
             (UNSYNCED, "none", "+x   no   +h-  ..   +h-"),
@@ -246,6 +254,12 @@ mod tests {
             // Its own pool is full: the other one also at that price, but not if files may lack.
             (SYNCED, &["a copy full", "o over lossy"], "+o-"),
             (SYNCED, &["a full", "o over copy fetched lossy"], "o-"),
+            // In its own pool first, if neither keeps its programs.
+            (SYNCED, &["a copy full", "h lossy", "o over lossy"], "+h-"),
+            (SYNCED, &["a full", "h copy lossy", "o over lossy"], "h-"),
+            (SYNCED, &["a full", "h lossy full", "o over lossy"], "+o-"),
+            (SYNCED, &["a copy full", "h lossy", "o over"], "+o"),
+            (UNSYNCED, &["a copy full", "h lossy", "o over lossy"], "no"),
             (UNSYNCED, &["a copy full", "o over lossy"], "no"),
             // The CPU of the agent that has it changed.
             (UNSYNCED, &["a copy lossy", "o over"], "+o"),
