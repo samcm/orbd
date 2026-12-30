@@ -176,6 +176,9 @@ pub enum Sleep {
     /// If the write fails or is late, the call returns only once the guest runs on, however
     /// long the VMM takes to end the write: past `ctx`'s deadlines too.
     OrRunOn,
+    /// Its memory is written, for an agent that stops. If that fails or is late, the orb is left
+    /// as it is, paused, with nothing waited for: as after [`Runtime::stand_still`].
+    OrStandStill,
 }
 
 #[derive(Debug, thiserror::Error)]

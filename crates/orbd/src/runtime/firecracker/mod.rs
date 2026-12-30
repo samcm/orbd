@@ -1593,8 +1593,9 @@ impl Runtime for FirecrackerRuntime {
         let manifest = match saved {
             Ok(m) => m,
             Err(e) => {
-                log(ctx, &format!("save failed ({e}); resuming the guest"));
+                log(ctx, &format!("save failed ({e})"));
                 match sleep {
+                    Sleep::OrStandStill => {}
                     Sleep::OrRunOn => {
                         // By now others may write.
                         self.run_on(orb.id, &proc, g).await;

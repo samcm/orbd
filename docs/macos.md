@@ -78,5 +78,5 @@ orbd-netgroup nc -z -G 3 <a machine on your network> <port>
 - Orbs cannot have `/dev/kvm` or restricted egress.
 - They stay on their Mac: they do not go to the [store](store.md) and cannot be moved.
 - launchd gives the agent at most 60 seconds to stop, whatever the plist says. Orbs not saved by then
-  lose their programs. Before you stop the agent, run `orbd orb pause <orb>` for those that run.
+  stand still until the agent runs again. If the Mac restarts before that, they lose their programs.
 - `ORBD_EGRESS_ALLOW` does nothing here. The `pf` rules decide.

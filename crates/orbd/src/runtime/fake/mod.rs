@@ -251,12 +251,11 @@ impl Runtime for FakeRuntime {
 
     async fn inspect(&self, orb: OrbId) -> Result<RuntimeObservation, RuntimeError> {
         fail::fail_point!("fake::inspect", |a| Err(RuntimeError::Other(injected(a))));
-        let mut st = {
+        let st = {
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             self.load(orb)?
         };
         if st.still {
-            st.still = false;
             self.update(orb, |st| {
                 st.still = false;
                 Ok(())
@@ -336,10 +335,13 @@ impl Runtime for FakeRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _sleep: super::Sleep,
+        sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         check_ctx(ctx)?;
+        if sleep == super::Sleep::OrStandStill {
+            self.stand_still(orb.id, ctx).await?;
+        }
         delay("fake::checkpoint_and_stop::delay", ctx).await?;
         // The guest runs on, as after any save that does not come to its end.
         if let Some(ms) = stuck("fake::checkpoint_and_stop::stuck") {
@@ -360,6 +362,7 @@ impl Runtime for FakeRuntime {
                 return Err(RuntimeError::CheckpointFailed("not running".into()));
             }
             st.running = false;
+            st.still = false;
             st.checkpoints.push(checkpoint_generation);
             st.checkpoint_saved_unix_ms
                 .insert(checkpoint_generation, crate::model::unix_ms_now());

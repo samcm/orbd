@@ -128,7 +128,8 @@ DeviceAllow=/dev/net/tun rw
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
 ```
 
-Without `KillMode=process`, a crash of the agent ends its orbs.
+Without `KillMode=process`, a crash of the agent ends its orbs. With it, orbs that a stopping agent could
+not save stand still until the agent runs again.
 
 The host's firewall now sees the orbs' traffic. If orbs have no internet, `orbd doctor` prints the rule
 to add. The same goes for a container with `--network host`.

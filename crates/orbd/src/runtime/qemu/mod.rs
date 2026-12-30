@@ -1504,7 +1504,7 @@ impl Runtime for QemuRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _sleep: super::Sleep,
+        sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         let g = checkpoint_generation;
@@ -1558,8 +1558,10 @@ impl Runtime for QemuRuntime {
         let manifest = match self.save(orb.id, &recipe, g, guest_boot_id, ctx).await {
             Ok(m) => m,
             Err(e) => {
-                log(ctx, &format!("save failed ({e}); resuming the guest"));
-                self.abort_save(orb.id, g, ctx.cleanup_deadline).await;
+                log(ctx, &format!("save failed ({e})"));
+                if sleep != super::Sleep::OrStandStill {
+                    self.abort_save(orb.id, g, ctx.cleanup_deadline).await;
+                }
                 return Err(match e {
                     RuntimeError::Cancelled
                     | RuntimeError::DeadlineExceeded

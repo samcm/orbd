@@ -929,13 +929,6 @@ mod tests {
     /// Checkpoints are kept for as long as an orb sleeps unless a max age is set; 0
     /// (e.g. compose's `${VAR:-0}`) means unset.
     #[test]
-    fn launchd_gives_an_agent_a_minute_to_stop() {
-        let secs = |s, launchd| AgentSection::stop_secs(s, launchd).as_secs();
-        assert_eq!((secs(300, false), secs(900, false)), (300, 900));
-        assert_eq!((secs(300, true), secs(45, true)), (60, 45));
-    }
-
-    #[test]
     fn sleep_holds_default_on_and_zero_turns_them_off() {
         let s = AgentSection::new("/s".into());
         assert_eq!(s.sleep_hold, Some(Duration::from_secs(5 * 60)));

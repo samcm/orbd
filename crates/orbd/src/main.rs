@@ -422,8 +422,8 @@ struct AgentArgs {
     #[arg(long, env = "ORBD_SLEEP_HOLD_MINUTES")]
     sleep_hold_minutes: Option<u64>,
     /// How long the agent may take to stop, saving the memory of its running orbs: what the
-    /// process manager gives it, e.g. Docker's `--stop-timeout`. Orbs not saved 40 seconds
-    /// before that lose their programs. Under macOS's launchd never more than 60.
+    /// process manager gives it, e.g. Docker's `--stop-timeout`. It ends up to 20 seconds
+    /// earlier. Under macOS's launchd it counts on no more than 60.
     #[arg(long, env = "ORBD_STOP_SECS", default_value_t = orbd::config::agent::DEFAULT_STOP_SECS,
           value_parser = clap::value_parser!(u64).range(30..=86400))]
     stop_secs: u64,

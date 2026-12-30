@@ -386,14 +386,19 @@ async fn an_orb_stands_still_for_its_turn_once_its_files_are_synced() {
     assert_eq!(seen, RuntimeObservation::Stopped { checkpoint: None });
 }
 
-/// As above, but the VMM outlives the agent.
+/// The agent has no time left, and Firecracker still writes: nothing waits for that or ends the
+/// VMM. If it outlives the agent, the orb runs on with the next one.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_orb_that_stood_still_runs_on_with_the_next_agent() {
+async fn an_orb_that_a_stopping_agent_cannot_save_is_left_alone() {
     let _one = ONE_AT_A_TIME.lock().await;
     let host = Host::new();
-    let mut orb = host.runs(7, "1", Duration::ZERO);
-    let ctx = within(secs(30));
-    host.rt.stand_still(orb.def.id, &ctx).await.unwrap();
+    let mut orb = host.runs(7, "1", secs(4));
+    let began = Instant::now();
+    let r = host.sleep(&orb, Sleep::OrStandStill, secs(1)).await;
+    assert!(matches!(r, Err(RuntimeError::DeadlineExceeded)), "{r:?}");
+    assert!(began.elapsed() < secs(3), "it waited for the write");
+    assert!(orb.process.try_wait().unwrap().is_none(), "the VMM lives");
+    assert!(orb.vm.lock().unwrap().paused);
     let seen = host.rt.inspect(orb.def.id).await.unwrap();
     assert_eq!(seen, RuntimeObservation::Running);
     host.assert_runs_on(&mut orb).await;
