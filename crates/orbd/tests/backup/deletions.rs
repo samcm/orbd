@@ -322,3 +322,53 @@ fn a_fetch_replaces_an_older_copy() {
     let gone = last("agent-agent-a.log", "deleted this host's copy");
     assert!(gone.is_none_or(|at| at < began));
 }
+
+/// The store hears of an orb's use only while the delete runs: it hears of that too, and the
+/// thread starts over at once. Earlier builds gave the use the number of the delete.
+#[test]
+fn a_use_that_the_store_hears_of_during_the_delete() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    let old = c.orb_id("amp-1");
+    c.kill_agent(A);
+    c.start_agent(A, "fake::delete::delay=return(600000)");
+    c.wait_connected(1);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_marks = true);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let delete = c.dispatch_bg("delete", "amp-1", &[]);
+    c.wait_open_command("amp-1");
+    // It forgets what it was about to say.
+    c.kill_coordinator();
+    s.with(|s| s.fail_marks = false);
+    c.start_coordinator("");
+    used_on(&c, &store, A);
+    let mut used = store.place(&c);
+    c.kill_agent(A);
+    c.start_agent(A, "");
+    assert_ok(&delete.join().unwrap(), "delete");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb");
+    assert_ne!(c.orb_id("amp-1"), old);
+    let deleted = |c: &Cluster| {
+        wait_until(LONG, "that it is deleted, in the store", || {
+            store.deleted(c)
+        });
+    };
+    deleted(&c);
+
+    c.kill_coordinator();
+    used["generation"] = store.place(&c)["generation"].clone();
+    let key = std::fs::read_to_string(c.root().join("coordinator/backup.key")).unwrap();
+    let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
+    let of_it = format!("records/orb-{old}/");
+    let last = store.names(&of_it).into_iter().max().unwrap();
+    let last: u64 = last[of_it.len()..][..12].parse().unwrap();
+    let name = format!("{of_it}{:012}-{}-place", last + 1, "ab".repeat(16));
+    let plain = serde_json::to_vec(&used).unwrap();
+    let sealed = orbd_store::crypto::seal_record(&key, &name, &plain).unwrap();
+    s.with(|s| s.objects.insert(name, sealed.into()));
+    assert!(!store.deleted(&c));
+    c.start_coordinator("");
+    deleted(&c);
+}

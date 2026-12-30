@@ -917,6 +917,10 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
         "SELECT 1 FROM commands WHERE orb_id = ?1 AND status <> 'terminal' AND accepted_ms IS NULL
             AND json_extract(action_json, '$.kind') IN ('spawn', 'resume') AND created_ms > ?2",
     )?;
+    let mut deleting = c.prepare_cached(
+        "SELECT 1 FROM commands WHERE orb_id = ?1 AND status <> 'terminal'
+            AND json_extract(action_json, '$.kind') = 'delete'",
+    )?;
     let mut overruled = c.prepare_cached("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
     let now = unix_ms_now();
     let before = now.saturating_sub(MARK_AFTER.as_millis() as u64) as i64;
@@ -928,7 +932,14 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
         };
         let at = At::of(&orb);
         let ours = match at {
-            At::Deleted => orb.last_issued_generation > last.generation,
+            // Or it heard only of the use before. One that was restored since is not at the agent
+            // that deleted it, or has had later commands, or was put there after the delete.
+            At::Deleted => {
+                orb.last_issued_generation > last.generation
+                    || last.known
+                        && last.at == At::Agent(host(&orb.location))
+                        && last.at_ms <= orb.observation.observed_at_unix_ms
+            }
             _ => last.known,
         };
         // The store knows of something later than this database, as that a deleted orb was
@@ -948,7 +959,9 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
                     _ => now,
                 },
                 at,
-                generation: orb.last_issued_generation,
+                // A delete under way is still to be heard of, as a later one.
+                generation: orb.last_issued_generation
+                    - u64::from(deleting.exists([id.to_string()])?),
                 elsewhere,
             });
         }
