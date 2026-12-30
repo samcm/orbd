@@ -256,6 +256,17 @@ impl Listed {
             );
             out.push(Problem::new(cause.severity, "no_agent_for_type", what).hint(cause.remedy));
         }
+        let agents = || self.agents.iter().filter(|a| a.state != "removed");
+        let into: BTreeMap<_, _> = (self.orb_type_pools.iter())
+            .filter(|t| !t.overflow.is_empty())
+            .filter(|t| agents().all(|a| a.pool.as_ref().is_some_and(|p| *p != t.overflow)))
+            .map(|t| (&t.pool, &t.overflow))
+            .collect();
+        for (pool, to) in into {
+            let what = format!("pool {pool} overflows into {to}, which no agent is in");
+            let done = "if that is not meant, correct `pools`, or ORBD_POOL of an agent".to_owned();
+            out.push(Problem::new(Severity::Info, "overflow_without_agent", what).hint(done));
+        }
         if !named {
             return out;
         }
@@ -656,6 +667,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   agent_closed        an operator closed an agent: it gets no new orbs until it is opened
   pool_unused         an agent or Boat is in a pool that no orb type uses, so it gets no new
                       orbs
+  overflow_without_agent
+                      no agent is in the pool that another overflows into (info)
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
   hosts_not_confirmed a new coordinator makes no new orbs until an operator says that all hosts
@@ -1988,6 +2001,14 @@ mod tests {
         let what = "no agent of pool spot, or desk, which it overflows into, can take new orbs of \
                     type t, u now: not connected: d";
         assert_eq!(lacking(&l), [(Warning, what.into(), "start d".into())]);
+        let kinds = |l: Listed| -> Vec<_> {
+            let all = l.placement_problems().into_iter();
+            all.map(|p| (p.severity, p.kind)).collect()
+        };
+        let none = [(Severity::Info, "overflow_without_agent")];
+        assert_eq!(kinds(over(&[("s", "spot", true, true)])), none);
+        let unsure = [("s", "spot", true, true), ("a", "?", false, false)];
+        assert_eq!(kinds(over(&unsure)), []);
         let nobody = "no agent is known to be in it";
         let start = "start one that can run them with ORBD_POOL=sopt, or correct `pool` of the orb \
                      types";

@@ -48,6 +48,8 @@ const IN_VAIN: Duration = Duration::from_secs(60);
 /// How often a job that waits is told how far it is.
 const TELL: Duration = Duration::from_secs(10);
 
+const YET_TO_CONNECT: &str = "agents that have yet to connect";
+
 pub(super) struct Pulls {
     started: Instant,
     trips: HashMap<OrbId, Trip>,
@@ -55,6 +57,8 @@ pub(super) struct Pulls {
     begun: u64,
     /// Hosts that could not fetch a version of an orb, and why.
     failed: HashMap<OrbId, Vec<Failed>>,
+    /// Jobs that wait for a host: which, and when they were told.
+    pub(super) awaited: HashMap<InvocationId, (Instant, String)>,
 }
 
 impl Default for Pulls {
@@ -64,6 +68,7 @@ impl Default for Pulls {
             trips: HashMap::new(),
             begun: 0,
             failed: HashMap::new(),
+            awaited: HashMap::new(),
         }
     }
 }
@@ -161,8 +166,8 @@ pub(super) struct Hosts {
     /// Why those that are closed can't.
     closed: Vec<String>,
     pub(super) able: Able,
-    /// Whether one that is away or stops now, and will soon be back, can restore its memory.
-    soon: bool,
+    /// One that is away or stops now, will soon be back, and can restore its memory.
+    soon: Option<String>,
     /// Why the last one that tried could not fetch it.
     failed: Option<String>,
 }
@@ -238,7 +243,10 @@ impl Core {
             overflowed,
         } = match self.place_stored(orb, &s, settling, report).await? {
             Ok(Some(p)) => p,
-            Ok(None) => return Ok(Ok(Step::Waiting)),
+            Ok(None) => {
+                self.say_awaited(head, orb, &s).await?;
+                return Ok(Ok(Step::Waiting));
+            }
             Err(no) => return Ok(Err(also(r, &no.message))),
         };
         let bytes = self.wake_headroom(orb) + s.bytes(memory);
@@ -522,8 +530,30 @@ impl Core {
                 Some(m)
             }
             (None, Some(at)) => Some(format!("{at} still fetches the orb from the store")),
-            (None, None) => None,
+            (None, None) => {
+                let awaited = self.pulls.awaited.get(&head.invocation_id);
+                awaited.map(|(_, who)| format!("the orb waited for {who}"))
+            }
         })
+    }
+
+    async fn say_awaited(&mut self, head: &Req, orb: &OrbRecord, s: &Stored) -> Result<()> {
+        let inv = head.invocation_id;
+        let told = self.pulls.awaited.get(&inv);
+        if told.is_some_and(|(t, _)| t.elapsed() < crate::wait(TELL)) {
+            return Ok(());
+        }
+        let own = self.home_pool(orb, &s.record.orb_version()).await?;
+        let over = self.overflow_of(orb, own.as_ref());
+        let mut who = None;
+        for pool in [own.as_ref(), over.as_ref().or(own.as_ref())] {
+            let hosts = self.hosts_for(orb, s, self.settling(), pool).await?;
+            who = who.or(hosts.soon);
+        }
+        let who = who.unwrap_or_else(|| YET_TO_CONNECT.into());
+        self.send_progress(inv, format!("the orb waits for {who}"));
+        self.pulls.awaited.insert(inv, (Instant::now(), who));
+        Ok(())
     }
 
     fn say_how_far(&mut self, head: &Req, orb: OrbId, store: &Handle) {
@@ -592,29 +622,35 @@ impl Core {
                 here.push(at.clone());
             }
         }
-        let back_soon = || {
-            all.iter().any(|(at, h)| {
-                !h.removed
-                    && self.closed(at).is_none()
-                    && fits(h)
-                    && restores(h)
-                    && (h.draining || h.away.is_some_and(|a| a < crate::wait(RESTART)))
-            })
+        let copies = self.copies_of(orb, &version).await?;
+        let back_soon = |(at, h): &(Location, OrbHost)| {
+            let how = match h.away {
+                _ if h.draining => "stops",
+                Some(a) if a < crate::wait(RESTART) => "is away",
+                _ => return None,
+            };
+            // A closed one that has it will do if no other does.
+            let may = self.closed(at).is_none() || copies.contains(at);
+            (!h.removed && may && fits(h) && restores(h))
+                .then(|| format!("{}, which can restore its memory and {how}", name(at)))
         };
-        let soon = s.memory.is_some()
-            && (back_soon()
-                || (settling
-                    && self.may_come(orb.location.backend_id(), &orb.spec.template.target)));
+        let may_come =
+            || settling && self.may_come(orb.location.backend_id(), &orb.spec.template.target);
+        let soon = match s.memory {
+            Some(_) => (all.iter().find_map(back_soon))
+                .or_else(|| may_come().then(|| YET_TO_CONNECT.into())),
+            None => None,
+        };
         let able = if s.memory.is_none() {
             Able::Nowhere
         } else if !here.is_empty() {
             Able::Here(here)
-        } else if soon {
+        } else if soon.is_some() {
             Able::Soon
         } else {
             // A closed one that has it is better than none that keeps its programs.
             let mut able = Able::Nowhere;
-            for at in self.copies_of(orb, &version).await? {
+            for at in copies {
                 let h = self.orb_host(&at, orb);
                 if let Some(c) = self.closed(&at)
                     && h.connected
@@ -699,7 +735,7 @@ impl Core {
         };
         if programs && loses {
             let own = self.hosts_for(orb, s, settling, pool.as_ref());
-            if own.await?.soon {
+            if own.await?.soon.is_some() {
                 return Ok(Ok(None));
             }
             // A closed one of its own pool that has it, or one that fetched it for this.

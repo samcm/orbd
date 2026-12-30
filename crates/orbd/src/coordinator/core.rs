@@ -2919,6 +2919,7 @@ impl Core {
         self.subs.retain(|_, tx| !tx.is_closed());
         let subs = &self.subs;
         self.told_store.retain(|inv, _| subs.contains_key(inv));
+        self.pulls.awaited.retain(|inv, _| subs.contains_key(inv));
         Ok(())
     }
 

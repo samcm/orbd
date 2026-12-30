@@ -3646,7 +3646,25 @@ fn an_orb_waits_for_its_programs_rather_than_overflow() {
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
     std::thread::sleep(Duration::from_secs(3));
     c.start_agent(A, slow);
-    woke_with_its_programs(&c, &job.join().unwrap(), A);
+    let j = job.join().unwrap();
+    woke_with_its_programs(&c, &j, A);
+    let who = "the orb waits for agent-a, which can restore its memory and is away";
+    assert!(said(&j).contains(who), "{}", said(&j));
+
+    // Also if it is closed, as it has the orb. Not back in time, the job says what it waited for.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    c.kill_agent(A);
+    c.wait_connected(2);
+    // Its work ends 6 s after its start.
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    let why = "deadline exceeded: the orb waited for agent-a, which";
+    refused(&c.dispatch("spawn", "amp-1", &short), why);
+    c.start_agent(A, slow);
+    c.wait_connected(3);
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
 
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     stored_on(&c, A);
