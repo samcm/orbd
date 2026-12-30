@@ -3639,33 +3639,20 @@ fn an_orb_waits_for_its_programs_rather_than_overflow() {
         assert_ok(&c.dispatch("spawn", orb, &[]), orb);
     }
     assert_ok(&c.admin(&["agent", "open", A]), "open");
-    let slow = "fake::checkpoint_and_stop::delay=return(6000)";
-
-    c.kill_agent(A);
-    c.wait_connected(2);
-    let job = c.dispatch_bg("spawn", "amp-1", &[]);
-    std::thread::sleep(Duration::from_secs(3));
-    c.start_agent(A, slow);
-    let j = job.join().unwrap();
-    woke_with_its_programs(&c, &j, A);
-    let who = "the orb waits for agent-a, which can restore its memory and is away";
-    assert!(said(&j).contains(who), "{}", said(&j));
 
     // Also if it is closed, as it has the orb. Not back in time, the job says what it waited for.
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-    stored_on(&c, A);
     assert_ok(&c.admin(&["agent", "close", A]), "close");
     c.kill_agent(A);
     c.wait_connected(2);
-    // Its work ends 6 s after its start.
-    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
-    let why = "deadline exceeded: the orb waited for agent-a, which";
-    refused(&c.dispatch("spawn", "amp-1", &short), why);
-    c.start_agent(A, slow);
+    let why =
+        "deadline exceeded: the orb waited for agent-a, which can restore its memory and is away";
+    refused(&c.dispatch("spawn", "amp-1", &SOON), why);
+    c.start_agent(A, "fake::checkpoint_and_stop::delay=return(6000)");
     c.wait_connected(3);
     woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
     assert_ok(&c.admin(&["agent", "open", A]), "open");
 
+    // It stops, is away, and comes back.
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     stored_on(&c, A);
     assert_ok(&c.dispatch("spawn", "amp-4", &[]), "amp-4");
@@ -3676,34 +3663,38 @@ fn an_orb_waits_for_its_programs_rather_than_overflow() {
     std::thread::sleep(Duration::from_secs(1));
     assert!(c.agent_runs(A), "it saves amp-4");
     wait_until(LONG, "the agent to stop", || !c.agent_runs(A));
+    std::thread::sleep(Duration::from_secs(1));
     c.start_agent(A, "");
     woke_with_its_programs(&c, &job.join().unwrap(), A);
 }
 
 /// The network of the agent that fetches an orb drops out for longer than another would wait:
-/// the fetch goes on where it was. No other agent takes the orb, without its programs.
+/// it stays that agent's. No other takes the orb, without its programs.
 #[test]
 fn a_fetch_outlives_a_network_that_drops_out() {
     let store = Store::new("");
     let c = with_another_cpu_beside(&[A, C], 2);
-    let mut c = asleep_in(c, &store, &[A, C], 40, "");
+    let mut c = asleep_in(c, &store, &[A, C], 20, "");
     stored_on(&c, A);
-    // About 2 MiB/s: 20 s.
+    // About 2 MiB/s: 10 s.
     c.start_agent_with(B, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
     c.wait_connected(3);
     lose(&mut c, A);
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
-    std::thread::sleep(Duration::from_secs(8));
+    let arriving = state_dir(&c, B).join("arriving");
+    wait_until(LONG, "the fetch to begin", || {
+        std::fs::read_dir(&arriving).is_ok_and(|d| d.count() > 0)
+    });
     c.signal_agent(B, "STOP");
-    // In its first minute the coordinator waits for everyone.
-    std::thread::sleep(Duration::from_secs(65));
+    // In its first 12 s the coordinator waits for everyone.
+    std::thread::sleep(Duration::from_secs(16));
     c.signal_agent(B, "CONT");
     woke_with_its_programs(&c, &job.join().unwrap(), B);
-    let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
-    let mut all = log.split("fetched an orb from the store;").skip(1);
-    let secs = all.next().unwrap().split("secs=").nth(1).unwrap();
-    let secs: u64 = secs.split_whitespace().next().unwrap().parse().unwrap();
-    assert!(secs >= 65 && all.next().is_none(), "one fetch: {secs} s");
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    let begun = log
+        .matches("an agent fetches an orb from the store")
+        .count();
+    assert_eq!(begun, 1, "{log}");
 }
 
 /// The overflow pool fetched an orb to start it without its programs, too late for the job. The
@@ -3720,10 +3711,9 @@ fn a_copy_in_the_overflow_pool_is_no_reason_to_lose_programs() {
     assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
     c.start_agent_with(C, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
     c.wait_connected(2);
-    // Its work ends 6 s after its start.
-    let short = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    // The fetch takes 10 s.
     let why = "deadline exceeded: agent-c still fetches the orb from the store";
-    refused(&c.dispatch("spawn", "amp-1", &short), why);
+    refused(&c.dispatch("spawn", "amp-1", &SOON), why);
     wait_until(LONG, "the fetch to end, which goes on", || {
         info_of(&c, "amp-1")["copies_on"] == serde_json::json!([C])
     });

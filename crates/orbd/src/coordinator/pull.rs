@@ -683,7 +683,8 @@ impl Core {
     /// Whether to wait, right after the start, for hosts of a new orb's own pool: some may not
     /// have connected yet.
     pub(super) fn own_pool_may_come(&self, o: &Offering) -> bool {
-        self.pulls.started.elapsed() < crate::wait(RECONNECT) && self.may_come(&o.backend_id, &o.spec.target)
+        self.pulls.started.elapsed() < crate::wait(RECONNECT)
+            && self.may_come(&o.backend_id, &o.spec.target)
     }
 
     /// Whether this process has only just started, and may not know much yet.
@@ -1126,9 +1127,7 @@ impl Core {
                 let long = since > crate::wait(RESTART);
                 if since > crate::wait(GONE)
                     && !settling
-                    && (sent
-                        || since > crate::wait(LOST)
-                        || self.another_would(&orb, long).await?)
+                    && (sent || since > crate::wait(LOST) || self.another_would(&orb, long).await?)
                 {
                     self.end_trip(id, Some("it went away".into())).await?;
                 }

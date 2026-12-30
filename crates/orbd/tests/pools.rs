@@ -163,11 +163,15 @@ fn a_full_pool_overflows_into_another() {
 fn new_orbs_do_not_overflow_while_agents_reconnect() {
     let mut c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
     c.kill_agent("base");
+    c.kill_agent("desk");
     c.kill_coordinator();
+    // They wait 10 s for it.
+    c.waits = 1;
     c.start_coordinator("");
+    c.start_agent("desk", "");
     c.wait_connected(1);
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     c.start_agent("base", "");
     assert_ok(&job.join().unwrap(), "amp-1");
     assert_eq!(places(&c), [on("amp-1", "base")]);
@@ -193,19 +197,6 @@ fn overflow_needs_an_agent_that_can_run_the_orb() {
     assert_eq!(
         (c.orb_id("amp-2"), &places(&c)[1]),
         (id, &on("amp-2", "desk"))
-    );
-}
-
-/// Its setting is gone: an agent that still has it does not start as if it had none.
-#[test]
-fn an_agent_with_the_old_overflow_setting_does_not_start() {
-    let mut c = cluster(&[]);
-    c.start_agent_with_env("spare", &[("ORBD_OVERFLOW", "false")]);
-    c.wait_agent_crash("spare", Duration::from_secs(20));
-    let log = std::fs::read_to_string(c.root().join("agent-spare.log")).unwrap();
-    assert!(
-        log.contains("ORBD_OVERFLOW is no longer a setting"),
-        "{log}"
     );
 }
 
@@ -436,21 +427,21 @@ fn a_snapshot_in_another_pool_is_not_used() {
     assert!(m.contains(elsewhere), "{m}");
 }
 
+/// Nor does one with the setting that `pools` replaced, as if it had none.
 #[test]
 fn an_agent_with_an_invalid_pool_does_not_start() {
     let c = Cluster::new(&[], 1);
-    for bad in ["Spot", "a b", "-a", "a,b"] {
+    let gone = ("ORBD_OVERFLOW", "false", "no longer a setting");
+    let bad = ["Spot", "a b", "-a", "a,b"].map(|p| ("ORBD_POOL", p, "invalid pool"));
+    for (key, bad, why) in bad.into_iter().chain([gone]) {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
             .args(["agent", "--state-dir"])
             .arg(c.root().join("bad"))
-            .env("ORBD_POOL", bad)
+            .env(key, bad)
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success() && err.contains("invalid pool"),
-            "{bad}: {err}"
-        );
+        assert!(!out.status.success() && err.contains(why), "{bad}: {err}");
     }
 }
 

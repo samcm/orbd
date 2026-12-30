@@ -2001,6 +2001,8 @@ mod tests {
         let what = "no agent of pool spot, or desk, which it overflows into, can take new orbs of \
                     type t, u now: not connected: d";
         assert_eq!(lacking(&l), [(Warning, what.into(), "start d".into())]);
+        // In neither pool is one, though there is one that could.
+        assert_eq!(lacking(&over(&[("a", D, true, true)]))[0].0, Error);
         let kinds = |l: Listed| -> Vec<_> {
             let all = l.placement_problems().into_iter();
             all.map(|p| (p.severity, p.kind)).collect()
