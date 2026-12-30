@@ -478,7 +478,21 @@ fn private_url(url: &str) -> bool {
 
 impl CoordinatorConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let cfg: Self = load_yaml(path)?;
+        let cfg: Self = load_yaml(path).map_err(|e| {
+            let m = e.to_string();
+            let gone = ["upload_mbit", "download_mbit"];
+            match gone
+                .iter()
+                .any(|k| m.contains(&format!("unknown field `{k}`")))
+            {
+                true => ConfigError::Invalid(format!(
+                    "{m}. `backup.upload_mbit` and `backup.download_mbit` are gone, also as 0: \
+                     remove them. Each agent has its own limit now, ORBD_STORE_UPLOAD_MBIT and \
+                     ORBD_STORE_DOWNLOAD_MBIT; without one there is none"
+                )),
+                false => e,
+            }
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -709,6 +723,17 @@ mod tests {
         let quoted = load_str(&yaml("\"7\"", "'2'", "\"true\"")).unwrap();
         assert_eq!(format!("{plain:?}"), format!("{quoted:?}"));
         assert!(load_str(&yaml("7", "\"two\"", "true")).is_err());
+    }
+
+    #[test]
+    fn the_limits_that_moved_to_the_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orbd.yaml");
+        for gone in ["upload_mbit", "download_mbit"] {
+            std::fs::write(&file, format!("backup:\n  {gone}: 0\n")).unwrap();
+            let e = CoordinatorConfig::load(&file).unwrap_err().to_string();
+            assert!(e.contains("ORBD_STORE_UPLOAD_MBIT"), "{e}");
+        }
     }
 
     /// Id, runtime on the agents or Boat's size, architecture and what it spills to.

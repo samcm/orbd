@@ -631,7 +631,7 @@ pub enum Severity {
 
 pub const PROBLEM_KINDS_HELP: &str = "\
 Problem kinds (stable; `kind` in --json), worst first:
-  agent_disconnected  an agent is gone (error; warning with no orbs)
+  agent_disconnected  an agent is gone (error; warning with no orbs, or none but overflow at rest)
   agent_refuses       an agent has seen a coordinator with a higher epoch and refuses this one
   provider_down       `amp orb provider` does not keep running, so jobs from Amp do not arrive,
                       e.g. because Amp rejects the provider's token
@@ -856,8 +856,11 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             continue;
         }
         if a.state == "disconnected" {
+            // One that only takes the overflow of others may well be off, as a workstation is.
+            let guests = |o: &&OrbJson| o.overflow_agent && o.state != "running";
             let severity = match a.orbs {
                 0 => Severity::Warning,
+                _ if !on.is_empty() && on.iter().all(guests) => Severity::Warning,
                 _ => Severity::Error,
             };
             out.push(
@@ -2131,6 +2134,18 @@ mod tests {
                 NOW - 60_000,
             ),
         ];
+        // A workstation with orbs of another pool may be off, but not while one ran there.
+        for (state, severity) in [("asleep", Severity::Warning), ("running", Severity::Error)] {
+            let mut a = agent("w", "disconnected", 0, 0);
+            a.orbs = 1;
+            let mut o = orb("amp-guest", "w", state, NOW, NOW);
+            o.overflow_agent = true;
+            let got = problems(&[a], &[o], Thresholds::default(), NOW);
+            assert_eq!(
+                (got[0].severity, got[0].kind),
+                (severity, "agent_disconnected")
+            );
+        }
         let got = problems(&agents, &orbs, Thresholds::default(), NOW);
         assert_eq!(
             kinds(&got),
