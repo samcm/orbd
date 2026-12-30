@@ -65,6 +65,8 @@ goes for orbs that wake from the [store](store.md) on another host. `orbd status
   to hosts of pool `desktop` when none of their own can take them. Those that wake from the store do too,
   from their files if their programs cannot be restored there. After the next sleep they prefer their own
   pool again, also at that price.
+  - A host takes them only while it keeps room to wake the largest orb of its own pool.
+  - An orb that ran there, or is not stored yet, waits until that host is back.
 
 First [set the pool on the agents](#change-an-agents-settings), then change `orb_types`. Orbs that exist
 stay where they are.

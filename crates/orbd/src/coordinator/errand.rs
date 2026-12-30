@@ -356,7 +356,7 @@ impl Core {
                  its next wake. Pass --lose-processes to move it anyway"
             ));
         }
-        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool);
+        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool, false);
         match room.await? {
             Ok(_) => Ok(Ok(())),
             Err(r) => no(format!(
@@ -397,12 +397,14 @@ impl Core {
                 _ => format!("{its} does not run such orbs"),
             });
         }
-        let source = match orb.location.stored() {
-            Some(v) => self.home_pool(orb, v).await?,
+        let last = match orb.location.stored() {
+            Some(v) => self.last_pool(orb, v).await?,
             // Not known of an agent that is gone, or was never known here.
-            None => self.belongs(orb, self.orb_host(&orb.location, orb).pool),
+            None => self.orb_host(&orb.location, orb).pool,
         };
-        if !change_pool && (host.pool.is_none() || source != host.pool) {
+        let source = self.belongs(orb, last.clone());
+        // Within the pool that its own overflowed into is no change either.
+        if !change_pool && (host.pool.is_none() || ![&source, &last].contains(&&host.pool)) {
             let from = match orb.location.stored() {
                 Some(_) => "in the store".into(),
                 None => format!("on {}", name(&orb.location)),

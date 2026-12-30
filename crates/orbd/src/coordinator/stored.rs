@@ -145,6 +145,15 @@ impl Core {
         orb: &OrbRecord,
         v: &OrbVersion,
     ) -> Result<Option<PoolId>> {
+        Ok(self.belongs(orb, self.last_pool(orb, v).await?))
+    }
+
+    /// The pool of the agent that stored `orb` as `v`, if that is known.
+    pub(super) async fn last_pool(
+        &self,
+        orb: &OrbRecord,
+        v: &OrbVersion,
+    ) -> Result<Option<PoolId>> {
         let (id, version) = (orb.id, v.clone());
         let was = self.db.call(move |c| {
             let sql = "SELECT pool FROM backups WHERE orb_id = ?1 AND version = ?2";
@@ -152,7 +161,7 @@ impl Core {
             Ok(c.query_row(sql, params![id.to_string(), version.0], get)
                 .optional()?)
         });
-        Ok(self.belongs(orb, was.await?.flatten().map(PoolId::new)))
+        Ok(was.await?.flatten().map(PoolId::new))
     }
 
     /// The pool of `orb`, whose last agent is in `last`: that one, or its type's if that is not
@@ -226,9 +235,12 @@ impl Core {
     /// A host with a copy of `orb`, stored as `v`, that can run a command for it; one that
     /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
     /// the store, is asked only if no other host can take the orb. One that cannot restore its
-    /// memory does not count while any other host can ([`Able`]), with a copy or without. In the
-    /// pool that the orb's overflows into, only one that fetched it for this does, and without
-    /// the memory only if `report.overflows` (`Core::place_stored`).
+    /// memory does not count while any other host can ([`Able`]), with a copy or without.
+    ///
+    /// The host that an orb slept on may always wake it. Only is one in the pool that the orb's
+    /// overflows into not the first choice, unless it fetched the orb for this:
+    /// `Core::place_stored` says when it is its turn (`report`). A start that is to go on where
+    /// the orb was (`report.resumes`) does not ask.
     pub(super) async fn room_at_a_copy(
         &self,
         orb: &OrbRecord,
@@ -265,11 +277,12 @@ impl Core {
             let (host, its) = (self.orb_host(&at, orb), super::hosts::name(&at));
             let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
             let overflowed = overflow.is_some() && host.pool == overflow;
-            let sent = overflowed && self.was_fetched(orb.id, &at).await?;
+            let turn = report.resumes || report.overflows || report.last_resort;
+            let turn = overflowed && (turn || self.was_fetched(orb.id, &at).await?);
             if let (Some(p), Some(pool)) = (&host.pool, &pool)
                 && p != pool
                 && errand.is_none()
-                && !sent
+                && !turn
             {
                 no = away(format!("{its} is in pool {p}, and the orb in {pool}"));
                 continue;
@@ -280,6 +293,7 @@ impl Core {
                 (None, None) => Some(format!("{its} does without the store")),
                 (None, Some(_)) => None,
             };
+            let last_resort = passed_over.is_some();
             if let Some(m) = passed_over.filter(|_| starts && !report.last_resort) {
                 no = away(m);
                 continue;
@@ -291,19 +305,26 @@ impl Core {
                     .as_ref()
                     .is_some_and(|h| Some(&h.memory) != needs)
             });
-            let sent = sent && report.overflows;
-            let told = errand.is_some() || sent || named.is_some_and(|(_, loses)| *loses);
-            if loses.is_some() && keeps && !told {
+            let told = errand.is_some()
+                || overflowed && report.overflows
+                || named.is_some_and(|(_, loses)| *loses);
+            if loses.is_some() && (report.resumes || keeps && !told) {
                 no = away(format!("{its} has the orb, but cannot restore its memory"));
                 continue;
             }
-            let last = (named.is_none(), loses.is_some(), overflowed);
+            let last = (named.is_none(), loses.is_some(), last_resort, overflowed);
             hosts.push((last, at, loses.map(pull::boots_from_disk)));
         }
         // The one first that an operator named, and those that keep its programs.
         hosts.sort_by_key(|(last, ..)| *last);
-        for (_, at, loses) in hosts {
-            match self.room_at(orb, &at, starts).await? {
+        for ((.., overflowed), at, loses) in hosts {
+            let room = match self.room_at(orb, &at, starts).await? {
+                Ok(c) if starts && overflowed && !report.resumes => {
+                    self.room_as_a_guest(orb, c).await?
+                }
+                room => room,
+            };
+            match room {
                 Ok(c) => {
                     report.loses = loses;
                     return Ok(Ok(c));

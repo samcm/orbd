@@ -324,8 +324,8 @@ pub struct OrbHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
-    /// It is connected and stops: it takes nothing any more.
-    pub draining: bool,
+    /// Since when it stops, if it is connected and does: it takes nothing any more.
+    pub draining: Option<std::time::Duration>,
     /// Since when it is not connected, if it was since this process started.
     pub away: Option<std::time::Duration>,
     /// Whether it has the runtime asked about, as it said when it last connected; None if it

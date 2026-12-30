@@ -188,8 +188,8 @@ impl AgentSlot {
 struct Session {
     id: Uuid,
     opened: Instant,
-    /// Announced by heartbeat; a new session (agent restart) starts not draining.
-    draining: bool,
+    /// Since when it stops. Announced by heartbeat; a new session (agent restart) does not.
+    draining: Option<Instant>,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
     cancel: CancellationToken,
     pending_reconcile: HashMap<String, oneshot::Sender<pb::ReconcileResponse>>,
@@ -453,7 +453,7 @@ impl Inner {
         slot.session = Some(Session {
             id,
             opened: Instant::now(),
-            draining: false,
+            draining: None,
             tx,
             cancel: cancel.clone(),
             pending_reconcile: HashMap::new(),
@@ -771,9 +771,9 @@ impl Inner {
                 if let Some(slot) = st.agents.get_mut(agent) {
                     if let Some(s) = slot.session.as_mut()
                         && hb.draining
-                        && !s.draining
+                        && s.draining.is_none()
                     {
-                        s.draining = true;
+                        s.draining = Some(Instant::now());
                         tracing::info!(%agent, "agent is draining");
                         self.emit(BackendEvent::AvailabilityChanged {
                             location: self.location(agent),
@@ -1019,7 +1019,7 @@ impl ComputeBackend for FleetBackend {
                     reason: "agent removed".into(),
                 }
             } else if let Some(s) = slot.session.as_ref() {
-                if s.draining {
+                if s.draining.is_some() {
                     Availability::Draining
                 } else {
                     Availability::Available
@@ -1246,7 +1246,9 @@ impl ComputeBackend for FleetBackend {
         Some(super::OrbHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
-            draining: slot.session.as_ref().is_some_and(|s| s.draining),
+            draining: (slot.session.as_ref())
+                .and_then(|s| s.draining)
+                .map(|t| t.elapsed()),
             away: match (&slot.session, &slot.heartbeat) {
                 (None, Some((_, at))) => Some(at.elapsed()),
                 _ => None,

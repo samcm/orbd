@@ -1920,7 +1920,7 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
     let kind = pb::RuntimeKind::from(*runtime) as i32;
     let hello = slot.hello.as_ref();
     let info = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
-    if slot.session.as_ref().is_none_or(|s| s.draining) {
+    if slot.session.as_ref().is_none_or(|s| s.draining.is_some()) {
         return Some(format!("{agent_id} is not connected"));
     }
     if info.and_then(super::store_host).is_none() {

@@ -37,6 +37,8 @@ const RECLAIM_EVERY: Duration = Duration::from_secs(60);
 /// What must be left of a job to wake an orb: with less, as after a long fetch, it would be cut off
 /// halfway.
 const WAKE: Duration = Duration::from_secs(20);
+/// The same without its memory.
+const BOOT: Duration = Duration::from_secs(30);
 pub(super) const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated dispatch request (see `service`).
@@ -1059,7 +1061,10 @@ impl Core {
         {
             return Ok(step);
         }
-        let mut report = PlacementReport::default();
+        let mut report = PlacementReport {
+            resumes: matches!(head.action, ReqAction::Resume),
+            ..Default::default()
+        };
         // An orb that never started has nothing on its host (its agent said so), so
         // nothing ties it there once that host will not take it: its spawn then places a
         // new incarnation like a new orb, away from every host that refused it. At once
@@ -1202,14 +1207,23 @@ impl Core {
             w.forget(head.invocation_id);
         }
         let left = head.work_deadline_ms.saturating_sub(unix_ms_now());
+        let needs = match orb.as_ref().map(|o| &o.observation.state) {
+            Some(OrbState::Known {
+                state: StableOrbState::Sleeping { .. },
+            }) if report.loses.is_none() => WAKE,
+            Some(OrbState::Known {
+                state: StableOrbState::Sleeping { .. } | StableOrbState::DiskOnlyStopped { .. },
+            }) => BOOT,
+            _ => Duration::ZERO,
+        };
         if spawn
-            && let Some(o) = orb.as_ref().filter(|o| super::pull::asleep(o))
-            && u128::from(left) < crate::wait(WAKE).as_millis()
+            && let Some(o) = &orb
+            && u128::from(left) < crate::wait(needs).as_millis()
         {
             let at = super::hosts::name(plan.to.as_ref().unwrap_or(&o.location));
             let m = format!(
-                "the orb is on {at} now, but this job has only {} s left, too few to wake it. It \
-                 stays asleep: send the message again",
+                "the orb is on {at} now, but this job has only {} s left, too few to start it. \
+                 It is unchanged: send the message again",
                 left / 1000
             );
             let r = refuse(FailureCode::DeadlineExceeded, m);
@@ -1791,6 +1805,7 @@ impl Core {
                         let Some(target) = self.offerings.get(id).cloned() else {
                             continue;
                         };
+                        seen.guest = target.pool != offering.pool;
                         match self
                             .place_new(&target, snap_key.as_ref(), &mut seen, avoid, None)
                             .await?
@@ -1803,7 +1818,7 @@ impl Core {
                                     reason = %first.message,
                                     "spilling a new orb"
                                 );
-                                overflowed = (target.pool != offering.pool)
+                                overflowed = (seen.guest)
                                     .then(|| overflows(&p.0.location, &target.pool, first));
                                 metrics::counter!("orbd_spills_total", "offering" => offering.id.to_string(), "to" => target.id.to_string()).increment(1);
                                 placed = Ok(p);
@@ -1889,11 +1904,8 @@ impl Core {
                 }
                 *report = PlacementReport {
                     snapshot: snapshot_placement,
-                    wake_in_vain: false,
-                    last_resort: false,
-                    overflows: false,
-                    loses: None,
                     overflowed,
+                    ..Default::default()
                 };
                 Ok(Ok(plan))
             }
@@ -1945,7 +1957,7 @@ impl Core {
         let Some(cand) = cand else {
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
-                "the orb's host is unavailable",
+                format!("the orb's host {} is unavailable", super::hosts::name(at)),
             )));
         };
         // An orb with restricted egress never starts where it would run open
@@ -2111,7 +2123,10 @@ impl Core {
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
         for cand in available {
             let used = self.pool_used(&cand, None).await?;
-            let short = shortfalls(&cand, &used, demand);
+            let mut short = shortfalls(&cand, &used, demand);
+            if short.is_empty() && seen.guest {
+                short = self.short_for_its_own(&cand, &used, demand).await?;
+            }
             if short.is_empty() {
                 let room = match only {
                     // It is a wake itself.
@@ -2183,8 +2198,53 @@ impl Core {
         let headroom = self.policy.running_orb_disk_headroom;
         let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
         self.db
-            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &releases))
+            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &releases, None))
             .await
+    }
+
+    /// What `cand` would lack to wake the largest orb of its own pool ([`Self::wake_room`]), asleep
+    /// there or in the store, once it runs a guest, an orb of a pool that overflows into it, that
+    /// needs `demand`. Not to wake all of them: then it would hardly ever take one.
+    async fn short_for_its_own(
+        &self,
+        cand: &PlacementCandidate,
+        used: &store::PoolUse,
+        demand: Resources,
+    ) -> Result<Vec<(FailureCode, String)>> {
+        let b = cand.location.backend_id().to_string();
+        let own = self.offerings.values();
+        let own = own.filter(|o| Some(&o.pool) == cand.pool.as_ref());
+        let own: Vec<_> = own.map(|o| o.id.to_string()).collect();
+        let p = cand.capacity_pool.clone();
+        let headroom = self.policy.running_orb_disk_headroom;
+        let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
+        let room = self
+            .db
+            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &[], Some(&own)))
+            .await?;
+        let mut short = shortfalls(cand, used, plus(demand, room));
+        for (_, why) in &mut short {
+            *why = format!("with room kept to wake an orb of its own pool, {why}");
+        }
+        Ok(short)
+    }
+
+    /// Whether `cand`, which has room for `orb` and a copy of it, has it for a guest.
+    pub(super) async fn room_as_a_guest(
+        &self,
+        orb: &OrbRecord,
+        cand: PlacementCandidate,
+    ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
+        let used = self.pool_used(&cand, Some(orb.id)).await?;
+        let need = self.demand(&orb.spec.template);
+        let short = self.short_for_its_own(&cand, &used, need).await?;
+        Ok(match short.first() {
+            None => Ok(cand),
+            Some((code, _)) => {
+                let its = super::hosts::name(&cand.location);
+                Err(refuse(*code, format!("{its}: {}", describe(&short))))
+            }
+        })
     }
 
     /// Re-seals a queued request's guest env under the new operation id.
@@ -3777,6 +3837,8 @@ pub(super) fn outside_pool(offering: &Offering, host: Option<PoolId>) -> Option<
 /// What placing a new orb found out about the hosts it tried.
 #[derive(Debug, Default)]
 pub(super) struct Seen {
+    /// The orb would be in a pool that its own overflows into.
+    pub(super) guest: bool,
     /// One holds the project snapshot the orb names, available or not, able to run it or
     /// not.
     holder: bool,
@@ -3817,8 +3879,11 @@ pub(super) struct PlacementReport {
     wake_in_vain: bool,
     /// No host can take the orb that should: one that has it and should not may.
     pub(super) last_resort: bool,
-    /// Nor may one of its own pool: one that fetched it to start it without its programs may.
+    /// Nor may one of its own pool: one of the pool that this overflows into may, also without
+    /// its programs.
     pub(super) overflows: bool,
+    /// The orb is to go on where it was, with its programs or not at all.
+    pub(super) resumes: bool,
     /// What to say of an orb that starts without the programs it slept with.
     pub(super) loses: Option<&'static str>,
     /// What to say of a new orb that went to the pool that its own overflows into.

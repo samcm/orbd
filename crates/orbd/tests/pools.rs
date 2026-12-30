@@ -158,6 +158,21 @@ fn a_full_pool_overflows_into_another() {
     );
 }
 
+/// An overflow leaves room to wake an orb of the pool's own, which sleeps there; not to wake all.
+#[test]
+fn an_overflow_leaves_room_for_an_orb_of_the_pool() {
+    let c = overflowing(&[("base", "", 2), ("desk", "spot", 6)], "    pool: spot\n");
+    assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
+    assert_ok(&c.dispatch("pause", "own", &[]), "pause");
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    assert!(places(&c).contains(&on("amp-2", "desk")));
+    let kept = "with room kept to wake an orb of its own pool, ";
+    refused(&c, "amp-3", &[], kept);
+    assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
+}
+
 /// The coordinator restarts, and the overflow pool is back first: new orbs wait for their own.
 #[test]
 fn new_orbs_do_not_overflow_while_agents_reconnect() {
