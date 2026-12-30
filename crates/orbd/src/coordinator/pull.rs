@@ -694,7 +694,8 @@ impl Core {
         let (Some(t), Some(store)) = (self.pulls.trips.get(&orb.id), self.backups.clone()) else {
             return Ok(());
         };
-        if self.pulls.queued(orb.id).is_some() {
+        // Until the store has been read, it shows nothing, and that is not the host's fault.
+        if self.pulls.queued(orb.id).is_some() || !store.is_ready() {
             return Ok(());
         }
         let (id, at, version, memory) = (t.id, t.at.clone(), t.version.clone(), t.memory);

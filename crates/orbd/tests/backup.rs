@@ -2595,10 +2595,18 @@ fn an_orb_wakes_on_another_host() {
         if n == 0 {
             assert!(std::fs::read(disk(&c, to)).unwrap() == was, "the same disk");
         }
-        c.start_agent(from, "");
-        c.wait_connected(2);
+        if n == 1 {
+            c.start_agent(from, "");
+            c.wait_connected(2);
+        }
         assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause where it is");
         wait_backup(&c);
+        if n == 0 {
+            // The old copy goes all the same if the store takes a while to be read.
+            c.kill_coordinator();
+            c.start_coordinator("coordinator::backup::opening=1*sleep(4000)");
+            c.start_agent(from, "");
+        }
         wait_until(LONG, "the old copy gone, and the new one there", || {
             !has_orb(&c, from, id) && info(&c)["copies_on"] == serde_json::json!([to])
         });
@@ -2679,6 +2687,37 @@ fn wake_elsewhere_and_kill(at_agent: bool, point: &str) {
     assert!(has_orb(&c, B, id), "[{point}]");
     let left = std::fs::read_dir(state_dir(&c, B).join("arriving"));
     assert_eq!(left.map_or(0, |d| d.count()), 0, "[{point}] left behind");
+}
+
+/// The coordinator restarts while an agent fetches an orb, and the store takes a while to be read:
+/// the fetch goes on after that. No other host starts the orb, without its programs.
+#[test]
+fn a_fetch_goes_on_once_the_store_is_read() {
+    const C: &str = "agent-c";
+    let store = Store::new("");
+    let agents = [A, B, C];
+    let mut c = Cluster::new(&agents, 4);
+    c.set_agent_yaml(C, OTHER_CPU);
+    let mut c = asleep_in(c, &store, &agents, 2, "");
+    wait_backup(&c);
+    for agent in [A, B] {
+        c.kill_agent(agent);
+    }
+    // What it has on its disk it says late.
+    c.start_agent(B, "agent::session::before_heartbeat=sleep(2000)");
+    c.kill_coordinator();
+    c.start_coordinator("coordinator::pull::begun=return");
+    c.wait_connected(2);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    c.wait_coordinator_crash(LONG);
+    c.start_coordinator("coordinator::backup::opening=1*sleep(4000)");
+    let j = job.join().unwrap();
+    assert_ok(&j, "spawn");
+    let how = "the orb woke from memory, with its programs";
+    assert!(said(&j).contains(how), "{}", said(&j));
+    assert_eq!(info(&c)["agent_id"], B);
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    assert!(!log.contains("could not fetch an orb"), "{log}");
 }
 
 /// No other host may have what is not in the store: the orb waits for its own.

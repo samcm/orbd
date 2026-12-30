@@ -225,6 +225,10 @@ impl Core {
             Some(g) if g.step != Step::Told || g.since.elapsed() < RESEND => return Ok(()),
             _ => {}
         }
+        // It shows nothing until it has been read.
+        if self.settling() && self.backups.as_ref().is_some_and(|b| !b.is_ready()) {
+            return Ok(());
+        }
         let at = at_agent(&k.orb, &k.agent);
         if !self.orb_host(&at, &k.orb).connected || self.fetches_to(k.orb.id, &at) {
             return Ok(()); // told when it is back; or what it fetches replaces this

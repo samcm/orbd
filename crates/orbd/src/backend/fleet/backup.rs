@@ -2073,6 +2073,7 @@ impl Inner {
         let mut wait = Duration::from_secs(5);
         loop {
             let ask = b.now().use_bucket.take();
+            crate::crash_point!("coordinator::backup::opening");
             let r = tokio::select! {
                 r = b.open(&self.db, ask.is_some()) => r.map_err(|e| format!("{e:#}")),
                 _ = self.shutdown.cancelled() => return false,

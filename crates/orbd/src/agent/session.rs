@@ -336,6 +336,7 @@ async fn session_loop(
             .await;
     }
     super::copies::report(sh, None).await?;
+    crate::crash_point!("agent::session::before_heartbeat");
     sh.send_control(heartbeat(sh));
     super::maintenance::ask(sh);
     let every = Duration::from_millis(heartbeat_ms.max(50));
