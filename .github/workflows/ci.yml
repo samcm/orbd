@@ -87,7 +87,7 @@ jobs:
       - run: cargo test --workspace --locked --features orbd/failpoints
         env:
           ORBD_TEST_NFT: "1"
-          RUST_TEST_THREADS: "12"
+          RUST_TEST_THREADS: "8"
 
   # Backups in the two object stores that docs/store.md names, in containers.
   stores:

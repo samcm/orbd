@@ -3367,10 +3367,16 @@ fn copies_make_room() {
 
 const OFF: [(&str, &str); 1] = [("ORBD_STORE", "off")];
 
+/// The agent knows it too, which it hears a moment later: before that, it would start the orb.
 fn stored_on(c: &Cluster, agent: &str) {
+    let db = rusqlite::Connection::open(state_dir(c, agent).join("agent.sqlite")).unwrap();
+    db.busy_timeout(LONG).unwrap();
     wait_until(LONG, "the orb to be stored, with a copy", || {
         let i = info(c);
-        i["stored"] == true && i["copies_on"] == serde_json::json!([agent])
+        let id = i["orb_id"].as_str().unwrap_or_default();
+        let sql = "SELECT COUNT(*) FROM copies WHERE orb_id = ?1";
+        let knows = || db.query_row(sql, [id], |r| r.get::<_, u32>(0)).unwrap() == 1;
+        i["stored"] == true && i["copies_on"] == serde_json::json!([agent]) && knows()
     });
 }
 
