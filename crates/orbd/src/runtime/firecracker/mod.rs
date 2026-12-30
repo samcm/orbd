@@ -56,7 +56,7 @@
 mod api;
 mod guest;
 mod hold;
-mod stored;
+pub(super) mod stored;
 #[cfg(all(test, target_os = "linux"))]
 mod stub;
 
