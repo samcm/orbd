@@ -694,9 +694,17 @@ impl Core {
         let (Some(t), Some(store)) = (self.pulls.trips.get(&orb.id), self.backups.clone()) else {
             return Ok(());
         };
-        // Until the store has been read, it shows nothing, and that is not the host's fault.
-        if self.pulls.queued(orb.id).is_some() || !store.is_ready() {
+        if self.pulls.queued(orb.id).is_some() {
             return Ok(());
+        }
+        match self.latest(orb).await? {
+            Latest::Yes => {}
+            Latest::Asked => return Ok(()),
+            // No job waits for it any more, and it is not the host's fault.
+            Latest::No(r) => {
+                tracing::warn!(orb = %orb.id, at = %name(&t.at), why = %r.message, "an orb is not fetched");
+                return self.end_trip(orb.id, None).await;
+            }
         }
         let (id, at, version, memory) = (t.id, t.at.clone(), t.version.clone(), t.memory);
         // What it has of the orb goes first, and only once this version was shown whole.
@@ -711,7 +719,6 @@ impl Core {
         if asked == Some(Some(false)) {
             return Ok(());
         }
-        // Not open yet, perhaps.
         let Ok(s) = store.stored(orb.id, &version).await else {
             return Ok(());
         };
@@ -859,6 +866,7 @@ impl Core {
                 store::get_orb(c, orb)
             })
             .await?;
+        crate::crash_point!("coordinator::pull::ended");
         if let Some(o) = o {
             self.evaluate_orb(&o).await;
         }

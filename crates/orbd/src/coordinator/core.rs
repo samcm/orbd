@@ -2811,10 +2811,13 @@ impl Core {
             self.finish_req(&req, result).await?;
         }
 
-        // 4. Orbs on their way: repeat unanswered orders, give up what stalls.
-        self.tick_copies().await?;
-        self.tick_trips().await?;
-        self.tick_errands().await?;
+        // 4. Orbs on their way: repeat unanswered orders, give up what stalls. Like jobs, they
+        //    wait until the store has been read; [`Core::latest`] tells what holds after that.
+        if self.hold_jobs.is_none() {
+            self.tick_copies().await?;
+            self.tick_trips().await?;
+            self.tick_errands().await?;
+        }
 
         // 5. Housekeeping and metrics.
         if self.ticks.is_multiple_of(600) {
