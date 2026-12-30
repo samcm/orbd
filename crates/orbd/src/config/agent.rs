@@ -878,6 +878,8 @@ pub struct FakeRuntimeConfig {
     /// Report this filesystem instead of the state directory's real one, so tests do
     /// not depend on the host's free space.
     pub disk: Option<FakeDisk>,
+    /// Report this load, to test placement by it; by default none is reported.
+    pub load: Option<crate::model::LoadReport>,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.
     #[serde(default)]

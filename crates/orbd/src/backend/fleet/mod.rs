@@ -36,8 +36,8 @@ use crate::coordinator::epoch;
 use crate::coordinator::removal::{self, Abilities, Shown, Ties};
 use crate::model::wire;
 use crate::model::{
-    AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    PoolId, Resources, SpecTemplate, unix_ms_now,
+    AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, LOAD_WINDOW, LoadReport,
+    Location, OperationId, PoolId, Resources, SpecTemplate, unix_ms_now,
 };
 use crate::pki::Ca;
 use anyhow::Context;
@@ -101,6 +101,8 @@ const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the store may take to show all orbs of which an agent has a copy, and if the agent is
 /// removed whatever it says.
 const SHOW: Duration = Duration::from_secs(120);
+/// From here on a host's load is logged.
+const BUSY_PERCENT: u32 = 80;
 const SHOW_FORCED: Duration = Duration::from_secs(15);
 
 /// Whether the agent at `at` was removed for good, by the database.
@@ -120,6 +122,45 @@ struct State {
     op_keys: HashMap<OperationId, CommandKey>,
     /// When the database was found to be an old one, until every agent has connected since.
     restored: Option<u64>,
+    /// When the hosts' load was last logged.
+    load_logged: Option<Instant>,
+}
+
+impl State {
+    /// While a host is busy, logs how busy each one is and what its orbs have booked, every
+    /// [`LOAD_WINDOW`]: over time, whether moving orbs that run would help.
+    fn log_load(&mut self) {
+        if self.load_logged.is_some_and(|t| t.elapsed() < LOAD_WINDOW) {
+            return;
+        }
+        let there = self.agents.iter().filter(|(_, s)| s.session.is_some());
+        let known: Vec<_> = there
+            .filter_map(|(id, s)| {
+                let (hb, _) = s.heartbeat.as_ref()?;
+                Some((id, load_report(hb)?.busy_percent, hb))
+            })
+            .collect();
+        if !known.iter().any(|(_, busy, _)| *busy >= BUSY_PERCENT) {
+            return;
+        }
+        let said = known.iter().map(|(id, busy, hb)| {
+            let (booked, of) = (
+                hb.reserved.unwrap_or_default(),
+                hb.capacity.unwrap_or_default(),
+            );
+            let gib = |b: u64| b / crate::model::GIB;
+            format!(
+                "{id} {busy}% ({}/{} vCPUs, {}/{} GiB booked)",
+                booked.vcpus,
+                of.vcpus,
+                gib(booked.memory_bytes),
+                gib(of.memory_bytes)
+            )
+        });
+        let hosts = said.collect::<Vec<_>>().join(", ");
+        tracing::info!(%hosts, "a host is busy");
+        self.load_logged = Some(Instant::now());
+    }
 }
 
 struct AgentSlot {
@@ -266,6 +307,7 @@ impl FleetBackend {
         };
         let mut state = State {
             restored: db.call(|c| epoch::restored(c)).await?,
+            load_logged: None,
             ..Default::default()
         };
         for row in db.call(|c| registry::load(c)).await? {
@@ -751,6 +793,7 @@ impl Inner {
                     }
                     slot.heartbeat = Some((hb, Instant::now()));
                 }
+                st.log_load();
             }
             E::Accepted(a) => {
                 let key = key_of(&a.key)?;
@@ -898,6 +941,14 @@ fn disk_report(hb: &pb::Heartbeat) -> crate::model::DiskReport {
     }
 }
 
+/// None: it did not say.
+fn load_report(hb: &pb::Heartbeat) -> Option<LoadReport> {
+    (hb.cpu_threads > 0).then_some(LoadReport {
+        threads: hb.cpu_threads,
+        busy_percent: hb.cpu_busy_percent,
+    })
+}
+
 fn event_type(ev: &pb::agent_event::Event) -> &'static str {
     use pb::agent_event::Event as E;
     match ev {
@@ -1006,6 +1057,7 @@ impl ComputeBackend for FleetBackend {
                         available_bytes: hb.memory_available_bytes,
                         reserve_bytes: hb.memory_reserve_bytes,
                     }),
+                load: slot.heartbeat.as_ref().and_then(|(hb, _)| load_report(hb)),
                 has_project_snapshot: request
                     .project_snapshot
                     .as_ref()

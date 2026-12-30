@@ -34,6 +34,9 @@ pub struct AgentJson {
     /// The host's available memory and the part the agent keeps (null: not reported).
     pub host_memory_available_bytes: Option<u64>,
     pub host_memory_reserve_bytes: Option<u64>,
+    /// How busy the host's CPU threads are, averaged over two minutes (null: not known).
+    pub host_cpu_threads: Option<u32>,
+    pub host_cpu_busy_percent: Option<u32>,
     /// Null until the agent reports its disk.
     pub disk_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
@@ -71,6 +74,7 @@ impl AgentJson {
         let held = a.reserved.unwrap_or_default();
         let disk = |v: u64| a.disk_reported.then_some(v);
         let mem = |v: u64| (a.memory_available_bytes > 0).then_some(v);
+        let cpu = |v: u32| (a.cpu_threads > 0).then_some(v);
         let fs_room = a
             .disk_free_bytes
             .saturating_sub(a.disk_reserve_bytes)
@@ -98,6 +102,8 @@ impl AgentJson {
             memory_unbooked_bytes: cap.memory_bytes.saturating_sub(held.memory_bytes),
             host_memory_available_bytes: mem(a.memory_available_bytes),
             host_memory_reserve_bytes: mem(a.memory_reserve_bytes),
+            host_cpu_threads: cpu(a.cpu_threads),
+            host_cpu_busy_percent: cpu(a.cpu_busy_percent),
             disk_total_bytes: disk(a.disk_total_bytes).filter(|t| *t > 0),
             disk_free_bytes: disk(a.disk_free_bytes),
             disk_reserve_bytes: disk(a.disk_reserve_bytes),
@@ -473,12 +479,16 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
             ),
             _ => String::new(),
         };
+        let cpu = match (a.host_cpu_busy_percent, a.host_cpu_threads) {
+            (Some(busy), Some(threads)) => format!(" (host {busy}% busy, {threads} threads)"),
+            _ => String::new(),
+        };
         let store = match &a.no_store {
             Some(why) => format!("\tno store: {why}"),
             None => String::new(),
         };
         out.push_str(&format!(
-            "{}\t{state}\t{} orbs ({} running)\tvCPUs {}/{}\tmemory {}/{}{host_mem}\t{disk}\t\
+            "{}\t{state}\t{} orbs ({} running)\tvCPUs {}/{}{cpu}\tmemory {}/{}{host_mem}\t{disk}\t\
              certificate expires in {days}d{store}\n",
             a.agent_id,
             a.orbs,
@@ -1692,6 +1702,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 ),
                 format!("{}/{}", a.running_orbs, a.orbs),
                 format!("{}/{}", a.vcpus_booked, a.vcpus),
+                a.host_cpu_busy_percent
+                    .map_or("-".into(), |b| format!("{b}%")),
                 format!(
                     "{}/{}",
                     gib_short(a.memory_booked_bytes),
@@ -1709,6 +1721,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         "STATE",
         "RUNNING/ORBS",
         "VCPUS",
+        "CPU BUSY",
         "MEMORY BOOKED",
         "HOST MEM FREE",
         "DISK FREE",
@@ -1831,6 +1844,8 @@ mod tests {
             memory_unbooked_bytes: 46 * G,
             host_memory_available_bytes: None,
             host_memory_reserve_bytes: None,
+            host_cpu_threads: None,
+            host_cpu_busy_percent: None,
             disk_total_bytes: Some(900 * G),
             disk_free_bytes: Some(free),
             disk_reserve_bytes: Some(reserve),

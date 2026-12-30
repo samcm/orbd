@@ -1254,6 +1254,38 @@ pub fn pool_used(
     )?)
 }
 
+/// The vCPUs of a pool's orbs that began to run less than `window` before `now`, each less the
+/// part of the window that it has run: what an average over the window does not show yet. A
+/// start of an orb that was started before is not one: it ran already.
+pub fn vcpus_not_seen(
+    c: &Connection,
+    backend: &str,
+    pool: &str,
+    window: std::time::Duration,
+    now: u64,
+) -> Result<f64> {
+    let window = window.as_millis() as u64;
+    Ok(c.query_row(
+        "SELECT COALESCE(SUM(vcpus * unseen), 0) / CAST(?4 AS REAL) FROM (
+            SELECT r.vcpus, MIN(MAX(c.created_ms) - ?3, ?4) AS unseen
+            FROM reservations r JOIN commands c ON c.orb_id = r.orb_id
+            LEFT JOIN commands p ON p.orb_id = c.orb_id AND p.generation = c.generation - 1
+            WHERE r.backend_id = ?1 AND r.pool = ?2 AND r.kind = 'running'
+                AND c.created_ms > ?3
+                AND json_extract(c.action_json, '$.kind') IN ('spawn', 'resume')
+                AND COALESCE(json_extract(p.action_json, '$.kind'), '')
+                    NOT IN ('spawn', 'resume')
+            GROUP BY r.orb_id)",
+        params![
+            backend,
+            pool,
+            now.saturating_sub(window) as i64,
+            window as i64
+        ],
+        |r| r.get(0),
+    )?)
+}
+
 /// Every pool of `backend` that holds reservations.
 pub fn pools(c: &Connection, backend: &str) -> Result<Vec<(String, PoolUse)>> {
     let mut st = c.prepare(&format!(
@@ -2140,6 +2172,58 @@ pub(crate) mod tests {
             "faulted"
         );
         assert_eq!(observed(&c, f).state, faulted);
+    }
+
+    /// Orbs count as not seen from when they begin to run until they have run for the whole
+    /// window, less and less; one that runs and is started again (its thread goes on) does not.
+    #[test]
+    fn orbs_that_just_began_to_run_are_not_seen_yet() {
+        let c = crate::coordinator::db::test_connection();
+        let running = OrbState::known(StableOrbState::Running);
+        let window = std::time::Duration::from_millis(1_000);
+        let add = |kind: &str, commands: &[(Action, u64)]| {
+            let id = orb(&c, &running, 0);
+            c.execute(
+                "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes,
+                    disk_bytes, kind) VALUES (?1, 'fleet', 'agent-a', 4, 0, 0, ?2)",
+                params![id.to_string(), kind],
+            )
+            .unwrap();
+            for (n, (action, at)) in commands.iter().enumerate() {
+                let generation = n as u64 + 1;
+                command(&c, id, generation, action, refused(), &running);
+                c.execute(
+                    "UPDATE commands SET created_ms = ?3 WHERE orb_id = ?1 AND generation = ?2",
+                    params![id.to_string(), generation as i64, *at as i64],
+                )
+                .unwrap();
+            }
+        };
+        let seen = |now| vcpus_not_seen(&c, "fleet", "agent-a", window, now).unwrap();
+        // It has run for long, and its thread goes on; it no longer runs.
+        add("running", &[(Action::Spawn, 1_000), (Action::Spawn, 9_990)]);
+        add("stopped", &[(Action::Spawn, 9_990)]);
+        assert_eq!(seen(10_000), 0.0);
+        add("running", &[(Action::Spawn, 9_900), (Action::Spawn, 9_990)]);
+        assert_eq!(seen(9_900), 4.0);
+        assert_eq!(seen(10_400), 2.0);
+        assert_eq!(seen(10_900), 0.0);
+        // Awake again, by its thread or after a move.
+        let pause = Action::Pause {
+            publish_snapshot: None,
+            keep_running: false,
+        };
+        for wake in [Action::Spawn, Action::Resume] {
+            let slept = [
+                (Action::Spawn, 1_000),
+                (pause.clone(), 2_000),
+                (wake, 20_000),
+            ];
+            add("running", &slept);
+        }
+        assert_eq!(seen(20_000), 8.0);
+        let b = vcpus_not_seen(&c, "fleet", "agent-b", window, 20_000).unwrap();
+        assert_eq!(b, 0.0);
     }
 
     /// An orb that its host saved for a restart runs again only where it is recorded to be, and

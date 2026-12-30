@@ -109,6 +109,11 @@ impl Admin for AdminService {
                         .heartbeat
                         .as_ref()
                         .map_or(0, |(hb, _)| hb.memory_available_bytes),
+                    cpu_threads: s.heartbeat.as_ref().map_or(0, |(hb, _)| hb.cpu_threads),
+                    cpu_busy_percent: s
+                        .heartbeat
+                        .as_ref()
+                        .map_or(0, |(hb, _)| hb.cpu_busy_percent),
                     memory_reserve_bytes: s
                         .heartbeat
                         .as_ref()

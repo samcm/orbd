@@ -56,7 +56,8 @@ on their host: they do not go to the [store](store.md) and cannot be moved.
 
 ## Steer orbs with pools
 
-New orbs go to the host with the most room.
+New orbs go to the host with the most room, but not to one that is much busier than another. The same
+goes for orbs that wake from the [store](store.md) on another host. `orbd status` shows how busy each is.
 
 - **Overflow:** a host with `-e ORBD_OVERFLOW=true` gets new orbs only when no other has room. Use it for
   a laptop.

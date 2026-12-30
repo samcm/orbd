@@ -100,6 +100,14 @@ pub fn fake_type(id: &str, vcpus: u32, memory_mib: u64, more: &str) -> String {
     )
 }
 
+/// A config file for an agent whose host reports this load.
+pub fn with_load(threads: u32, busy_percent: u32) -> String {
+    format!(
+        "runtime:\n  fake:\n    disk: {{ free_gib: 1000, total_gib: 2000 }}\n    \
+         load: {{ threads: {threads}, busy_percent: {busy_percent} }}\n"
+    )
+}
+
 impl Cluster {
     /// Writes configs for a coordinator and the given agents, each agent with room for
     /// `agent_orbs` orbs of the test offering.

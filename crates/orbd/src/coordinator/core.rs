@@ -1625,6 +1625,27 @@ impl Core {
         Ok(used)
     }
 
+    /// How busy a host is, in percent, if that is known: what it reported, and what of its
+    /// orbs that report cannot show yet, as if they used all of their vCPUs. So several orbs
+    /// started at once do not all go to the host that was the least busy before.
+    async fn load(&self, cand: &PlacementCandidate) -> Result<Option<u32>> {
+        let Some(report) = cand.load else {
+            return Ok(None);
+        };
+        let (b, p) = (
+            cand.location.backend_id().to_string(),
+            cand.capacity_pool.clone(),
+        );
+        let now = unix_ms_now();
+        let started = self
+            .db
+            .call(move |c| store::vcpus_not_seen(c, &b, &p, LOAD_WINDOW, now))
+            .await?;
+        let vcpus = started + f64::from(self.arriving(&cand.location, None).vcpus);
+        let unseen = vcpus * 100.0 / f64::from(report.threads.max(1));
+        Ok(Some(report.busy_percent.saturating_add(unseen as u32)))
+    }
+
     /// What a running orb of `spec` reserves on its host. Disk is headroom, not the disk
     /// size: room to grow (at most to its size) plus, for memory-preserving sleep, its
     /// next memory checkpoint. What it has already written is in the host's free space.
@@ -2078,9 +2099,11 @@ impl Core {
                     room_score(&cand, &used)
                 };
                 let avoided = avoid.iter().any(|a| same_host(a, &cand.location));
+                let load = self.load(&cand).await?;
                 fitting.push(Fit {
                     cand,
                     score,
+                    load,
                     leaves_wake_room,
                     avoided,
                 });
@@ -3337,6 +3360,10 @@ pub(super) fn plus(a: Resources, b: Resources) -> Resources {
     }
 }
 
+/// Hosts whose loads differ by no more, in percent of a host, are as good as equally busy: less
+/// is noise, and would send orbs away from the host with the most room or the project snapshot.
+const LOAD_MARGIN: u32 = 20;
+
 /// A host that fits a new orb, as [`choose`] ranks it.
 #[derive(Clone, Debug)]
 pub(super) struct Fit {
@@ -3344,6 +3371,8 @@ pub(super) struct Fit {
     /// [`room_score`]; for a host that keeps its wake room, with that room counted as
     /// taken, so hosts are ranked by what they have left beyond their own orbs' wakes.
     pub score: u64,
+    /// `Core::load`.
+    pub load: Option<u32>,
     /// Whether the host still fits the largest wake of the orbs recently asleep or
     /// stopped on it (the room `wake_room` gives) once it takes the new orb.
     pub leaves_wake_room: bool,
@@ -3362,8 +3391,11 @@ pub(super) struct Fit {
 /// 3. One that still leaves room to wake its own orbs: without the store they cannot wake
 ///    anywhere else, and with it they wake faster there. Ahead of the project snapshot:
 ///    missing it costs a new orb a slower first boot.
-/// 4. One holding the project snapshot the orb names (`wants_snapshot`).
-/// 5. The most room ([`Fit::score`]); ties by location.
+/// 4. Not one much busier ([`LOAD_MARGIN`]) than the least busy one. One whose load is not
+///    known passes: it is judged by the rest, as if nobody's were. Ahead of the project
+///    snapshot: that is the one host that threads of a project would all go to.
+/// 5. One holding the project snapshot the orb names (`wants_snapshot`).
+/// 6. The most room ([`Fit::score`]); ties by location.
 ///
 /// Returns the host, and whether tier 3 passed over a host holding the snapshot for
 /// one without it (a miss counted as `wake_room`).
@@ -3381,6 +3413,10 @@ pub(super) fn choose(mut fitting: Vec<Fit>, wants_snapshot: bool) -> (PlacementC
                 .iter()
                 .any(|f| !f.leaves_wake_room && f.cand.has_project_snapshot);
         fitting.retain(|f| f.leaves_wake_room);
+    }
+    if let Some(least) = fitting.iter().filter_map(|f| f.load).min() {
+        let most = least.saturating_add(LOAD_MARGIN);
+        fitting.retain(|f| f.load.is_none_or(|l| l <= most));
     }
     // Snapshots are host-local: a new orb elsewhere starts from the base image.
     if wants_snapshot && fitting.iter().any(|f| f.cand.has_project_snapshot) {
@@ -3673,7 +3709,7 @@ enum SnapshotPlacement {
     /// On a host of a backend without project snapshots (e.g. Boat).
     Unsupported,
     /// Elsewhere: the hosts holding it could not take the orb (full, unavailable,
-    /// overflow, or unable to run its offering).
+    /// overflow, or unable to run its offering), or are much busier than others.
     Elsewhere,
     /// Elsewhere: a host holding it could take the orb, but only by using the room it
     /// keeps to wake its own orbs ([`choose`]).
@@ -4005,6 +4041,7 @@ mod tests {
                 reserve_bytes: 50 * GIB,
             }),
             memory: None,
+            load: None,
             has_project_snapshot: false,
             overflow: false,
             pool: None,
@@ -4054,6 +4091,7 @@ mod tests {
         Fit {
             cand,
             score,
+            load: None,
             leaves_wake_room,
             avoided: false,
         }
@@ -4159,6 +4197,33 @@ mod tests {
         assert_eq!(pool(&c), "refused");
     }
 
+    /// A host much busier than the least busy one is left out: ahead of the snapshot and of
+    /// room, not of wake room. Within the margin loads count as equal, and one that is not
+    /// known neither wins by that nor loses.
+    #[test]
+    fn new_orbs_avoid_hosts_much_busier_than_others() {
+        let at = |load: Option<u32>, mut f: Fit| {
+            f.load = load;
+            f
+        };
+        let chosen = |fits: Vec<Fit>| pool(&choose(fits, true).0).to_owned();
+        let idle = || at(Some(10), fit("idle", 100, true, false, false));
+        let holder = |load| at(load, fit("holder", 900, true, true, false));
+        assert_eq!(chosen(vec![holder(Some(31)), idle()]), "idle");
+        assert_eq!(chosen(vec![holder(Some(30)), idle()]), "holder", "margin");
+        assert_eq!(chosen(vec![holder(None), idle()]), "holder", "not known");
+        let poor = || at(None, fit("poor", 50, true, false, false));
+        assert_eq!(chosen(vec![poor(), idle()]), "idle", "not taken for idle");
+        // The one that is not known does not save the busy one, nor is it alone preferred.
+        let busy = || at(Some(90), fit("busy", 900, true, true, false));
+        assert_eq!(chosen(vec![busy(), poor(), idle()]), "idle");
+        assert_eq!(chosen(vec![busy(), poor()]), "busy");
+        // Not busy, but it could then not wake its own orbs.
+        let tight = at(Some(10), fit("tight", 900, false, false, false));
+        assert_eq!(chosen(vec![busy(), tight]), "busy");
+        assert_eq!(chosen(vec![busy()]), "busy", "never refused");
+    }
+
     /// Among fitting hosts the one with more room wins, room being the scarcer of free
     /// memory and usable disk, each as a fraction of the host's: a host with more free
     /// memory but a filling disk loses to one whose disk has room.
@@ -4189,6 +4254,7 @@ mod tests {
                     reserve_bytes: 44 * gib,
                 }),
                 memory: None,
+                load: None,
                 has_project_snapshot: false,
                 overflow: false,
                 pool: None,
@@ -4259,6 +4325,7 @@ mod tests {
                 demand: Resources::default(),
                 disk: None,
                 memory: None,
+                load: None,
                 has_project_snapshot: false,
                 overflow: false,
                 pool: None,
@@ -4399,6 +4466,7 @@ mod tests {
                 available_bytes: available_gib * GIB,
                 reserve_bytes: 8 * GIB,
             }),
+            load: None,
             has_project_snapshot: false,
             overflow: false,
             pool: None,

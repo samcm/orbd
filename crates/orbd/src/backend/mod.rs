@@ -91,6 +91,8 @@ pub struct PlacementCandidate {
     pub disk: Option<crate::model::DiskReport>,
     /// The location's memory as last reported; None when it does not report it.
     pub memory: Option<crate::model::MemoryReport>,
+    /// How busy the location is as last reported; None if that is not known.
+    pub load: Option<crate::model::LoadReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
     /// The location takes new orbs only when no other location of its pool fits them.

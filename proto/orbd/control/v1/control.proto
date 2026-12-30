@@ -631,6 +631,10 @@ message Heartbeat {
   // (Firecracker). Held sleeps are current as of this heartbeat; checkpoints on disk
   // as of the last measurement. An orb not listed frees nothing known.
   repeated WakeRelease wake_releases = 13;
+  // The host's CPU threads, and how busy they are, averaged over two minutes and without
+  // what runs at low priority. 0 threads: not known (just started, or an older agent).
+  uint32 cpu_threads = 14;
+  uint32 cpu_busy_percent = 15;
 }
 
 message WakeRelease {
@@ -943,6 +947,9 @@ message AgentInfo {
   string no_store = 21;
   // Orbs it has files of and no record.
   repeated OrbDiskUsage no_record = 23;
+  // As in its latest heartbeat.
+  uint32 cpu_threads = 25;
+  uint32 cpu_busy_percent = 26;
 }
 
 message ListAgentsResponse {

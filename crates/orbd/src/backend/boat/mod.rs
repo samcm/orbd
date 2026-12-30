@@ -292,6 +292,7 @@ impl ComputeBackend for BoatBackend {
             capacity_ceiling: self.ceiling,
             demand: request.resources,
             memory: None,
+            load: None,
             disk: Some(DiskReport {
                 free_bytes: self.ceiling.disk_bytes,
                 total_bytes: self.ceiling.disk_bytes,

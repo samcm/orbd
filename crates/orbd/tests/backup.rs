@@ -3313,6 +3313,27 @@ fn files_go_for_what_the_store_has() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
 
+/// It has to be fetched wherever it goes, so it goes where it runs best; at home it need not be.
+#[test]
+fn a_stored_orb_wakes_on_the_less_busy_of_other_hosts() {
+    let store = Store::new("");
+    let all = [A, B, "agent-c"];
+    let mut c = Cluster::new(&all, 4);
+    for (id, busy) in all.into_iter().zip([95, 90, 10]) {
+        c.set_agent_yaml(id, &with_load(16, busy));
+    }
+    let mut c = asleep_in(c, &store, &all, 6, "");
+    wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn at home");
+    assert_eq!(info(&c)["agent_id"], A);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_backup(&c);
+    c.kill_agent(A);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn elsewhere");
+    assert_eq!(info(&c)["agent_id"], "agent-c");
+}
+
 /// Copies count as free space: a new orb that needs it gets it, if the store shows that it has all
 /// of theirs; else the orb is refused, and no copy goes. Needs util-linux's `fallocate`.
 #[test]
