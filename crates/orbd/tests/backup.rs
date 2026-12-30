@@ -2823,6 +2823,34 @@ fn move_and_restart(at: &str) {
     assert!(!log.contains("an orb was not moved"), "[{at}] {log}");
 }
 
+/// The store accepts requests after a restart, and never answers: an orb that has yet to be stored
+/// does not wait for it for long.
+#[test]
+fn a_move_and_a_silent_store() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = LONG * 10);
+    let mut mover = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["orb", "move", "amp-1", "--to", B, "--config"])
+        .arg(c.root().join("coordinator.yaml"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(LONG, "it to be asleep", || info(&c)["state"] == "asleep");
+    assert_eq!(info(&c)["stored"], false);
+    s.with(|s| s.hold = Some(String::new()));
+    c.kill_coordinator();
+    let _ = mover.wait();
+    c.start_coordinator("");
+    wait_until(LONG * 3 / 2, "it to run again", || {
+        info(&c)["state"] == "running"
+    });
+    assert_eq!(info(&c)["agent_id"], A);
+}
+
 /// The agent that has it by then does not come back: the orb is woken elsewhere, and nobody is
 /// told that it was moved.
 #[test]
