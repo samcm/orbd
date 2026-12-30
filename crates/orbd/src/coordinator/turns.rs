@@ -57,7 +57,7 @@ pub(super) enum Turn<'a> {
 
 impl Host {
     /// It keeps the programs once it has room, or is open or back.
-    pub(super) fn able(&self) -> bool {
+    fn able(&self) -> bool {
         self.keeps
             && match self.is {
                 Is::Open => self.fetches || self.copy,

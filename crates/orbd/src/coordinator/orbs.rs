@@ -247,20 +247,15 @@ impl Orbs for OrbsService {
         .await
     }
 
-    async fn leave_agent(
+    async fn drain_agent(
         &self,
-        request: Request<pb::LeaveAgentRequest>,
-    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
-        let r = request.into_inner();
-        ours(&self.live().await?, &r.amp_orb_id)?;
-        let amp_orb_id = self.named(&r.amp_orb_id).await?;
-        self.ask(|reply| Msg::LeaveAgent {
-            amp_orb_id,
-            from: AgentId::new(r.agent_id),
-            lose_processes: r.lose_processes,
-            reply,
-        })
-        .await
+        request: Request<pb::DrainAgentRequest>,
+    ) -> Result<Response<pb::DrainAgentResponse>, Status> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let msg = Msg::DrainAgent(request.into_inner(), reply);
+        let gone = || Status::unavailable("the coordinator stopped or failed meanwhile");
+        self.core.send(msg).await.map_err(|_| gone())?;
+        Ok(Response::new(answer.await.map_err(|_| gone())?))
     }
 
     async fn cancel_move(

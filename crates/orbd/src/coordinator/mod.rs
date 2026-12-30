@@ -16,12 +16,12 @@
 pub(crate) mod clock;
 mod core;
 pub(crate) mod db;
+mod draining;
 pub(crate) mod epoch;
 mod errand;
 mod found;
 mod freeing;
 mod hosts;
-mod leaving;
 mod logs;
 pub mod orbs;
 mod pull;

@@ -4001,6 +4001,14 @@ fn an_agent_is_drained() {
     let mut c = Cluster::new(&[A, B, C], 4);
     c.set_agent_yaml(C, OTHER_CPU);
     let mut c = running_beside(c, &store, &[B, C], &["amp-2", "amp-3"]);
+    // It measures what orbs have on its disk as it starts. What fakes have is elsewhere.
+    c.kill_agent(A);
+    let its = state_dir(&c, A)
+        .join("orbs")
+        .join(c.orb_id("amp-1").to_string());
+    std::fs::create_dir_all(&its).unwrap();
+    make_disk(&its.join("disk"), 2);
+    c.start_agent(A, "");
     // Room for one more there.
     c.kill_agent(B);
     c.start_agent_with(B, "", &[("ORBD_CAPACITY_VCPUS", "2")]);
@@ -4010,9 +4018,10 @@ fn an_agent_is_drained() {
     refused(&j, "agent-a is not empty");
     for what in [
         "agent-a is closed since",
-        "amp-2: it is on agent-b, and runs",
-        "amp-3 stays\n",
-        "  amp-3: no other agent can take it: no host has capacity",
+        " of 3: amp-1 (0.0G) is off agent-a\n",
+        " of 3: amp-2 is off agent-a\n",
+        "amp-3 stays: no other agent can take it: no host has capacity",
+        "  amp-3: no other agent can take it",
         "--lose-processes",
     ] {
         assert!(j.stdout.contains(what), "{what}: {}", j.stdout);
@@ -4029,10 +4038,13 @@ fn an_agent_is_drained() {
     let j = c.admin(&["agent", "drain", A, "--lose-processes"]);
     println!("{}{}", j.stdout, j.stderr);
     assert_ok(&j, "drain");
-    assert!(
-        j.stdout
-            .ends_with("agent-a is empty: it can be switched off")
-    );
+    let next = "agent-a is empty. Before you switch it off:";
+    assert!(j.stdout.contains(next), "{}", j.stdout);
+    // Nothing is left there that could wake.
+    for orb in ["amp-1", "amp-2", "amp-3"] {
+        let copies = info_of(&c, orb)["copies_on"].to_string();
+        assert!(!copies.contains(A), "{orb}: {copies}");
+    }
     assert_ok(&c.admin(&["agent", "remove", A]), "remove");
     c.kill_agent(A);
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "it runs, or wakes");
@@ -4041,8 +4053,8 @@ fn an_agent_is_drained() {
     woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), B);
 }
 
-/// Ctrl-C stops it after the present move. Run again, it goes on, also when the coordinator died
-/// in between. There is only the pool that its own overflows into.
+/// Ctrl-C stops it after the present move, and `agent open` at once. Run again, it goes on, also
+/// when the coordinator died in between. There is only the pool that its own overflows into.
 #[test]
 fn a_drain_goes_on() {
     let store = Store::new("");
@@ -4063,22 +4075,33 @@ fn a_drain_goes_on() {
     let pid = nix::unistd::Pid::from_raw(first.id() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
     let j = done(first);
-    refused(&j, "agent-a is not empty");
-    let goes_on = "stopped: `orbd agent drain agent-a` goes on";
-    assert!(j.stdout.contains(goes_on), "{}", j.stdout);
+    refused(&j, "still on agent-a");
+    assert_eq!(j.code, 130);
     let on = |c: &Cluster| ["amp-2", "amp-3"].map(|o| info_of(c, o)["agent_id"].clone());
     assert_eq!(on(&c), [B, A], "{}", j.stdout);
 
     let second = drain(&c);
     wait_until(LONG, "another move", || moves(&c).is_some());
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+    refused(&done(second), "agent-a was opened meanwhile");
+    let list = c.admin(&["agent", "list"]).stdout;
+    assert!(!list.contains("closed"), "{list}");
+
+    let third = drain(&c);
+    wait_until(LONG, "closed", || {
+        c.admin(&["agent", "list"]).stdout.contains("closed")
+    });
+    std::thread::sleep(Duration::from_secs(1));
     c.kill_coordinator();
-    let j = done(second);
-    refused(&j, "run it again");
+    let j = done(third);
+    refused(&j, "`orbd agent drain agent-a` goes on");
     assert!(!j.stdout.contains("stays"), "{}", j.stdout);
-    slow(0);
+    // It waits until the store says where the orb went.
+    slow(2);
     c.start_coordinator("");
     let j = done(drain(&c));
     assert_ok(&j, "drain");
+    slow(0);
     assert_eq!(on(&c), [B, B], "{}", j.stdout);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     assert_eq!(info(&c)["agent_id"], B);

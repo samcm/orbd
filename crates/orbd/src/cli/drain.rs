@@ -1,34 +1,33 @@
-//! `orbd agent drain`: asks the coordinator for one orb after the other to get off an agent
-//! (`coordinator::leaving`). It keeps nothing: run again, it goes on.
+//! `orbd agent drain`: asks the coordinator for one step after the other
+//! (`coordinator::draining`), and starts the moves. It keeps nothing: run again, it goes on.
 
-use super::orbs::{fetch, progress};
 use super::status::close;
-use super::{CliError, Exit, orbs_client};
+use super::{CliError, Exit, orbs_client, size};
 use orbd_proto::control::v1 as pb;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(1);
+/// How often it says what it is at, also if nothing changed.
+const SAY: Duration = Duration::from_secs(60);
+/// How long the agent may be away.
+const AWAY: Duration = Duration::from_secs(30);
 
-async fn orbs(socket: &Path) -> Result<Vec<pb::OrbInfo>, CliError> {
-    let next = "run it again once the coordinator is there: it goes on";
-    Ok(fetch(socket).await.map_err(|e| e.hint(next))?.orbs)
+/// Whoever started it may be gone, and what is printed go nowhere: then it stops, too.
+fn say(line: &str) -> Result<(), CliError> {
+    writeln!(std::io::stdout(), "{line}")
+        .map_err(|_| CliError::new(Exit::Stopped, "stopped: nobody reads what this prints"))
 }
 
-/// What became of `ask`'s orb, empty if that takes a while yet; or why it stays.
-async fn leave(
-    socket: &Path,
-    ask: pb::LeaveAgentRequest,
-) -> Result<Result<String, String>, CliError> {
-    let r = orbs_client(socket).await?.leave_agent(ask).await;
-    if r.is_err() {
-        // That says nothing of the orb if the coordinator is gone.
-        orbs(socket).await?;
-    }
-    let r = r.map(|r| r.into_inner().message);
-    Ok(r.map_err(|s| s.message().to_owned()))
+/// Moves one orb: why not, if so.
+async fn start(socket: &Path, ask: pb::MoveOrbRequest) -> Result<(), String> {
+    let mut c = orbs_client(socket).await.map_err(|e| e.message)?;
+    let r = c.move_orb(ask).await;
+    r.map(drop).map_err(|s| s.message().to_owned())
 }
 
 pub async fn drain(socket: &Path, id: &str, lose_processes: bool) -> Result<String, CliError> {
@@ -38,96 +37,110 @@ pub async fn drain(socket: &Path, id: &str, lose_processes: bool) -> Result<Stri
         eprintln!("stops after the present move; Ctrl-C again: now, and the move goes on");
         STOP.store(true, SeqCst);
         let _ = tokio::signal::ctrl_c().await;
-        std::process::exit(130);
+        std::process::exit(Exit::Stopped as i32);
     });
-    let ask = |o: &pb::OrbInfo| pb::LeaveAgentRequest {
-        amp_orb_id: o.amp_orb_id.clone(),
-        agent_id: id.into(),
-        lose_processes,
-    };
-    let mut last = String::new();
-    let mut say = |m: String| {
-        if m != last {
-            println!("{m}");
-            last = m;
+    say(close(socket, id).await?.1.trim_end())?;
+    let again = format!("`orbd agent drain {id}` goes on");
+    // Every orb that was there, and its size; those of them that stay, and why.
+    let mut seen = BTreeMap::<String, u64>::new();
+    let mut stays = BTreeMap::<String, String>::new();
+    let mut before = BTreeSet::new();
+    let mut last = (String::new(), Instant::now());
+    let mut there = Instant::now();
+    let mut moving: Option<(String, tokio::task::JoinHandle<Result<(), String>>)> = None;
+    loop {
+        let mut news = Vec::new();
+        if let Some((amp, task)) = moving.take_if(|(_, task)| task.is_finished())
+            && let Err(why) = task.await.unwrap_or_else(|e| Err(e.to_string()))
+        {
+            news.push((amp, why));
         }
-    };
-    print!("{}", close(socket, id).await?.1);
-    let mut stays = BTreeMap::new();
-    while !STOP.load(SeqCst) {
-        let orbs = orbs(socket).await?;
-        let here = orbs.iter().filter(|o| o.agent_id == id);
-        let here = here.filter(|o| !stays.contains_key(&o.amp_orb_id));
-        let (run, rest): (Vec<_>, Vec<_>) = here.partition(|o| o.state == "running");
-        let (mut waits, mut refused) = (Vec::new(), Vec::new());
-        for o in rest {
-            match &*o.state {
-                "asleep" | "stopped" => match leave(socket, ask(o)).await? {
-                    Ok(_) => waits.push(o),
-                    Err(why) => refused.push((o, why)),
-                },
-                _ if o.open_command.is_some() => waits.push(o),
-                _ => {} // what is said of it at the end is enough
+        let ask = pb::DrainAgentRequest {
+            agent_id: id.into(),
+            lose_processes,
+            stay: stays
+                .keys()
+                .chain(news.iter().map(|n| &n.0))
+                .cloned()
+                .collect(),
+        };
+        let r = orbs_client(socket).await.map_err(|e| e.hint(&again))?;
+        let r = { r }.drain_agent(ask).await;
+        let r = r.map_err(|s| CliError::from_status(&s, None).hint(&again))?;
+        let r = r.into_inner();
+        if !r.closed {
+            let m = format!("{id} was opened meanwhile: it gets orbs again, and the drain ends");
+            return Err(CliError::new(Exit::Failed, m));
+        }
+        for o in &r.orbs {
+            let bytes = seen.entry(o.amp_orb_id.clone()).or_default();
+            *bytes = o.bytes.max(*bytes);
+        }
+        let orb = |amp: &str| {
+            let bytes = seen.get(amp).copied().filter(|b| *b > 0);
+            bytes.map_or(amp.into(), |b| format!("{amp} ({})", size(Some(b))))
+        };
+        let refused = r.orbs.iter().filter(|o| !o.stays.is_empty());
+        news.extend(refused.map(|o| (o.amp_orb_id.clone(), o.stays.clone())));
+        for (amp, why) in news {
+            if let Entry::Vacant(e) = stays.entry(amp) {
+                say(&format!("{} stays: {why}", orb(e.key())))?;
+                e.insert(why);
             }
         }
-        // One may be on its way already, from before this was run again.
-        let moving = orbs.iter().find(|o| o.r#move.is_some());
-        if !(run.is_empty() && waits.is_empty() && moving.is_none()) {
-            let mut m = format!("{} to be moved, {} to be stored", run.len(), waits.len());
-            if let Some(o) = waits.iter().find(|o| o.no_backup.starts_with("failing")) {
-                m += &format!("; {}: {}", o.amp_orb_id, o.no_backup);
-            }
-            say(m);
-        } else if refused.is_empty() {
-            break;
+        let here: BTreeSet<_> = r.orbs.iter().map(|o| o.amp_orb_id.clone()).collect();
+        let (all, mut off) = (seen.len(), seen.len() - here.len());
+        for (n, amp) in before.difference(&here).enumerate() {
+            let n = off + n + 1 - before.difference(&here).count();
+            say(&format!("{n} of {all}: {} is off {id}", orb(amp)))?;
+            last.0.clear();
         }
-        if let (None, Some(o)) = (moving, run.first()) {
-            let left = tokio::select! {
-                r = leave(socket, ask(o)) => r?,
-                () = progress(socket, &o.amp_orb_id) => unreachable!("it never ends"),
-            };
-            match left {
-                Ok(m) if m.is_empty() => tokio::time::sleep(TICK).await,
-                Ok(m) => say(format!("{}: {m}", o.amp_orb_id)),
-                Err(why) => refused.push((o, why)),
-            }
-        } else {
-            tokio::time::sleep(TICK).await;
-        }
-        for (o, why) in refused {
-            say(format!("{} stays", o.amp_orb_id));
-            stays.insert(o.amp_orb_id.clone(), why);
-        }
-    }
+        before = here;
+        off += 1;
 
-    // By what decides whether it may be removed.
-    let (r, _) = close(socket, id).await?;
-    let mut lines = Vec::new();
-    for l in r.held.into_iter().chain(r.moves) {
-        let amp = l.split(": ").next().unwrap_or_default();
-        let why = stays.get(amp).map(|why| format!("{amp}: {why}"));
-        lines.push(why.unwrap_or(l));
-    }
-    if !r.unknown.is_empty() {
-        lines.push(format!("there may be more: {}", r.unknown));
-    }
-    if STOP.load(SeqCst) {
-        lines.push(format!("stopped: `orbd agent drain {id}` goes on"));
-    } else {
-        // Those in the store that would not wake as they are without it.
-        for o in orbs(socket).await?.iter().filter(|o| o.stored) {
-            let mut left = leave(socket, ask(o)).await?;
-            while left.as_ref().is_ok_and(String::is_empty) {
-                tokio::time::sleep(TICK).await;
-                left = leave(socket, ask(o)).await?;
-            }
-            lines.extend(left.err().map(|why| format!("{}: {why}", o.amp_orb_id)));
+        if r.connected {
+            there = Instant::now();
+        } else if there.elapsed() > crate::wait(AWAY) {
+            let m = format!("{id} is not connected, so what is on it is not known to be off it");
+            return Err(CliError::new(Exit::Unavailable, m).hint(again));
         }
+        let stop = STOP.load(SeqCst);
+        let next = r.orbs.iter().find(|o| !o.waits.is_empty());
+        if moving.is_none() && (stop || next.is_none() && r.connected) {
+            if r.connected && r.orbs.is_empty() {
+                break;
+            }
+            if stop {
+                let m = format!("stopped: {} of {all} orbs are still on {id}", r.orbs.len());
+                return Err(CliError::new(Exit::Stopped, m).hint(again));
+            }
+            say(&format!("left on {id}, or in need of it:"))?;
+            for o in &r.orbs {
+                let why = stays.get(&o.amp_orb_id).map_or("", |why| why);
+                say(&format!("  {}: {why}", orb(&o.amp_orb_id)))?;
+            }
+            let m = format!("{id} is not empty: do not switch it off for good");
+            return Err(CliError::new(Exit::Failed, m));
+        }
+        if let (None, false, Some(ask)) =
+            (&moving, stop, r.orbs.iter().find_map(|o| o.r#move.clone()))
+        {
+            let (amp, socket) = (ask.amp_orb_id.clone(), socket.to_owned());
+            let task = tokio::spawn(async move { start(&socket, ask).await });
+            moving = Some((amp, task));
+        }
+        if let Some(o) = next {
+            let line = format!("{off} of {all}: {} {}", orb(&o.amp_orb_id), o.waits);
+            if line != last.0 && o.r#move.is_none() || last.1.elapsed() > crate::wait(SAY) {
+                say(&line)?;
+                last = (line, Instant::now());
+            }
+        }
+        tokio::time::sleep(TICK).await;
     }
-    if lines.is_empty() {
-        return Ok(format!("{id} is empty: it can be switched off\n"));
-    }
-    println!("left on {id}, or in need of it:\n  {}", lines.join("\n  "));
-    let m = format!("{id} is not empty: do not switch it off for good");
-    Err(CliError::new(Exit::Failed, m))
+    Ok(format!(
+        "{id} is empty. Before you switch it off:\n  \
+         if its agent's volume goes (a wipe, a reinstall): `orbd agent remove {id}` now\n  \
+         if it stays (e.g. a new disk): nothing; `orbd agent open {id}` once the host is back\n"
+    ))
 }

@@ -362,6 +362,13 @@ impl Core {
         }
     }
 
+    /// How far the move of `orb` is, if it is on its way.
+    pub(super) fn on_its_way(&self, orb: OrbId) -> Option<String> {
+        let e = self.errands.get(&orb)?;
+        let phase = Some(e.phase).filter(|p| !p.is_empty());
+        Some(format!("to {}: {}", name(&e.to), phase.unwrap_or("begins")))
+    }
+
     /// What an orb that is on an agent takes on another one, about.
     pub(super) fn bytes_to_move(&self, orb: &OrbRecord, with_memory: bool) -> u64 {
         let used = self.backend_of(&orb.location);

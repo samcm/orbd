@@ -106,24 +106,30 @@ are kept.
 Before it leaves for good, gets a new disk or is reinstalled:
 
 ```sh
-orbd agent drain host-1
+docker exec -it orbd orbd agent drain host-1
 ```
 
 - The host gets no new orbs. Orbs that run move to other hosts, one after the other, with their programs.
-  Sleeping orbs go to the [store](store.md), and wake elsewhere.
-- Nothing is lost for it. An orb that cannot leave stays, and the end of the output says why.
+  Sleeping orbs go to the [store](store.md), and wake elsewhere. Then their copies on the host are
+  deleted: nothing can wake there any more. If the other hosts are full, a wake is refused until one has
+  room.
+- Nothing is lost for it. An orb that cannot leave stays, and the output says why.
   `--lose-processes` also moves orbs whose programs cannot go on elsewhere.
-- Ctrl-C stops it after the present move. Run it again to go on.
+- Ctrl-C stops it after the present move. It needs the `-t` of `docker exec -it`. Run it again to go on.
+  `orbd agent open host-1` ends it.
 - Without a store, and for orbs with `/dev/kvm`: push their work, then run
   `orbd orb delete --force <orb>`.
 
-Once it says that the host is empty:
+It exits with 0 only if the host is empty. Then:
 
-- **The agent's volume stays**, e.g. you only add a disk: start the agent again, then run
+- **The agent's volume stays**, e.g. you only add a disk: switch the host off. When its agent is back, run
   `orbd agent open host-1`.
-- **The volume goes**, e.g. you wipe the disk or reinstall: first run `orbd agent remove host-1`, without
-  `--force`. It refuses while an orb would be lost. Then
-  [add the host](setup.md#add-a-host) again under a new name.
+- **The volume goes**, e.g. you wipe the disk or reinstall: run `orbd agent remove host-1` before you switch
+  the host off, without `--force`. It refuses while an orb would be lost. Afterwards
+  [add the host](setup.md#add-a-host) under a new name, with the same `ORBD_POOL` and other settings.
+
+Programs are restored only on a host with the same kind of CPU, microcode and kernel. A new system may
+have others: then it runs orbs from the other hosts only from their files.
 
 `orbd agent close host-1` only keeps new orbs away.
 

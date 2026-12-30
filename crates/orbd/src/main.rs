@@ -147,10 +147,11 @@ enum AgentCommand {
     },
     /// Close an agent and empty it, e.g. before its host gets new disks. Orbs that run are moved to
     /// other agents, one after the other, with their programs; those at rest are stored, and wake
-    /// elsewhere. Needs the store (`backup:` in the coordinator's configuration). Nothing is lost
-    /// for it: an orb that cannot leave stays, and is named at the end with the reason. Ctrl-C
-    /// stops it after the present move; run it again to go on. The agent stays closed until `orbd
-    /// agent open`.
+    /// elsewhere. Then its copies of them are deleted, so that none can wake there. Needs the store
+    /// (`backup:` in the coordinator's configuration). Nothing is lost for it: an orb that cannot
+    /// leave stays, and the reason is said. Ctrl-C (with `docker exec -it`) stops it after the
+    /// present move; run it again to go on. The agent stays closed until `orbd agent open`, which
+    /// also ends this.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Drain {
         agent_id: String,
