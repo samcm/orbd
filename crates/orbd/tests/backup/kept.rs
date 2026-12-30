@@ -65,6 +65,20 @@ fn a_host_with_the_last_whole_copy() {
     assert_eq!(info(&c)["agent_id"], B);
 }
 
+/// By force it goes, and what may be lost is said.
+#[test]
+fn a_host_with_the_last_whole_copy_by_force() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    let pack = a_pack(&store, &c, "disk");
+    loses(&store, &mut c, &pack, 1);
+    let r = c.admin(&["agent", "remove", A, "--force"]);
+    assert_ok(&r, "remove");
+    let only = "amp-1: this agent has a copy, and maybe the only whole one";
+    assert!(said(&r).contains(only), "{}", said(&r));
+}
+
 /// The orb's agent was removed, the store lost some of the orb, and another agent has a copy: it
 /// is not given up, and wakes from there.
 #[test]
@@ -117,7 +131,6 @@ fn without_its_store_nothing_that_is_in_it_is_given_up() {
     assert_ok(&restore_any(&c), "restore");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!((c.orb_id("amp-1"), runs(&c, A, id)), (id, true));
-    used_on(&c, &store, A);
     assert_ok(&c.admin(&delete), "delete");
     wait_until(LONG, "deleted, in the store", || store.deleted(&c));
 }
@@ -245,21 +258,38 @@ fn a_clock_in_doubt_deletes_only_by_force() {
 }
 
 /// Another bucket is configured by mistake, and an operator has it used. Once the right one is
-/// back, it has all of the orb. `copy`: whether a host has a copy by then.
-fn another_bucket(copy: bool) {
+/// back, it has all of both orbs: one of which a host has a copy, and one that is only there.
+#[test]
+fn another_bucket_for_a_while() {
     let (store, other) = (Store::new(""), Store::new(""));
-    let more = if copy { "" } else { "  keep_copy_secs: 0\n" };
-    let mut c = asleep_with(&store, &[A, B], 6, more);
-    let id = c.orb_id("amp-1");
-    match copy {
-        true => stored_on(&c, A),
-        false => wait_until(LONG, "no copy", || {
-            info(&c)["stored"] == true && !has_orb(&c, A, id)
-        }),
-    }
-    let data = store.names("data/");
+    let keep_none = "  keep_copy_secs: 0\n";
+    let mut c = asleep_with(&store, &[A, B], 6, keep_none);
+    let none = serde_json::json!([]);
+    wait_until(LONG, "no copy", || {
+        let i = info(&c);
+        i["stored"] == true && i["copies_on"] == none
+    });
     let path = c.root().join("coordinator.yaml");
     let right = std::fs::read_to_string(&path).unwrap();
+    let right = right.replace(keep_none, "");
+    std::fs::write(&path, &right).unwrap();
+    restart(&mut c, "", 2);
+    store_open(&c);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    let agent = info_of(&c, "amp-2")["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let orbs = ["amp-1", "amp-2"];
+    let ids = orbs.map(|o| c.orb_id(o));
+    make_disk(&payload_file(&state_dir(&c, &agent), ids[1]), 6);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    wait_until(LONG, "a copy", || {
+        let i = info_of(&c, "amp-2");
+        i["stored"] == true && i["copies_on"] == serde_json::json!([agent])
+    });
+    assert_eq!(info(&c)["copies_on"], none);
+    let data = store.names("data/");
     let wrong = right.replace(&store.settings[0], &other.settings[0]);
     let fast = format!("{TIMES};{AGAIN}");
     for yaml in [&wrong, &right] {
@@ -274,19 +304,14 @@ fn another_bucket(copy: bool) {
     }
     let left = store.names("data/");
     assert!(data.iter().all(|n| left.contains(n)), "{data:?} {left:?}");
-    if c.dispatch("spawn", "amp-1", &[]).code != 0 {
-        assert_ok(&restore_any(&c), "restore");
-        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    for (orb, id) in orbs.into_iter().zip(ids) {
+        if c.dispatch("spawn", orb, &[]).code != 0 {
+            let restore = ["orb", "restore", orb, "--lose-changes"];
+            assert_ok(&c.admin(&restore), "restore");
+            assert_ok(&c.dispatch("spawn", orb, &[]), "spawn");
+        }
+        assert_eq!(c.orb_id(orb), id);
     }
-    assert_eq!(c.orb_id("amp-1"), id);
-}
-#[test]
-fn another_bucket_for_a_while() {
-    another_bucket(false);
-}
-#[test]
-fn another_bucket_for_a_while_beside_a_copy() {
-    another_bucket(true);
 }
 
 /// A check reads the memory too, and says which of the two is damaged. What was read wrong once and

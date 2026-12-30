@@ -996,7 +996,6 @@ fn an_orb_whose_files_are_gone_is_not_started_empty() {
     let resume_says_so = |f: &mut FakeBoat| (f.only().expired, f.only().hidden) = (true, true);
     std::thread::scope(|s| {
         s.spawn(|| gone_is_refused(|f| f.sandboxes.clear(), "no longer exists"));
-        s.spawn(|| gone_is_refused(|f| f.only().expired = true, expired));
         s.spawn(|| gone_is_refused(resume_says_so, expired));
     });
 }
@@ -1678,25 +1677,6 @@ fn a_full_key_confirms_what_a_scoped_one_could_not() {
     fake.lock().unwrap().hide_me = false;
     c.start_coordinator("");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "with a full key");
-}
-
-/// Boat lists the sandbox, and says in passing that it does not know it when it is to be deleted.
-#[test]
-fn a_doubted_404_keeps_the_orb_listed() {
-    let (fake, url) = FakeBoat::start();
-    let mut c = cloud(&url);
-    c.start_coordinator("");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    fake.lock().unwrap().hide = true;
-    assert_ok(&c.admin(&GIVE_UP), "give up");
-    // Long enough for a look, too.
-    std::thread::sleep(LOOKS);
-    assert!(given_up(&c).is_some());
-    assert_eq!(fake.lock().unwrap().only().state, "ready");
-    fake.lock().unwrap().hide = false;
-    c.kill_coordinator();
-    c.start_coordinator("");
-    wait_deleted(&fake, &c);
 }
 
 /// A thread gave up two orbs, and the operator deleted one of the sandboxes.

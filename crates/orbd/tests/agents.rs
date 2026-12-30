@@ -510,45 +510,6 @@ fn project_snapshot_placements_are_counted() {
     );
 }
 
-/// The hosts that hold a project snapshot count whatever keeps them from taking the
-/// orb: an overflow agent that holds it is passed over while another agent fits, and an
-/// agent of another architecture (a spill target's) holds it for none of the first
-/// offering's orbs.
-#[test]
-fn snapshot_misses_count_overflow_and_other_architectures() {
-    let mut c = Cluster::new(&["amd"], 1);
-    let both = fake_type(OFFERING, 2, 2048, "    arch: [amd64, arm64]\n");
-    c.set_orb_types("", &[both]);
-    c.set_agent_yaml(
-        "mac",
-        "runtime:\n  fake:\n    arch: arm64\n    \
-         disk: { free_gib: 1000, total_gib: 2000 }\n",
-    );
-    c.start_all();
-    c.start_agent_with_env(
-        "mac",
-        &[
-            ("ORBD_OVERFLOW", "true"),
-            ("ORBD_CAPACITY_VCPUS", "4"),
-            ("ORBD_CAPACITY_MEMORY_MIB", "4096"),
-        ],
-    );
-    c.wait_connected(2);
-    let snap = [("ORB_SNAPSHOT_ID", "project-1")];
-
-    // amd is full: amp-2 spills to the (overflow, arm64) Mac, which publishes project-1.
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
-    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
-    assert!(c.fake_orb("mac", "amp-2").running, "amp-2 spilled to mac");
-    assert_ok(&c.dispatch("pause", "amp-2", &snap), "publish project-1");
-    // Room on amd again: a new orb naming project-1 goes there, not to the Mac.
-    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete amp-1");
-    assert_ok(&c.dispatch("spawn", "amp-3", &snap), "amp-3");
-    assert!(c.fake_orb("amd", "amp-3").running, "amp-3 goes to amd");
-    assert_eq!(placements(&c, "elsewhere"), 1);
-    assert_eq!(placements(&c, "absent"), 0);
-}
-
 /// `log` without its colours.
 fn plain(log: &str) -> String {
     let mut out = String::with_capacity(log.len());

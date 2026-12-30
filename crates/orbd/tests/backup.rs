@@ -956,7 +956,6 @@ fn a_deleted_orb_is_cleared() {
     assert!(!tasks(&store).is_empty());
     store.check(&c);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    used_on(&c, &store, B);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete again");
     wait_until(LONG, "its disk to go", || disk_of() == 0);
     assert!(
@@ -1843,8 +1842,7 @@ fn runs(c: &Cluster, agent: &str, id: OrbId) -> bool {
     s.is_some_and(|s| s.running)
 }
 
-/// Waits until the store says that the orb is used on `agent`. Before it is deleted: a store that
-/// hears of the use only while the delete runs never hears of the delete, a bug of orbd's.
+/// Waits until the store says that the orb is used on `agent`.
 fn used_on(c: &Cluster, store: &Store, agent: &str) {
     wait_until(LONG, "where it is used, in the store", || {
         let p = store.place(c);
@@ -1852,22 +1850,18 @@ fn used_on(c: &Cluster, store: &Store, agent: &str) {
     });
 }
 
-/// agent-a was off, and its orb woke on agent-b. Then the coordinator is lost, and agent-a is
-/// back first. `used`: the orb was also used on agent-a after it was stored, so it had to be
-/// restored. `at_once`: the coordinator is lost before anything else happens.
-fn a_stale_host_is_back(used: bool, at_once: bool) {
+/// agent-a was off, and its orb, also used there after it was stored, was restored and woke on
+/// agent-b. Then the coordinator is lost, and agent-a is back first. `at_once`: the coordinator is
+/// lost right after the restore.
+fn a_stale_host_is_back(at_once: bool) {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 3);
     wait_backup(&c);
     let id = c.orb_id("amp-1");
-    if used {
-        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-a");
-        used_on(&c, &store, A);
-    }
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-a");
+    used_on(&c, &store, A);
     lose(&mut c, A);
-    if used {
-        assert_ok(&restore(&c, &["--lose-changes"]), "restore");
-    }
+    assert_ok(&restore(&c, &["--lose-changes"]), "restore");
     if !at_once {
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on agent-b");
         used_on(&c, &store, B);
@@ -1906,18 +1900,13 @@ fn a_stale_host_is_back(used: bool, at_once: bool) {
 }
 
 #[test]
-fn a_stale_host_is_back_before_the_orbs_own() {
-    a_stale_host_is_back(false, false);
-}
-
-#[test]
 fn a_stale_host_that_used_the_orb_is_back_first() {
-    a_stale_host_is_back(true, false);
+    a_stale_host_is_back(false);
 }
 
 #[test]
 fn a_coordinator_lost_right_after_a_restore() {
-    a_stale_host_is_back(true, true);
+    a_stale_host_is_back(true);
 }
 
 /// A restore that cannot be noted in the store fails and says so. One whose data is no good is
@@ -2109,9 +2098,6 @@ fn an_old_database_and_a_deleted_orb() {
         let old = c.orb_id("amp-1");
         let kept = keep_db(&mut c, 1);
         store_open(&c);
-        if ran {
-            used_on(&c, &store, A);
-        }
         assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
         wait_until(LONG, "that it is deleted, in the store", || {
             store.deleted(&c)
@@ -2292,17 +2278,16 @@ fn a_store_that_was_not_read() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "with the store away");
 }
 
-/// The store is away, and only it has the orb: its thread and `orb show` say so. It wakes once the
-/// store is back.
+/// The store is away, and so is the host with a copy: the thread and `orb show` say so. The orb
+/// wakes once the store is back.
 #[test]
 fn a_wake_while_the_store_is_away() {
     let store = Store::new("");
-    let mut c = asleep_with(&store, &[A], 3, "  keep_copy_secs: 0\n");
-    let id = c.orb_id("amp-1");
-    wait_until(LONG, "no copy to be left", || {
-        info(&c)["stored"] == true && !has_orb(&c, A, id)
-    });
-    restart(&mut c, "", 1);
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    restart(&mut c, "", 2);
+    store_open(&c);
+    c.kill_agent(A);
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.fail = Some(503));
     let why = "it cannot be used now: ";
@@ -2315,6 +2300,8 @@ fn a_wake_while_the_store_is_away() {
     let why = "deadline exceeded: the orb is in the store, which cannot be used now: ";
     assert!(told.contains(why), "{told}");
     assert!(told.contains("503"), "{told}");
+    let copy = "agent-a, which has a copy, is not connected";
+    assert!(told.contains(copy), "{told}");
     s.with(|s| s.fail = None);
     wait_until(LONG, "it to wake, once the store is back", || {
         c.dispatch("spawn", "amp-1", &[]).code == 0

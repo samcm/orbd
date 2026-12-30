@@ -2839,14 +2839,14 @@ impl Core {
         }
         if self
             .ticks
-            .is_multiple_of(crate::wait(RETIRED_EVERY).as_secs())
+            .is_multiple_of(crate::wait(RETIRED_EVERY).as_secs().max(1))
         {
             // One that was given up may have ended its open command.
             self.cleanup_retired(None).await?;
         }
         if self
             .ticks
-            .is_multiple_of(crate::wait(RECLAIM_EVERY).as_secs())
+            .is_multiple_of(crate::wait(RECLAIM_EVERY).as_secs().max(1))
         {
             self.reclaim_idle(now).await?;
         }

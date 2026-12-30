@@ -321,6 +321,24 @@ fn a_removed_agent_is_not_closed() {
     assert_eq!(n, 0);
 }
 
+/// The coordinator is too busy to say what is on the agent.
+#[test]
+fn a_list_that_may_lack_orbs_says_so() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_coordinator("coordinator::before_submit=1*sleep(14000)");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    let _ = c.dispatch_bg("spawn", "amp-1", &[]);
+    let db = rusqlite::Connection::open(db_of(&c, "coordinator")).unwrap();
+    wait_until(Duration::from_secs(10), "the command", || {
+        let sql = "SELECT count(*) FROM commands";
+        db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() == 1
+    });
+    let said = close(&c, A);
+    let what = "there may be more on it than is said here: the coordinator does not say";
+    assert!(said.contains(what), "{said}");
+}
+
 /// It stays on its host, which says so and how to delete it.
 #[test]
 fn an_orb_whose_delete_failed_is_not_said_to_be_useless() {
