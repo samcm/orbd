@@ -135,7 +135,13 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
 
 impl Backups {
     /// Which of the objects `listed` of `orb` nothing needs, records first.
-    fn unneeded(&self, orb: OrbId, listed: &[String], n: &Needs) -> Result<Vec<String>> {
+    async fn unneeded(
+        &self,
+        db: &Db,
+        orb: OrbId,
+        listed: &[String],
+        n: &Needs,
+    ) -> Result<Vec<String>> {
         let scope = format!("orb-{orb}");
         let since = n.deleted_ms.map(|t| unix_ms_now().saturating_sub(t));
         let word_is_old = since.is_some_and(|s| s > KEEP_WORD.as_millis() as u64);
@@ -148,7 +154,9 @@ impl Backups {
             if since.is_some() {
                 continue;
             }
-            let r = self.open_record(name, sealed)?;
+            let Some(r) = self.known_record(db, name, sealed).await? else {
+                return Ok(Vec::new()); // it may need anything
+            };
             keep.extend(r.disk().objects(&r.scope).map(|(n, _)| n));
             if let Some(m) = r
                 .memory
@@ -228,7 +236,7 @@ impl Backups {
             Ok(if ready { needs(c, orb)? } else { None })
         });
         match needs.await? {
-            Some(needs) => self.unneeded(orb, listed, &needs),
+            Some(needs) => self.unneeded(db, orb, listed, &needs).await,
             None => Ok(Vec::new()),
         }
     }

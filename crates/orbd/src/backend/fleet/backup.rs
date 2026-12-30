@@ -1175,6 +1175,25 @@ impl Backups {
         Record::parse(&plain).with_context(|| format!("record {name}"))
     }
 
+    /// A record that is known here, for work that goes through the orbs one after the other. None: it
+    /// cannot be read. Only its own orb has to do with that: the record counts as damaged, so
+    /// nothing of the orb is deleted, and the orb is backed up anew if a host has it.
+    async fn known_record(&self, db: &Db, name: &str, sealed: &[u8]) -> Result<Option<Record>> {
+        let why = match self.open_record(name, sealed) {
+            Ok(r) => return Ok(Some(r)),
+            Err(e) => format!("{e:#}"),
+        };
+        let name = name.to_owned();
+        let new = db.call(move |c| {
+            let sql = "UPDATE backups SET damaged_ms = ?2 WHERE name = ?1 AND damaged_ms IS NULL";
+            Ok(c.execute(sql, params![name, unix_ms_now() as i64])? > 0)
+        });
+        if new.await? {
+            tracing::error!(error = %why, "the record of a backup cannot be read: its orb is backed up again");
+        }
+        Ok(None)
+    }
+
     /// Tries the store out, finds the master key it needs, makes this coordinator the one that
     /// writes to it and reads its records.
     async fn open(&self, db: &Db, use_bucket: bool) -> Result<()> {
@@ -2314,8 +2333,11 @@ impl Inner {
         let by = Some(agent_id.clone());
         let last = self.db.call(last_record(id, false, by)).await?;
         let (mut key, mut base, mut bad) = (crypto::Key::from(crypto::random()?), None, vec![]);
-        if let Some((row, sealed)) = last {
-            let r = b.open_record(&row.name, &sealed)?;
+        let last = match last {
+            Some((row, sealed)) => b.known_record(&self.db, &row.name, &sealed).await?,
+            None => None,
+        };
+        if let Some(r) = last {
             let missing = b.missing(&r.scope, r.disk()).await?;
             b.mark_bad(&self.db, id, missing).await?;
             let known: HashSet<String> = self

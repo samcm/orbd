@@ -642,7 +642,7 @@ impl Core {
     }
 
     /// Whether there are hosts that have not been heard of since this process started.
-    pub(super) fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
+    fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
         let hosts = self.backends.get(backend).map(|b| b.orb_hosts(target));
         let mut hosts = hosts.unwrap_or_default().into_iter();
         hosts.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
@@ -934,7 +934,7 @@ impl Core {
         at: &Location,
         only: Option<OrbId>,
         copies: &[(OrbId, OrbVersion)],
-        failure: Option<(Option<FetchId>, CommandFailure)>,
+        failure: Option<(FetchId, CommandFailure)>,
     ) -> Result<()> {
         let there = |(orb, t): (&OrbId, &Trip)| {
             let has = copies.iter().any(|(o, v)| o == orb && *v == t.version);
@@ -957,7 +957,7 @@ impl Core {
         if let (Some(orb), Some((id, f))) = (only, failure)
             && let Some(t) = self.pulls.trips.get(&orb)
             && t.at == *at
-            && id.is_none_or(|id| id == t.id)
+            && id == t.id
         {
             self.end_trip(orb, Some(f.message)).await?;
         }

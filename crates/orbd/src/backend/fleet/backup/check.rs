@@ -73,7 +73,9 @@ impl Backups {
         let names: HashSet<String> = names.into_iter().collect();
         let (mut bad, mut hit) = (HashSet::new(), Vec::new());
         for (record, sealed) in records {
-            let r = self.open_record(&record, &sealed)?;
+            let Some(r) = self.known_record(db, &record, &sealed).await? else {
+                continue;
+            };
             let needs: Vec<String> = r
                 .objects()
                 .map(|(n, _)| n)
@@ -133,11 +135,10 @@ impl Backups {
             })
             .await?;
         for (record, sealed) in marked {
-            let needs: Vec<String> = self
-                .open_record(&record, &sealed)?
-                .objects()
-                .map(|(n, _)| n)
-                .collect();
+            let Some(r) = self.known_record(db, &record, &sealed).await? else {
+                continue;
+            };
+            let needs: Vec<String> = r.objects().map(|(n, _)| n).collect();
             db.call(move |c| {
                 let mut bad = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
                 for n in needs {
@@ -163,8 +164,9 @@ impl Backups {
                 continue;
             }
             let last = super::last_record(orb, true, None);
-            if let Some((row, sealed)) = db.call(last).await? {
-                let r = self.open_record(&row.name, &sealed)?;
+            if let Some((row, sealed)) = db.call(last).await?
+                && let Some(r) = self.known_record(db, &row.name, &sealed).await?
+            {
                 let missing = self.lacks(db, &row.name, &r).await?;
                 self.mark_bad(db, orb, missing).await?;
             }

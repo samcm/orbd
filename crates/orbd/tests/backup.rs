@@ -1551,6 +1551,45 @@ fn damage_in_the_store() {
     has_it(&c, B, &was);
 }
 
+/// A record in the coordinator's database that cannot be read is no business of other orbs: they are
+/// backed up, and the store is cleared. Its own orb is backed up anew.
+#[test]
+fn a_record_that_cannot_be_read_holds_up_nothing() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    let other = payload_file(&state_dir(&c, A), c.orb_id("amp-2"));
+    make_disk(&other, 3);
+    let id = c.orb_id("amp-1");
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let sql = "UPDATE backups SET sealed = x'00' WHERE orb_id = ?1 RETURNING name";
+    let name: String = db.query_row(sql, [id.to_string()], |r| r.get(0)).unwrap();
+    drop(db);
+    let stray = format!("data/orb-{id}/{0}/{0}", "ab".repeat(16));
+    store.put(&stray);
+    c.start_coordinator(TIMES);
+    c.wait_connected(1);
+    store_open(&c);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    for orb in ["amp-1", "amp-2"] {
+        wait_until(LONG, orb, || info_of(&c, orb)["backup_current"] == true);
+    }
+    wait_until(LONG, "the stray object to go", || {
+        !store.names("data/").contains(&stray)
+    });
+    let log = c_log(&c);
+    let said = |l: &&str| l.contains("cannot be read") && l.contains(&name);
+    assert_eq!(log.lines().filter(said).count(), 1, "{log}");
+    for wrong in ["backups do not go on", "the store is not cleared"] {
+        assert!(!log.contains(wrong), "{log}");
+    }
+    let status = c.admin(&["status"]).stdout;
+    assert!(status.contains("no problems"), "{status}");
+    store.check(&c);
+}
+
 /// The bucket is the new coordinator's. The old one lives on, and writes nothing there.
 #[test]
 fn two_coordinators() {
