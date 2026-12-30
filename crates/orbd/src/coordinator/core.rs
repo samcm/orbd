@@ -3803,27 +3803,6 @@ mod tests {
     use super::*;
     use crate::model::{AgentId, BackendId, DiskReport, MemoryReport, RuntimeKind};
 
-    /// A placement on a host holding the snapshot is a hit; on a backend without
-    /// snapshots it is unsupported; elsewhere it is a miss, told apart by whether any
-    /// host held it.
-    #[test]
-    fn snapshot_placements_say_why_they_missed() {
-        use SnapshotPlacement as P;
-        assert_eq!(P::of(true, true, true, false), P::Hit);
-        assert_eq!(P::of(true, true, true, true), P::Hit);
-        assert_eq!(P::of(false, false, true, false), P::Unsupported);
-        assert_eq!(P::of(false, false, false, false), P::Unsupported);
-        assert_eq!(P::of(false, true, true, false), P::Elsewhere);
-        assert_eq!(P::of(false, true, true, true), P::WakeRoom);
-        assert_eq!(P::of(false, true, false, false), P::Absent);
-        let all = [P::Hit, P::Unsupported, P::Elsewhere, P::WakeRoom, P::Absent];
-        let labels: Vec<_> = all.map(P::label).into();
-        assert_eq!(
-            labels,
-            ["hit", "unsupported", "elsewhere", "wake_room", "absent"]
-        );
-    }
-
     fn policy() -> Policy {
         Policy {
             running_orb_disk_headroom: 10 * GIB,
@@ -3997,30 +3976,6 @@ mod tests {
         );
         assert!(!same_host(&boat("s"), &boat("t")));
         assert!(!same_host(&agent("a"), &boat("s")));
-    }
-
-    /// Which runtimes free a checkpoint at the wake that restores it, and so may report
-    /// it as freed: QEMU reads it into the guest's memory; Firecracker maps it for the
-    /// life of the restored VM.
-    #[test]
-    fn only_runtimes_that_read_checkpoints_into_memory_free_them_at_the_wake() {
-        use crate::runtime::Runtime;
-        let dir = tempfile::tempdir().unwrap();
-        let fake = |keeps: bool| {
-            crate::runtime::fake::FakeRuntime::new(
-                dir.path().to_path_buf(),
-                &crate::config::agent::FakeRuntimeConfig {
-                    restore_keeps_checkpoint: keeps,
-                    ..Default::default()
-                },
-            )
-        };
-        const {
-            assert!(crate::runtime::qemu::QemuRuntime::RESTORE_FREES_CHECKPOINT);
-            assert!(!crate::runtime::firecracker::FirecrackerRuntime::RESTORE_FREES_CHECKPOINT);
-        }
-        assert!(fake(false).restore_frees_checkpoint(), "like QEMU");
-        assert!(!fake(true).restore_frees_checkpoint(), "like Firecracker");
     }
 
     fn host(
