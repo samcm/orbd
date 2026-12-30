@@ -1349,11 +1349,17 @@ fn a_private_ca() {
     has_it(&c, B, &was);
 }
 
-/// The limit of what is sent to the store holds.
+/// The limit of what is sent to the store holds: the coordinator's, and a host's own.
 #[test]
 fn limits() {
+    limited("  upload_mbit: 80\n", None);
+    limited("", Some(("ORBD_STORE_UPLOAD_MBIT", "80")));
+}
+fn limited(extra: &str, env: Option<(&str, &str)>) {
     let store = Store::new("");
-    let mut c = asleep_with(&store, &[A], 40, "  upload_mbit: 80\n");
+    let mut c = Cluster::new(&[A], 4);
+    c.agent_env.extend(env.map(|(k, v)| (k.into(), v.into())));
+    let mut c = asleep_in(c, &store, &[A], 40, extra);
     c.start_agent(B, "");
     c.wait_connected(2);
     wait_backup(&c);
@@ -2665,6 +2671,36 @@ fn wake_elsewhere_and_kill(at_agent: bool, point: &str) {
     assert!(has_orb(&c, B, id), "[{point}]");
     let left = std::fs::read_dir(state_dir(&c, B).join("arriving"));
     assert_eq!(left.map_or(0, |d| d.count()), 0, "[{point}] left behind");
+}
+
+/// A fetch that takes longer than a job may goes on after it: the next message waits for the
+/// same one, and nothing is fetched again.
+#[test]
+fn a_fetch_goes_on_after_the_jobs_deadline() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 80);
+    wait_backup(&c);
+    // About 2 MiB/s: 40 s.
+    c.start_agent_with(B, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
+    c.wait_connected(2);
+    lose(&mut c, A);
+    // Its work ends 20 s after its start.
+    let short = [("ORBD_DISPATCH_BUDGET_MS", "60000")];
+    let why = "deadline exceeded: agent-b still fetches the orb from the store";
+    refused(&c.dispatch("spawn", "amp-1", &short), why);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "the next message");
+    let how = "the orb woke from memory, with its programs";
+    assert!(said(&j).contains(how), "{}", said(&j));
+    let log = std::fs::read_to_string(c.root().join("agent-agent-b.log")).unwrap();
+    let all: Vec<&str> = log
+        .split("fetched an orb from the store;")
+        .skip(1)
+        .collect();
+    assert_eq!(all.len(), 1);
+    let secs = all[0].split("secs=").nth(1).unwrap();
+    let secs: u64 = secs.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(secs >= 35, "one fetch, begun for the first: {secs} s");
 }
 
 /// The coordinator restarts while an agent fetches an orb, and the store takes a while to be read:

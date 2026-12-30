@@ -431,6 +431,13 @@ struct AgentArgs {
     /// Off, they sleep and wake here only, and none is sent to the store or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
     store: orbd::config::agent::StoreUse,
+    /// The most this host sends to the store, in Mbit/s, all orbs together, e.g. to leave some of
+    /// a Wi-Fi to others [default: no limit].
+    #[arg(long, env = "ORBD_STORE_UPLOAD_MBIT")]
+    store_upload_mbit: Option<std::num::NonZeroU64>,
+    /// The same for what it fetches from there.
+    #[arg(long, env = "ORBD_STORE_DOWNLOAD_MBIT")]
+    store_download_mbit: Option<std::num::NonZeroU64>,
     /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
     /// such an orb can only boot here from its disk, without its programs.
     #[arg(long, env = "ORBD_FOREIGN_MEMORY", value_enum, default_value_t)]
@@ -867,6 +874,8 @@ fn main() -> anyhow::Result<()> {
             let by_launchd = cfg!(target_os = "macos") && std::os::unix::process::parent_id() == 1;
             s.stop_time = orbd::config::agent::AgentSection::stop_secs(a.stop_secs, by_launchd);
             s.store = a.store;
+            s.store_upload_mbit = a.store_upload_mbit;
+            s.store_download_mbit = a.store_download_mbit;
             s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,

@@ -126,6 +126,7 @@ pub(crate) struct Shared {
     pub images: Option<crate::image::ImageStore>,
     /// What is being fetched from the store writes.
     pub arrivals: arrivals::Arrivals,
+    pub store_pace: objects::HostPace,
     /// Copies being fetched.
     pub fetching: copies::Fetching,
     /// Signalled after an orb was deleted: its base may now be unused.
@@ -668,6 +669,7 @@ pub async fn run(
     }
 
     let shared = Arc::new(Shared {
+        store_pace: objects::HostPace::new(&config.agent),
         config,
         identity,
         db,

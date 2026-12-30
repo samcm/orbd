@@ -6,6 +6,7 @@
 use super::{ConfigError, load_yaml};
 use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +168,10 @@ pub struct AgentSection {
     pub orb_limits: OrbLimits,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
     pub store: StoreUse,
+    /// The most this host sends to the store and receives from it, all its transfers together
+    /// (`ORBD_STORE_UPLOAD_MBIT`, `ORBD_STORE_DOWNLOAD_MBIT`). None: no limit.
+    pub store_upload_mbit: Option<NonZeroU64>,
+    pub store_download_mbit: Option<NonZeroU64>,
     /// Whether it takes memory that other agents stored (`ORBD_FOREIGN_MEMORY`).
     pub foreign_memory: ForeignMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
@@ -639,6 +644,8 @@ impl AgentSection {
             stop_time: Self::stop_secs(DEFAULT_STOP_SECS, false),
             orb_limits: OrbLimits::default(),
             store: StoreUse::default(),
+            store_upload_mbit: None,
+            store_download_mbit: None,
             foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,

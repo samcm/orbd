@@ -369,6 +369,29 @@ async fn long_listings_are_read_to_the_end() {
     assert!(e.remote.list("none/").await.unwrap().is_empty());
 }
 
+/// Transfers that share a limit keep to it together, whatever each may do alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_limit() {
+    let s3 = S3::start().await;
+    let pace = Arc::new(Pace::new(4 << 20));
+    let [a, b] = [(); 2].map(|()| remote(&s3).sharing(&pace));
+    a.check().await.unwrap();
+    b.check().await.unwrap();
+    let data = Bytes::from(noise(2 << 20));
+    let t = std::time::Instant::now();
+    let (x, y) = tokio::join!(a.put("a", data.clone()), b.put("b", data.clone()));
+    x.and(y).unwrap();
+    let up = t.elapsed();
+    let all = || 0..data.len() as u64;
+    let (x, y) = tokio::join!(a.get_range("a", all()), b.get_range("b", all()));
+    assert!(x.unwrap() == data && y.unwrap() == data);
+    let down = t.elapsed() - up;
+    // 4 MiB each way, at 4 MiB/s.
+    for took in [up, down] {
+        assert!(took > Duration::from_millis(900), "{took:?}");
+    }
+}
+
 /// Against real servers: `ORBD_TEST_S3=http://host:port,bucket,region,key,secret`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_store() {

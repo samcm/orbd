@@ -58,6 +58,12 @@ there, orbs of other hosts start from their disks.
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
 
+## Hosts on a slow network
+
+`-e ORBD_STORE_UPLOAD_MBIT=260` and `-e ORBD_STORE_DOWNLOAD_MBIT=170` limit what an agent sends and
+fetches, all its orbs together. Waking an orb there can then take longer than Amp waits. The fetch goes
+on, and the next message finds it further along or done.
+
 ## Choose http or https
 
 orbd encrypts everything before it sends it. Still, use `http` only on a network that you trust. Someone
