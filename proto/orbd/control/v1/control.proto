@@ -1010,6 +1010,11 @@ service Orbs {
   // ABORTED or UNAVAILABLE) leaves it where it is, and says where. The move goes on if the
   // caller goes away. Takes the orb's id as PauseOrb does.
   rpc MoveOrb(MoveOrbRequest) returns (MoveOrbResponse);
+  // The orb is to get off an agent that is emptied. One that runs is moved as by MoveOrb, to where
+  // it would wake if it were in the store. One at rest is stored, and the message is empty until
+  // it is: ask again. Of one in the store, whether it needs that agent to wake. Refused if it
+  // cannot get off, or would lose something by it. Takes the orb's id as PauseOrb does.
+  rpc LeaveAgent(LeaveAgentRequest) returns (MoveOrbResponse);
   // Gives an unfinished move up: the orb stays where it is.
   rpc CancelMove(CancelMoveRequest) returns (MoveOrbResponse);
   // Says that the orb is on that agent, which has it while the coordinator does not know it, or
@@ -1386,6 +1391,13 @@ message MoveOrbRequest {
   bool lose_processes = 3;
   // Also to an agent of another pool.
   bool change_pool = 5;
+}
+
+message LeaveAgentRequest {
+  string amp_orb_id = 1;
+  string agent_id = 2;
+  // As in MoveOrbRequest.
+  bool lose_processes = 3;
 }
 
 message CancelMoveRequest {

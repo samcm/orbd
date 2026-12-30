@@ -103,15 +103,29 @@ are kept.
 
 ## Empty a host
 
-Before it leaves for good, or before you wipe its disk:
+Before it leaves for good, gets a new disk or is reinstalled:
 
-1. Run `orbd agent close host-1`: it gets no new orbs. `orbd agent open host-1` takes that back.
-2. Run `orbd orb pause <orb>` for those that still run. With a [store](store.md), sleeping orbs are in it
-   a few minutes later.
-3. Without a store, and for orbs with `/dev/kvm`: push their work, then run
-   `orbd orb delete --force <orb>`.
-4. Run `orbd agent remove host-1`, without `--force`. It refuses while an orb would be lost.
-5. Only then wipe the disk.
+```sh
+orbd agent drain host-1
+```
+
+- The host gets no new orbs. Orbs that run move to other hosts, one after the other, with their programs.
+  Sleeping orbs go to the [store](store.md), and wake elsewhere.
+- Nothing is lost for it. An orb that cannot leave stays, and the end of the output says why.
+  `--lose-processes` also moves orbs whose programs cannot go on elsewhere.
+- Ctrl-C stops it after the present move. Run it again to go on.
+- Without a store, and for orbs with `/dev/kvm`: push their work, then run
+  `orbd orb delete --force <orb>`.
+
+Once it says that the host is empty:
+
+- **The agent's volume stays**, e.g. you only add a disk: start the agent again, then run
+  `orbd agent open host-1`.
+- **The volume goes**, e.g. you wipe the disk or reinstall: first run `orbd agent remove host-1`, without
+  `--force`. It refuses while an orb would be lost. Then
+  [add the host](setup.md#add-a-host) again under a new name.
+
+`orbd agent close host-1` only keeps new orbs away.
 
 ## Update orbd
 

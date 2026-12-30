@@ -6,6 +6,7 @@
 //! * Errors go to stderr (a JSON object with `--json`), with a hint where there is a
 //!   next step, and the exit code says what kind of error it was ([`Exit`]).
 
+pub mod drain;
 pub mod orbs;
 pub mod status;
 

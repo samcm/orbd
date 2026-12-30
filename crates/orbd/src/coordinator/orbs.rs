@@ -247,6 +247,22 @@ impl Orbs for OrbsService {
         .await
     }
 
+    async fn leave_agent(
+        &self,
+        request: Request<pb::LeaveAgentRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        ours(&self.live().await?, &r.amp_orb_id)?;
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::LeaveAgent {
+            amp_orb_id,
+            from: AgentId::new(r.agent_id),
+            lose_processes: r.lose_processes,
+            reply,
+        })
+        .await
+    }
+
     async fn cancel_move(
         &self,
         request: Request<pb::CancelMoveRequest>,

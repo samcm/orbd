@@ -3440,6 +3440,11 @@ fn an_agent_without_the_store() {
     refused(&j, "stays on agent-b, which does without the store");
     refused(&j, why);
     refused(&j, "Change Orb");
+    let j = c.admin(&["agent", "drain", B]);
+    refused(&j, "agent-b is not empty");
+    let stays = "amp-1: agent-b does not use the store: ";
+    assert!(j.stdout.contains(stays), "{}", j.stdout);
+    assert_ok(&c.admin(&["agent", "open", B]), "open");
 
     // Away: the orb is there, and nowhere else.
     c.kill_agent(B);
@@ -3948,3 +3953,133 @@ fn a_sleep_held_in_ram_is_stored_later() {
 mod kept;
 #[path = "backup/mixed.rs"]
 mod mixed;
+
+/// `orbd agent drain agent-a`, in the background.
+fn drain(c: &Cluster) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["agent", "drain", A, "--config"])
+        .arg(c.root().join("coordinator.yaml"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn done(child: std::process::Child) -> Job {
+    let out = child.wait_with_output().unwrap();
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    Job {
+        code: out.status.code().unwrap_or(-1),
+        stdout: text(out.stdout),
+        stderr: text(out.stderr),
+    }
+}
+
+/// amp-1 asleep on A, and these run there; `others` are open.
+fn running_beside(mut c: Cluster, store: &Store, others: &[&str], orbs: &[&str]) -> Cluster {
+    c = asleep_in(c, store, &[&[A], others].concat(), 2, "");
+    let all = |c: &Cluster, what: &str| {
+        for a in others {
+            assert_ok(&c.admin(&["agent", what, a]), what);
+        }
+    };
+    all(&c, "close");
+    for orb in orbs {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        assert_eq!(info_of(&c, orb)["agent_id"], A);
+        make_disk(&payload_file(&state_dir(&c, A), c.orb_id(orb)), 2);
+    }
+    all(&c, "open");
+    c
+}
+
+/// An agent is emptied: an orb asleep is stored, one that runs moves with its programs, and one
+/// that would lose them stays, until it may. Then the agent can go, and nothing is lost.
+#[test]
+fn an_agent_is_drained() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B, C], 4);
+    c.set_agent_yaml(C, OTHER_CPU);
+    let mut c = running_beside(c, &store, &[B, C], &["amp-2", "amp-3"]);
+    // Room for one more there.
+    c.kill_agent(B);
+    c.start_agent_with(B, "", &[("ORBD_CAPACITY_VCPUS", "2")]);
+    c.wait_connected(3);
+    let j = done(drain(&c));
+    println!("{}{}", j.stdout, j.stderr);
+    refused(&j, "agent-a is not empty");
+    for what in [
+        "agent-a is closed since",
+        "amp-2: it is on agent-b, and runs",
+        "amp-3 stays\n",
+        "  amp-3: no other agent can take it: no host has capacity",
+        "--lose-processes",
+    ] {
+        assert!(j.stdout.contains(what), "{what}: {}", j.stdout);
+    }
+    let at = |c: &Cluster, orb: &str| {
+        let i = info_of(c, orb);
+        let text = |k: &str| i[k].as_str().unwrap_or_default().to_owned();
+        (text("agent_id"), text("state"))
+    };
+    let on = |a: &str| (a.to_owned(), "running".to_owned());
+    assert_eq!((at(&c, "amp-2"), at(&c, "amp-3")), (on(B), on(A)));
+    assert_ne!(c.admin(&["agent", "remove", A]).code, 0);
+
+    let j = c.admin(&["agent", "drain", A, "--lose-processes"]);
+    println!("{}{}", j.stdout, j.stderr);
+    assert_ok(&j, "drain");
+    assert!(
+        j.stdout
+            .ends_with("agent-a is empty: it can be switched off")
+    );
+    assert_ok(&c.admin(&["agent", "remove", A]), "remove");
+    c.kill_agent(A);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "it runs, or wakes");
+    assert_eq!(at(&c, "amp-3").0, C);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "make room");
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), B);
+}
+
+/// Ctrl-C stops it after the present move. Run again, it goes on, also when the coordinator died
+/// in between. There is only the pool that its own overflows into.
+#[test]
+fn a_drain_goes_on() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.overflow_into("spot");
+    c.pools.insert(B.into(), "spot".into());
+    let mut c = running_beside(c, &store, &[B], &["amp-2", "amp-3"]);
+    stored_on(&c, A);
+    let slow = |by| (store.fake.as_ref().unwrap()).with(|s| s.slow_put = Duration::from_secs(by));
+    let moves = |c: &Cluster| {
+        let mut all = listed(c).into_iter();
+        all.find(|o| !o["move"].is_null())
+            .map(|o| o["amp_orb_id"].as_str().unwrap().to_owned())
+    };
+    slow(1);
+    let first = drain(&c);
+    wait_until(LONG, "a move", || moves(&c).is_some());
+    let pid = nix::unistd::Pid::from_raw(first.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let j = done(first);
+    refused(&j, "agent-a is not empty");
+    let goes_on = "stopped: `orbd agent drain agent-a` goes on";
+    assert!(j.stdout.contains(goes_on), "{}", j.stdout);
+    let on = |c: &Cluster| ["amp-2", "amp-3"].map(|o| info_of(c, o)["agent_id"].clone());
+    assert_eq!(on(&c), [B, A], "{}", j.stdout);
+
+    let second = drain(&c);
+    wait_until(LONG, "another move", || moves(&c).is_some());
+    c.kill_coordinator();
+    let j = done(second);
+    refused(&j, "run it again");
+    assert!(!j.stdout.contains("stays"), "{}", j.stdout);
+    slow(0);
+    c.start_coordinator("");
+    let j = done(drain(&c));
+    assert_ok(&j, "drain");
+    assert_eq!(on(&c), [B, B], "{}", j.stdout);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    assert_eq!(info(&c)["agent_id"], B);
+}

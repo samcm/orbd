@@ -975,7 +975,7 @@ pub struct MoveJson {
 }
 
 impl MoveJson {
-    fn from_pb(m: &pb::OrbMove) -> Self {
+    pub(super) fn from_pb(m: &pb::OrbMove) -> Self {
         Self {
             phase: m.phase.clone(),
             from: m.from.clone(),
@@ -996,7 +996,7 @@ impl MoveJson {
 }
 
 /// Says on stderr how the move of `orb` goes, whenever that changes, until dropped.
-async fn progress(socket: &Path, orb: &str) {
+pub(super) async fn progress(socket: &Path, orb: &str) {
     let mut last = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;

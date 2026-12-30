@@ -21,6 +21,7 @@ mod errand;
 mod found;
 mod freeing;
 mod hosts;
+mod leaving;
 mod logs;
 pub mod orbs;
 mod pull;

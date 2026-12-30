@@ -97,6 +97,13 @@ pub enum Msg {
         change_pool: bool,
         reply: super::hosts::OrbReply,
     },
+    /// `orbd agent drain` (see `super::leaving`).
+    LeaveAgent {
+        amp_orb_id: AmpOrbId,
+        from: AgentId,
+        lose_processes: bool,
+        reply: super::hosts::OrbReply,
+    },
     /// `orbd orb move --cancel`.
     CancelMove {
         amp_orb_id: AmpOrbId,
@@ -439,6 +446,17 @@ impl Core {
                     let _ = tx
                         .send(Err(GrpcStatus::unavailable("coordinator internal error")))
                         .await;
+                }
+            }
+            Msg::LeaveAgent {
+                amp_orb_id,
+                from,
+                lose_processes,
+                reply,
+            } => {
+                let left = self.leave(amp_orb_id, from, lose_processes, reply).await;
+                if let Err(err) = left {
+                    tracing::error!(error = %format!("{err:#}"), "an orb was not taken off its agent");
                 }
             }
             Msg::MoveOrb {
