@@ -154,7 +154,7 @@ impl Backups {
             if since.is_some() {
                 continue;
             }
-            let Some(r) = self.known_record(db, name, sealed).await? else {
+            let Some(r) = self.read_record(db, name, sealed).await? else {
                 return Ok(Vec::new()); // it may need anything
             };
             keep.extend(r.disk().objects(&r.scope).map(|(n, _)| n));

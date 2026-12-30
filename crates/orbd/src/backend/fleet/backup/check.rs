@@ -73,7 +73,7 @@ impl Backups {
         let names: HashSet<String> = names.into_iter().collect();
         let (mut bad, mut hit) = (HashSet::new(), Vec::new());
         for (record, sealed) in records {
-            let Some(r) = self.known_record(db, &record, &sealed).await? else {
+            let Some(r) = self.read_record(db, &record, &sealed).await? else {
                 continue;
             };
             let needs: Vec<String> = r
@@ -135,7 +135,7 @@ impl Backups {
             })
             .await?;
         for (record, sealed) in marked {
-            let Some(r) = self.known_record(db, &record, &sealed).await? else {
+            let Some(r) = self.read_record(db, &record, &sealed).await? else {
                 continue;
             };
             let needs: Vec<String> = r.objects().map(|(n, _)| n).collect();
@@ -165,7 +165,7 @@ impl Backups {
             }
             let last = super::last_record(orb, true, None);
             if let Some((row, sealed)) = db.call(last).await?
-                && let Some(r) = self.known_record(db, &row.name, &sealed).await?
+                && let Some(r) = self.read_record(db, &row.name, &sealed).await?
             {
                 let missing = self.lacks(db, &row.name, &r).await?;
                 self.mark_bad(db, orb, missing).await?;
@@ -241,7 +241,10 @@ impl Inner {
         let Some((row, sealed)) = self.db.call(last).await.map_err(failed)? else {
             return Err(Status::not_found("the orb has no backup"));
         };
-        let r = b.open_record(&row.name, &sealed).map_err(failed)?;
+        let r = b.read_record(&self.db, &row.name, &sealed).await;
+        let Some(r) = r.map_err(failed)? else {
+            return Err(Status::unavailable("its record cannot be read"));
+        };
         let marks = self.db.call(|c| {
             let mut st = c.prepare("SELECT name, found_ms FROM bad_objects")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
