@@ -643,8 +643,8 @@ fn new_orbs_go_to_the_less_busy_host() {
     assert!(log.contains("a host is busy") && log.contains("agent-a 90% ("));
 }
 
-/// New orbs go where their project snapshot is, though that host is much busier, until it would
-/// be overloaded: then they go to the other, counted as a `busy` miss.
+/// New orbs go where their project snapshot is, though that host is much busier, until it is
+/// overloaded: then they go to the other, counted as a `busy` miss.
 #[test]
 fn new_orbs_go_to_their_snapshot_until_its_host_is_overloaded() {
     let mut c = Cluster::new(&["holder", "other"], 6);
@@ -660,13 +660,14 @@ fn new_orbs_go_to_their_snapshot_until_its_host_is_overloaded() {
     c.start_agent("other", "");
     c.wait_connected(2);
 
-    // Each may use a quarter of the host: 65 %, 90 %, 115 %.
+    // Each may use a quarter of the host, which is at 40 %, 65 % and 90 % without the next.
     for (orb, host) in [("amp-2", "holder"), ("amp-3", "holder"), ("amp-4", "other")] {
         assert_ok(&c.dispatch("spawn", orb, &snap), orb);
         assert!(c.fake_orb(host, orb).running, "{orb} goes to {host}");
     }
     let got = ["hit", "busy", "elsewhere"].map(|r| placements(&c, r));
     assert_eq!(got, [2, 1, 0], "hit, busy, elsewhere");
+    assert!(c.logs().contains("holders=holder ("), "its load too");
 }
 
 /// An orb whose first spawn its agent refused for reasons of its own (here its image

@@ -78,7 +78,8 @@ New orbs go to the host with the most room, but not to one that is much busier t
 goes for orbs that wake from the [store](store.md) on another host. `orbd status` shows how busy each is.
 
 If a host has the project's snapshot, new orbs of that project go there, as they start much faster from
-it. They go elsewhere only once that host is overloaded and another is not.
+it. They go elsewhere if that host is full, closed, or much busier than another and overloaded, or if it
+needs the room to wake orbs that sleep there.
 
 - **Pool:** an orb type with `pool: spot` goes only to hosts with `ORBD_POOL=spot`. The name is yours
   to choose. Hosts and types without one are in the pool `default`.
