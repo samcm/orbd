@@ -97,6 +97,8 @@ const AT_ONCE: usize = 4;
 const SILENT: Duration = Duration::from_secs(20 * 60);
 /// How long the coordinator's own requests are tried.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// And at most for a record that is needed to start an orb, and cannot be read here.
+const RECORD_WAIT: Duration = Duration::from_secs(5);
 /// The next try for an orb whose backup failed, doubling up to a limit. One that was only
 /// used meanwhile, or whose agent restarted, waits as after any use.
 const RETRY: Duration = Duration::from_secs(300);
@@ -1199,12 +1201,13 @@ impl Backups {
         let why = match read {
             Ok((r, sealed)) => {
                 tracing::warn!(orb = %r.orb.id, record = %name, "this database has a record that cannot be read: it is as the store has it again");
-                db.call(move |c| {
+                let keep = move |c: &mut Connection| {
                     let sql = "UPDATE backups SET sealed = ?2 WHERE name = ?1";
-                    Ok(c.execute(sql, params![name, &sealed[..]])?)
-                })
-                .await?;
-                return Ok(Some(r));
+                    c.execute(sql, params![name, &sealed[..]])?;
+                    check::whole_again(c, &name, &r)?;
+                    Ok(r)
+                };
+                return Ok(Some(db.call(keep).await?));
             }
             Err(e) => format!("{e:#}"),
         };
@@ -1895,7 +1898,12 @@ impl Backups {
             })
             .await?;
         let (name, sealed, memory) = found.context("the store's record of it is not known here")?;
-        let record = self.open_record(&name, &sealed)?;
+        // The coordinator waits for this: no orb may wait for long for the record of another.
+        let read = self.read_record(db, &name, &sealed);
+        let read = tokio::time::timeout(crate::wait(RECORD_WAIT), read).await;
+        let read =
+            read.context("its record is to be read from the store, which does not answer")?;
+        let record = read?.with_context(|| format!("record {name} cannot be read"))?;
         let of_memory: Vec<String> = match &record.memory {
             Some(m) => objects(&record.scope, &m.manifest, &m.packs)
                 .map(|(n, _)| n)

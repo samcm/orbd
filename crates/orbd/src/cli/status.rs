@@ -1639,7 +1639,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 format!(
                     "the last backup of {} is missing something in the store, or damaged there",
                     match damaged.len() {
-                        n @ 4.. => format!("{} and {} more orbs", damaged[..3].join(", "), n - 3),
+                        n @ 5.. => format!("{} and {} more orbs", damaged[..3].join(", "), n - 3),
                         _ => damaged.join(", "),
                     }
                 ),

@@ -1648,7 +1648,7 @@ fn nothing_goes_that_a_record_may_need() {
     stored_on(&c, A);
     // What is not needed goes as soon as that is seen.
     restart(&mut c, "coordinator::clear::times=return(1/0)", 1);
-    // By now it was compared, which is done every hour.
+    // By now all was compared, which is done once a day.
     std::thread::sleep(A_WHILE);
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.fail_data = true);
@@ -1735,37 +1735,58 @@ fn the_record_in_the_store_is_the_truth() {
     let status = c.admin(&["status"]).stdout;
     assert!(status.contains("no problems"), "{status}");
     lose(&mut c, A);
+    // It goes bad again while the coordinator runs, and for a while in the store too.
+    assert_eq!(spoil_row(&c), name);
+    spoil_object(&store, &name);
+    let check = c.admin(&["orb", "check-backup", "amp-1"]);
+    assert_eq!(check.code, 6, "{}", said(&check));
+    assert!(said(&check).contains(&name), "{}", said(&check));
+    assert!(c.admin(&["status"]).stdout.contains(DAMAGED));
+    s.with(|s| s.objects.insert(name, was));
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!(info_of(&c, "amp-1")["agent_id"], B);
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains(DAMAGED), "{status}");
 }
 
 /// Nothing of a deleted orb is needed, so it goes from the store also if something of it is damaged.
 #[test]
 fn a_damaged_orb_is_cleared_once_it_is_deleted() {
     std::thread::scope(|s| {
-        s.spawn(|| delete_damaged(true));
-        s.spawn(|| delete_damaged(false));
+        for what in ["a pack", "its record", "its record, which is gone"] {
+            s.spawn(move || delete_damaged(what));
+        }
     });
 }
 
-fn delete_damaged(record: bool) {
+fn delete_damaged(what: &str) {
     let store = Store::new("");
     let mut c = asleep(&store, &[A], 3);
     stored_on(&c, A);
     let s = store.fake.as_ref().unwrap();
     // Nor is it stored again.
     s.with(|s| s.fail_data = true);
-    if record {
-        let name = spoil_row(&c);
-        spoil_object(&store, &name);
-    } else {
-        let data = store.names("data/");
-        s.with(|s| s.objects.remove(&data[0]).unwrap());
+    let gone = what == "its record, which is gone";
+    match what {
+        "a pack" => {
+            let data = store.names("data/");
+            s.with(|s| s.objects.remove(&data[0]).unwrap());
+        }
+        "its record" => spoil_object(&store, &spoil_row(&c)),
+        _ => {}
     }
     restart(&mut c, TIMES, 1);
-    wait_until(LONG, "that it is damaged", || {
-        c.admin(&["status"]).stdout.contains(DAMAGED)
-    });
+    if gone {
+        // By now all was compared.
+        std::thread::sleep(A_WHILE);
+        let name = spoil_row(&c);
+        s.with(|s| s.objects.remove(&name).unwrap());
+    }
+    wait_until(LONG, what, || c.admin(&["status"]).stdout.contains(DAMAGED));
+    // Nothing goes while it is not deleted.
+    let data = store.names("data/");
+    std::thread::sleep(2 * A_WHILE);
+    assert_eq!(store.names("data/"), data, "{what}");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     s.with(|s| s.fail_data = false);
     wait_until(LONG, "its disk to go", || store.names("data/").is_empty());
@@ -1773,6 +1794,17 @@ fn delete_damaged(record: bool) {
         c.admin(&["status"]).stdout.contains("no problems")
     });
     assert_ok(&c.admin(&["orb", "check-backup", "--all"]), "check-backup");
+    // A month later nothing is left of it, here or there.
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    db.busy_timeout(LONG).unwrap();
+    db.execute("UPDATE places SET at_ms = 1", []).unwrap();
+    wait_until(LONG, "all of it to go", || {
+        store.names("records/").is_empty()
+    });
+    wait_until(LONG, "its rows to go", || {
+        let sql = "SELECT count(*) FROM backups";
+        db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() == 0
+    });
 }
 
 /// The bucket is the new coordinator's. The old one lives on, and writes nothing there.

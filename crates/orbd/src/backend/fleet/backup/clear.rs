@@ -225,10 +225,14 @@ impl Backups {
         }
         let mut lacks = here;
         lacks.retain(|n| !listed.contains(n));
-        if !lacks.is_empty() {
-            for n in lacks {
-                self.keep_record(db, &n).await?;
-            }
+        let mut wait = false;
+        for n in lacks {
+            // One that nobody can read any more is no reason to wait: its orb is damaged by now, or
+            // deleted. But what says where an orb is may be all that says that it was deleted.
+            let place = parse_name(&n).is_some_and(|p| p.2 == Kind::Place);
+            wait |= self.keep_record(db, &n).await? || place;
+        }
+        if wait {
             return Ok(Vec::new());
         }
         let needs = db.call(move |c| {
@@ -321,9 +325,15 @@ impl Inner {
                         for sql in [
                             "DELETE FROM bad_objects WHERE name = ?1",
                             "DELETE FROM backups WHERE name = ?1",
-                            "DELETE FROM places WHERE name = ?1",
                         ] {
                             tx.prepare_cached(sql)?.execute([&n])?;
+                        }
+                        let sql = "DELETE FROM places WHERE name = ?1";
+                        if tx.prepare_cached(sql)?.execute([&n])? > 0 && all {
+                            // That it was deleted was the last to go: nor is there a record that
+                            // the store has lost.
+                            let sql = "DELETE FROM backups WHERE orb_id = ?1";
+                            tx.execute(sql, [orb.to_string()])?;
                         }
                     }
                     Ok(tx.commit()?)
