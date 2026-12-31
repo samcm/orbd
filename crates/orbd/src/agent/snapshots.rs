@@ -7,7 +7,7 @@
 //! takes a snapshot only from that host.
 
 use super::arrivals::{make_dir, remove_dir, track};
-use super::objects::{self, within};
+use super::objects::{self, Unheard, within};
 use super::{Shared, backup::Whole, db, gc, session::shares_snapshots};
 use crate::model::{
     FetchId, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, unix_ms_now,
@@ -279,7 +279,18 @@ async fn fetch(
         orb_id,
         ..Default::default()
     };
-    let leave = within(objects::client(sh).await?.begin_snapshot(ask)).await?;
+    // A new orb waits for this, or else runs the project's setup.
+    let mut tries = 5;
+    let leave = loop {
+        tries -= 1;
+        match within(objects::client(sh).await?.begin_snapshot(ask.clone())).await {
+            Err(e) if tries > 0 && e.is::<Unheard>() => {
+                tracing::debug!(%key, error = %format!("{e:#}"), "asking for a project snapshot again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            said => break said?,
+        }
+    };
     if leave.id.is_empty() {
         return Ok(false);
     }

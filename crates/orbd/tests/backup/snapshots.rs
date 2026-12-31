@@ -162,6 +162,26 @@ fn a_snapshot_starts_orbs_on_another_host() {
     }
 }
 
+/// A new orb gets its snapshot though each connection that takes breaks once.
+#[test]
+fn a_snapshot_arrives_over_connections_that_break() {
+    use super::connections::{Door, Next::*};
+    let store = Store::new("");
+    let mut c = published_in(Cluster::new(&[A], 4), &store, &[A], 2);
+    let door = Door::new(&store, &c);
+    door.start(&mut c, B);
+    c.wait_connected(2);
+    let first = snapshot_dir(&c, A, SNAP);
+    only_b(&mut c);
+    // To ask for it, and to fetch it.
+    door.then(&[Breaks, Passes, Breaks]);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");
+    door.all_came();
+    let its = payload(&c, B, "amp-2");
+    assert!(same(&its, &first.join("disk.raw")));
+    assert_eq!(fetched(&c, B), 1);
+}
+
 /// While the store is away orbs start from their image, at once. Later ones have the snapshot.
 #[test]
 fn without_the_store_orbs_start_from_their_image() {

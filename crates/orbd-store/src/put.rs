@@ -191,15 +191,22 @@ pub async fn put(
     let mut rep = PutReport::default();
     let mut base = match &job.base {
         None => Manifest::default(),
-        Some(r) => match crate::get::load(&*store, &job.scope, &job.keys, r).await {
-            Ok(m) => m,
-            // Not built on what cannot be read: everything is sent again.
-            Err(e) if e.is::<Damage>() => {
-                tracing::warn!(scope = job.scope, error = %format!("{e:#}"), "storing the whole disk again");
-                Manifest::default()
+        Some(r) => {
+            // Nothing was sent yet that would be worth recording.
+            let loaded = tokio::select! {
+                m = crate::get::load(&*store, &job.scope, &job.keys, r) => m,
+                () = o.cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            match loaded {
+                Ok(m) => m,
+                // Not built on what cannot be read: everything is sent again.
+                Err(e) if e.is::<Damage>() => {
+                    tracing::warn!(scope = job.scope, error = %format!("{e:#}"), "storing the whole disk again");
+                    Manifest::default()
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        },
+        }
     };
     let packs = base.packs.clone();
     base.entries

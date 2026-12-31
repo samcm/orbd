@@ -40,11 +40,43 @@ struct Signs {
     trouble: Mutex<Option<String>>,
 }
 
+/// In errors of requests that got no answer: the connection could not be made, or broke.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("no answer")]
+pub(super) struct Unheard;
+
+/// Whether `s` says that what the other side is was refused here, or this agent there: that is no
+/// matter of the network.
+fn is_refused(s: &Status) -> bool {
+    use rustls::Error::{InvalidCertificate, NoCertificatesPresented, PeerIncompatible};
+    let mut next = std::error::Error::source(s);
+    while let Some(e) = next {
+        // An `io::Error` does not name what it wraps as its source.
+        let io = e.downcast_ref::<std::io::Error>();
+        let e = match io.and_then(|e| e.get_ref()) {
+            Some(inner) => inner as &(dyn std::error::Error + 'static),
+            None => e,
+        };
+        if let Some(e) = e.downcast_ref::<rustls::Error>() {
+            return matches!(
+                e,
+                InvalidCertificate(_) | NoCertificatesPresented | PeerIncompatible(_)
+            );
+        }
+        next = e.source();
+    }
+    false
+}
+
 /// An answer that will not change is not asked for again.
 fn answer(s: Status) -> anyhow::Error {
     let e = anyhow!("the coordinator: {}", s.message());
     match s.code() {
-        Code::NotFound
+        _ if is_refused(&s) => e.context(Final),
+        // Made here, of an error of the connection.
+        _ if std::error::Error::source(&s).is_some() => e.context(Unheard),
+        Code::Unauthenticated
+        | Code::NotFound
         | Code::PermissionDenied
         | Code::FailedPrecondition
         | Code::InvalidArgument
@@ -136,8 +168,10 @@ impl HostPace {
     }
 }
 
+/// It connects at the first request.
 pub(super) async fn client(sh: &Shared) -> Result<AgentControlClient<Channel>> {
-    Ok(AgentControlClient::new(sh.identity.mtls_channel().await?))
+    let channel = sh.identity.lazy_mtls_channel().await?;
+    Ok(AgentControlClient::new(channel))
 }
 
 /// In tests, an upload of a few MiB is to have many packs, and manifests in between.

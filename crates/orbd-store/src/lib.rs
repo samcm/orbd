@@ -76,6 +76,11 @@ impl Cancel {
             false => Ok(()),
         }
     }
+    pub async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
