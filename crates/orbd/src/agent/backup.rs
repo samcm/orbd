@@ -13,14 +13,13 @@
 //! recorded with it. A sleep held in RAM is not backed up before it is written. A restore puts
 //! the same files into the move's directory, and from there on is a move.
 
-use super::objects::{self, PATIENCE, within};
+use super::objects::{self, Contact, PATIENCE, Version, within};
 use super::{Shared, copies, db, executor};
 use crate::model::*;
 use crate::runtime::{Export, FileEntry, Header, Runtime, RuntimeError};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use orbd_proto::control::v1 as pb;
-use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use orbd_store::crypto::ScopeKeys;
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutReport, Recorder, Saved};
@@ -33,7 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Channel;
 
 /// Version of [`Meta`].
 const FORMAT: u32 = 1;
@@ -163,7 +161,7 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::BackupOrder) -> Result<()> {
 async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
     let started = Instant::now();
     let r = back_up(sh, o, cancel).await;
-    let mut held_secs = 0;
+    let mut held = None;
     let error = match r {
         Ok(r) => {
             tracing::info!(
@@ -176,9 +174,9 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
             String::new()
         }
         Err(e) if e.is::<Held>() => {
-            let left = e.downcast_ref::<Held>().map_or(0, |h| h.0.as_secs());
-            held_secs = left.clamp(1, 24 * 3600) as u32;
-            tracing::debug!(orb = %o.orb.id, held_secs, "no backup yet: it sleeps in RAM");
+            let left = e.downcast_ref::<Held>().map_or(Duration::ZERO, |h| h.0);
+            tracing::debug!(orb = %o.orb.id, secs = left.as_secs(), "no backup yet: it sleeps in RAM");
+            held = Some(Instant::now() + left.min(Duration::from_secs(24 * 3600)));
             String::new()
         }
         Err(e) if e.is::<Cancelled>() || cancel.is_cancelled() => {
@@ -190,21 +188,24 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
             format!("{e:#}")
         }
     };
-    let end = pb::EndBackupRequest {
-        task_id: o.task.clone(),
-        error,
-        held_secs,
-    };
-    report_end(sh, o, end).await;
+    report_end(sh, o, error, held).await;
 }
 
 /// The coordinator has only so many backups under way, and none else of this orb. If it does not
 /// hear of the end, it asks only an agent that has connected anew, or was silent for long.
-async fn report_end(sh: &Shared, o: &Order, end: pb::EndBackupRequest) {
+/// `held`: until when the orb sleeps in RAM.
+async fn report_end(sh: &Shared, o: &Order, error: String, held: Option<Instant>) {
     let started = Instant::now();
     let mut wait = Duration::from_millis(500);
     loop {
-        let say = async { within(objects::client(sh).await?.end_backup(end.clone())).await };
+        // 0 says that it is not held.
+        let left = held.map(|h| h.saturating_duration_since(Instant::now()).as_secs().max(1));
+        let end = pb::EndBackupRequest {
+            task_id: o.task.clone(),
+            error: error.clone(),
+            held_secs: left.unwrap_or(0) as u32,
+        };
+        let say = async { within(objects::client(sh).await?.end_backup(end)).await };
         let Err(e) = say.await else { return };
         let replaced = {
             let running = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,15 +286,16 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
     let keys = ScopeKeys::new(&o.store.scope, &o.store.key);
     let base = o.base.clone();
     let job = job(o, &*rt, disk, DISK, self::id(&o.task)?, keys, base).await?;
+    let contact = objects::Contact::new(sh).await?;
     let rec = Records {
         sh,
-        client: objects::client(sh).await?,
+        contact: contact.clone(),
         order: o,
         synced,
         memory,
         cancel,
     };
-    objects::upload(sh, &o.task, &job, &o.store, cancel, &rec).await
+    objects::upload(sh, &contact, &o.task, &job, &o.store, cancel, &rec).await
 }
 
 /// What it takes to store the files of `export`: `large` by itself, the others with it.
@@ -350,7 +352,7 @@ impl Recorder for Whole {
 
 struct Records<'a> {
     sh: &'a Shared,
-    client: AgentControlClient<Channel>,
+    contact: Arc<Contact>,
     order: &'a Order,
     synced: bool,
     /// Sent once all of the disk is stored: what is stored of a disk serves the next backup if
@@ -365,7 +367,17 @@ impl Recorder for Records<'_> {
         let mut memory = String::new();
         if let Some(job) = self.memory.as_ref().filter(|_| s.complete) {
             let (o, whole) = (self.order, Whole::default());
-            objects::upload(self.sh, &o.task, job, &o.store, self.cancel, &whole).await?;
+            let contact = &self.contact;
+            objects::upload(
+                self.sh,
+                contact,
+                &o.task,
+                job,
+                &o.store,
+                self.cancel,
+                &whole,
+            )
+            .await?;
             let stored = whole.0.into_inner().unwrap_or_else(|e| e.into_inner());
             memory = serde_json::to_string(&stored.context("the memory was not stored")?)?;
         }
@@ -383,7 +395,7 @@ impl Recorder for Records<'_> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
         loop {
-            let e = match within(self.client.clone().save_backup(ask.clone())).await {
+            let e = match within(self.contact.client.clone().save_backup(ask.clone())).await {
                 Ok(r) if r.version.is_empty() => return Ok(()),
                 Ok(r) => {
                     crate::crash_point!("agent::backup::stored");
@@ -415,8 +427,8 @@ pub(super) fn check(sh: &Arc<Shared>, o: pb::CheckOrder) {
         let read = async {
             let store = crate::model::wire::store_access(o.store.as_ref())?;
             let manifest = serde_json::from_str(&o.manifest)?;
-            let v = objects::Version::open(&sh, &o.id, &store, &manifest, &Arc::default(), &token)
-                .await?;
+            let contact = Contact::new(&sh).await?;
+            let v = Version::open(&sh, &contact, &o.id, &store, &manifest, &token).await?;
             v.check().await
         };
         let r = tokio::select! {
@@ -464,18 +476,21 @@ pub(super) async fn fetch(
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
 ) -> Result<Header> {
-    let heard = Arc::default();
+    let contact = Contact::new(sh).await?;
     let has_session = || {
         let session = sh.session.lock().unwrap_or_else(|e| e.into_inner());
         session.is_some()
     };
     let step = crate::wait(UNHEARD) / STEPS;
     let r = tokio::select! {
-        r = fetch_all(sh, rt, orb, f, files, written, &heard, token) => r,
+        r = fetch_all(sh, rt, orb, f, files, written, &contact, token) => r,
         // Nothing is being written yet.
-        () = is_unheard(&heard, step, has_session) => Err(anyhow!(
-            "the coordinator answers this agent, but none of the connections made for the fetch"
-        )),
+        () = is_unheard(&contact.heard, step, has_session) => {
+            let why = contact.trouble().clone().unwrap_or_default();
+            Err(anyhow!(
+                "the coordinator answers this agent, but no connection made for the fetch: {why}"
+            ))
+        }
     };
     if let Err(e) = &r
         && let Some(bad) = e.downcast_ref::<Bad>()
@@ -513,7 +528,7 @@ async fn fetch_all(
     f: &Fetch,
     files: &Path,
     written: &Arc<AtomicU64>,
-    heard: &Arc<AtomicBool>,
+    contact: &Arc<Contact>,
     token: &CancellationToken,
 ) -> Result<Header> {
     let (id, from) = (f.id.to_string(), &f.from);
@@ -528,7 +543,7 @@ async fn fetch_all(
     let (mut small, mut large, mut entries, mut about) = (vec![], vec![], vec![], None);
     let mut holds = 0;
     for (name, store, which) in parts {
-        let v = objects::Version::open(sh, &id, &store, which, heard, token).await?;
+        let v = Version::open(sh, contact, &id, &store, which, token).await?;
         holds += v.manifest.entries.len() as u64 * CHUNK as u64;
         let meta: Meta =
             serde_json::from_slice(&v.manifest.meta).context("the backup's description")?;

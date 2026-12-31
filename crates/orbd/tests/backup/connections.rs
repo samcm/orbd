@@ -140,15 +140,26 @@ fn to_be_fetched_of(
     (c, door)
 }
 
-/// One for its disk and one for its memory, and neither is made at once.
+/// It is not made at once.
 #[test]
 fn a_fetch_makes_its_connections_again() {
     let store = Store::new("");
     let (c, door) = to_be_fetched(&store, "");
-    door.then(&[Breaks, Breaks, Passes, Breaks]);
+    door.then(&[Breaks, Breaks]);
     woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), B);
     door.all_came();
     fetched_once(&c);
+}
+
+/// What works for the orb's disk serves its memory, too: no other connection could be made.
+#[test]
+fn a_fetch_needs_one_connection() {
+    let store = Store::new("");
+    let (c, door) = to_be_fetched(&store, "");
+    door.then(&[&[Passes][..], &[Breaks; 999]].concat());
+    let job = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "60000")]);
+    woke_with_its_programs(&c, &job, B);
+    assert_eq!(door.left(), 999);
 }
 
 #[track_caller]
@@ -195,8 +206,8 @@ fn a_fetch_that_is_never_heard_leaves_the_orb_to_others() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
     assert_eq!(info_of(&c, "amp-1")["agent_id"], C);
-    let why = "but none of the connections made for the fetch";
-    assert!(c_log(&c).contains(why));
+    let why = "but no connection made for the fetch: no answer: the coordinator: ";
+    assert!(c_log(&c).contains(why), "{}", c_log(&c));
 }
 
 /// Without a session it is the network, however long: the host goes on once that is back.
@@ -245,6 +256,27 @@ fn the_end_of_a_backup_is_said_again() {
     s.with(|s| s.hold = None);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause again");
     stored_on(&c, A);
+}
+
+/// It sleeps in RAM for a while yet: until then, however late the coordinator hears of it.
+#[test]
+fn a_late_word_of_a_held_sleep_counts_from_when_it_was_true() {
+    let store = Store::new("");
+    let mut c = asleep_in(Cluster::new(&[A], 1), &store, &[A], 2, "");
+    stored_on(&c, A);
+    let door = Door::new(&store, &c);
+    c.kill_agent(A);
+    c.wait_connected(0);
+    door.start(&mut c, A, "agent::hold::left=1*return(20)");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+    // It is said after 15.5 s.
+    door.then(&[Breaks; 5]);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let paused = Instant::now();
+    stored_on(&c, A);
+    let after = paused.elapsed().as_secs();
+    assert!((19..30).contains(&after), "{after} s");
 }
 
 /// Requests of a fetch are tried again for long. An agent that stops meanwhile has its time for the
@@ -313,10 +345,11 @@ fn a_backup_makes_its_connections_again() {
     door.start(&mut c, A, "");
     c.wait_connected(1);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
-    door.then(&[Breaks, Breaks, Passes, Breaks]);
+    // One for the disk, the memory and the record of both, and one to say that it ended.
+    door.then(&[Breaks, Breaks, Passes, Impostor]);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     stored_on(&c, A);
-    door.all_came();
+    wait_until(LONG, "the end to be said", || door.left() == 0);
     let log = agent_log(&c, A);
     assert!(!log.contains("backup failed"), "{log}");
 

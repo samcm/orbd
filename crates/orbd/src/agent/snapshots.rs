@@ -343,8 +343,8 @@ async fn bring(
     );
     let (written, _end) = track(sh, id, leave.bytes).context("it is being fetched")?;
     let token = sh.draining.child_token();
-    let v =
-        objects::Version::open(sh, &leave.id, &store, &manifest, &Arc::default(), &token).await?;
+    let contact = objects::Contact::new(sh).await?;
+    let v = objects::Version::open(sh, &contact, &leave.id, &store, &manifest, &token).await?;
     let raw = &v.manifest.meta;
     let meta: serde_json::Value = serde_json::from_slice(raw)?;
     ensure!(meta["key"] == key.as_str(), "it is another snapshot");
@@ -521,8 +521,9 @@ async fn store(
         meta: tokio::fs::read(dir.join("meta.json")).await?,
     };
     let (cancel, whole) = (Cancel::default(), Whole::default());
+    let contact = objects::Contact::new(sh).await?;
     let report = tokio::select! {
-        r = objects::upload(sh, &leave.id, &job, &access, &cancel, &whole) => r,
+        r = objects::upload(sh, &contact, &leave.id, &job, &access, &cancel, &whole) => r,
         () = sh.draining.cancelled() => {
             cancel.cancel();
             Err(Cancelled.into())

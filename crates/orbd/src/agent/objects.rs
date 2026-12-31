@@ -34,15 +34,35 @@ const FETCH_AGAIN: Duration = Duration::from_secs(5);
 /// what an SSD gives, for the orbs that run.
 const READ: u64 = 800 << 20;
 
-/// The coordinator signs what the task or move `id` needs.
-struct Signs {
-    client: AgentControlClient<Channel>,
-    id: String,
-    /// Set once it answered.
-    heard: Arc<AtomicBool>,
+/// The connection to the coordinator that all parts of a transfer share.
+pub(super) struct Contact {
+    pub client: AgentControlClient<Channel>,
+    /// Set once the coordinator said anything to a request to sign.
+    pub heard: AtomicBool,
     /// Why the last request failed, if none has worked since. The coordinator hears of it with
     /// the next one, long before it is given up.
     trouble: Mutex<Option<String>>,
+}
+
+impl Contact {
+    /// It connects at the first request.
+    pub async fn new(sh: &Shared) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            client: client(sh).await?,
+            heard: AtomicBool::new(false),
+            trouble: Mutex::default(),
+        }))
+    }
+
+    pub fn trouble(&self) -> MutexGuard<'_, Option<String>> {
+        self.trouble.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The coordinator signs what the task or move `id` needs.
+struct Signs {
+    contact: Arc<Contact>,
+    id: String,
 }
 
 /// In errors of requests that the coordinator did not answer.
@@ -115,34 +135,28 @@ pub(super) async fn again(sh: &Shared, wait: Duration) -> bool {
 }
 
 impl Signs {
-    async fn new(sh: &Shared, id: &str, heard: Arc<AtomicBool>) -> Result<Self> {
-        Ok(Self {
-            client: client(sh).await?,
+    fn new(contact: &Arc<Contact>, id: &str) -> Self {
+        Self {
+            contact: contact.clone(),
             id: id.into(),
-            heard,
-            trouble: Mutex::default(),
-        })
-    }
-
-    fn trouble(&self) -> MutexGuard<'_, Option<String>> {
-        self.trouble.lock().unwrap_or_else(|e| e.into_inner())
+        }
     }
 
     async fn sign(&self, name: &str, store: Option<&Digests>) -> Result<Signed> {
         let ask = pb::SignObjectRequest {
             id: self.id.clone(),
             name: name.into(),
-            trouble: self.trouble().clone().unwrap_or_default(),
+            trouble: self.contact.trouble().clone().unwrap_or_default(),
             store: store.map(|d| pb::ObjectDigests {
                 length: d.len,
                 md5: d.md5.to_vec(),
                 sha256: d.sha256.to_vec(),
             }),
         };
-        let s = match within(self.client.clone().sign_object(ask)).await {
+        let s = match within(self.contact.client.clone().sign_object(ask)).await {
             Err(e) => match e.downcast_ref::<Unheard>() {
                 // Once the coordinator was there, it is a proxy's word while that is away.
-                Some(Unheard::Impostor) if !self.heard.load(Ordering::Relaxed) => {
+                Some(Unheard::Impostor) if !self.contact.heard.load(Ordering::Relaxed) => {
                     return Err(e.context(Final));
                 }
                 Some(_) => return Err(e),
@@ -150,7 +164,7 @@ impl Signs {
             },
             said => said,
         };
-        self.heard.store(true, Ordering::Relaxed);
+        self.contact.heard.store(true, Ordering::Relaxed);
         let s = s?;
         Ok(Signed {
             url: s.url,
@@ -168,7 +182,7 @@ impl Signer for Signs {
         self.sign(name, None).await
     }
     fn tried(&self, error: Option<&anyhow::Error>) {
-        let mut trouble = self.trouble();
+        let mut trouble = self.contact.trouble();
         let why = error.filter(|e| !e.is::<Final>()).map(|e| format!("{e:#}"));
         match &why {
             Some(e) if trouble.is_none() => {
@@ -217,13 +231,14 @@ fn small() -> bool {
 /// the disk or the CPU.
 pub(super) async fn upload(
     sh: &Shared,
+    contact: &Arc<Contact>,
     id: &str,
     job: &Job,
     access: &StoreAccess,
     cancel: &Cancel,
     rec: &dyn Recorder,
 ) -> Result<PutReport> {
-    let signs = Signs::new(sh, id, Arc::default()).await?;
+    let signs = Signs::new(contact, id);
     let pace = sh.store_pace.upload.clone();
     let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
     let mut options = PutOptions {
@@ -247,17 +262,16 @@ pub(super) struct Version {
 }
 
 impl Version {
-    /// `id`: what gives this agent leave to read it. `heard` is set once the coordinator said
-    /// anything to that.
+    /// `id`: what gives this agent leave to read it.
     pub async fn open(
         sh: &Shared,
+        contact: &Arc<Contact>,
         id: &str,
         access: &StoreAccess,
         which: &Ref,
-        heard: &Arc<AtomicBool>,
         token: &CancellationToken,
     ) -> Result<Self> {
-        let signs = Signs::new(sh, id, heard.clone()).await?;
+        let signs = Signs::new(contact, id);
         let pace = sh.store_pace.download.clone();
         let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
         let store = store.waiting_at_most(crate::wait(FETCH_AGAIN));
