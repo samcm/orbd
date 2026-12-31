@@ -29,7 +29,7 @@ use orbd_store::{Bad, CHUNK, Cancel, Cancelled, Id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,10 @@ use tonic::transport::Channel;
 
 /// Version of [`Meta`].
 const FORMAT: u32 = 1;
+/// How long a fetch may get no answer of the coordinator while the agent's session does. A wake
+/// that waits for it has five minutes, and the coordinator asks the same agent once more before it
+/// starts the orb without its programs.
+const UNHEARD: Duration = Duration::from_secs(60);
 const DISK: &str = "disk.raw";
 const MEMORY: &str = "memory";
 /// All files beside the disk.
@@ -186,18 +190,35 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
             format!("{e:#}")
         }
     };
-    // If this gets lost, the coordinator asks again.
-    let end = async {
-        let task_id = o.task.clone();
-        let ask = pb::EndBackupRequest {
-            task_id,
-            error,
-            held_secs,
-        };
-        within(objects::client(sh).await?.end_backup(ask)).await
+    let end = pb::EndBackupRequest {
+        task_id: o.task.clone(),
+        error,
+        held_secs,
     };
-    if let Err(e) = end.await {
-        tracing::debug!(error = %format!("{e:#}"), "the end of a backup was not reported");
+    report_end(sh, o, end).await;
+}
+
+/// The coordinator has only so many backups under way, and none else of this orb. If it does not
+/// hear of the end, it asks only an agent that has connected anew, or was silent for long.
+async fn report_end(sh: &Shared, o: &Order, end: pb::EndBackupRequest) {
+    let started = Instant::now();
+    let mut wait = Duration::from_millis(500);
+    loop {
+        let say = async { within(objects::client(sh).await?.end_backup(end.clone())).await };
+        let Err(e) = say.await else { return };
+        let replaced = {
+            let running = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
+            running.get(&o.orb.id).is_none_or(|r| r.task != o.task)
+        };
+        if e.is::<Final>()
+            || replaced
+            || started.elapsed() > PATIENCE
+            || !objects::again(sh, wait).await
+        {
+            tracing::debug!(error = %format!("{e:#}"), "the end of a backup was not reported");
+            return;
+        }
+        wait = (wait * 2).min(Duration::from_secs(20));
     }
 }
 
@@ -394,7 +415,8 @@ pub(super) fn check(sh: &Arc<Shared>, o: pb::CheckOrder) {
         let read = async {
             let store = crate::model::wire::store_access(o.store.as_ref())?;
             let manifest = serde_json::from_str(&o.manifest)?;
-            let v = objects::Version::open(&sh, &o.id, &store, &manifest, &token).await?;
+            let v = objects::Version::open(&sh, &o.id, &store, &manifest, &Arc::default(), &token)
+                .await?;
             v.check().await
         };
         let r = tokio::select! {
@@ -421,11 +443,13 @@ async fn report_check(sh: &Shared, said: pb::CheckReport) {
     loop {
         let say = async { within(objects::client(sh).await?.report_check(said.clone())).await };
         let Err(e) = say.await else { return };
-        if e.is::<Final>() || started.elapsed() > Duration::from_secs(120) {
+        if e.is::<Final>()
+            || started.elapsed() > Duration::from_secs(120)
+            || !objects::again(sh, Duration::from_secs(2)).await
+        {
             tracing::warn!(error = %format!("{e:#}"), "what a check of the store found was not reported");
             return;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -440,7 +464,19 @@ pub(super) async fn fetch(
     written: &Arc<AtomicU64>,
     token: &CancellationToken,
 ) -> Result<Header> {
-    let r = fetch_all(sh, rt, orb, f, files, written, token).await;
+    let heard = Arc::default();
+    let has_session = || {
+        let session = sh.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.is_some()
+    };
+    let step = crate::wait(UNHEARD) / STEPS;
+    let r = tokio::select! {
+        r = fetch_all(sh, rt, orb, f, files, written, &heard, token) => r,
+        // Nothing is being written yet.
+        () = is_unheard(&heard, step, has_session) => Err(anyhow!(
+            "the coordinator answers this agent, but none of the connections made for the fetch"
+        )),
+    };
     if let Err(e) = &r
         && let Some(bad) = e.downcast_ref::<Bad>()
     {
@@ -454,6 +490,22 @@ pub(super) async fn fetch(
     r
 }
 
+const STEPS: u32 = 100;
+/// Ends once a fetch was not `heard` for [`STEPS`] in which this agent had a session: the network
+/// is there, and yet the fetch may never begin. The coordinator then has time left to start the orb
+/// elsewhere. Counted in steps, as all of the agent may have stood still.
+async fn is_unheard(heard: &AtomicBool, step: Duration, has_session: impl Fn() -> bool) {
+    let mut steps = 0;
+    while steps < STEPS {
+        tokio::time::sleep(step).await;
+        if heard.load(Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
+        steps = if has_session() { steps + 1 } else { 0 };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_all(
     sh: &Shared,
     rt: &Arc<dyn Runtime>,
@@ -461,6 +513,7 @@ async fn fetch_all(
     f: &Fetch,
     files: &Path,
     written: &Arc<AtomicU64>,
+    heard: &Arc<AtomicBool>,
     token: &CancellationToken,
 ) -> Result<Header> {
     let (id, from) = (f.id.to_string(), &f.from);
@@ -475,7 +528,7 @@ async fn fetch_all(
     let (mut small, mut large, mut entries, mut about) = (vec![], vec![], vec![], None);
     let mut holds = 0;
     for (name, store, which) in parts {
-        let v = objects::Version::open(sh, &id, &store, which, token).await?;
+        let v = objects::Version::open(sh, &id, &store, which, heard, token).await?;
         holds += v.manifest.entries.len() as u64 * CHUNK as u64;
         let meta: Meta =
             serde_json::from_slice(&v.manifest.meta).context("the backup's description")?;
@@ -533,4 +586,27 @@ async fn fetch_all(
     }
     orbd_vm::fsutil::fsync_dir(files)?;
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// The time without a session does not count, nor what came before it.
+    #[tokio::test]
+    async fn a_fetch_is_given_up_only_while_there_is_a_session() {
+        let (heard, asked) = (AtomicBool::new(false), Cell::new(0));
+        let step = Duration::from_micros(10);
+        is_unheard(&heard, step, || {
+            asked.set(asked.get() + 1);
+            !(50..250).contains(&asked.get())
+        })
+        .await;
+        assert_eq!(asked.get(), 249 + STEPS);
+        heard.store(true, Ordering::Relaxed);
+        let ends = is_unheard(&heard, step, || true);
+        let ends = tokio::time::timeout(Duration::from_millis(200), ends);
+        assert!(ends.await.is_err(), "once heard, it has its time");
+    }
 }

@@ -7,7 +7,7 @@
 
 use super::Shared;
 use crate::model::StoreAccess;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use orbd_store::crypto::ScopeKeys;
@@ -17,7 +17,7 @@ use orbd_store::remote::{Digests, Final, Remote, Signed, Signer};
 use orbd_store::{Cancel, Cancelled, Pace, get, put};
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,9 @@ use tonic::{Code, Status};
 /// How long the store, or the coordinator, may be away before a transfer is given up.
 pub(super) const PATIENCE: Duration = Duration::from_secs(15 * 60);
 const CALL: Duration = Duration::from_secs(30);
+/// How long a fetch waits at most before it tries a request again. Orbs wait for it, a new one
+/// that joins the fetch of its project snapshot for 15 s.
+const FETCH_AGAIN: Duration = Duration::from_secs(5);
 /// Bytes read of a file a second, at most: more than 1 Gbit/s takes compressed, and a part of
 /// what an SSD gives, for the orbs that run.
 const READ: u64 = 800 << 20;
@@ -35,18 +38,27 @@ const READ: u64 = 800 << 20;
 struct Signs {
     client: AgentControlClient<Channel>,
     id: String,
+    /// Set once it answered.
+    heard: Arc<AtomicBool>,
     /// Why the last request failed, if none has worked since. The coordinator hears of it with
     /// the next one, long before it is given up.
     trouble: Mutex<Option<String>>,
 }
 
-/// In errors of requests that got no answer: the connection could not be made, or broke.
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("no answer")]
-pub(super) struct Unheard;
+/// In errors of requests that the coordinator did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub(super) enum Unheard {
+    /// The connection could not be made, or broke, or nothing came over it.
+    #[error("no answer")]
+    Silent,
+    /// What answers there is not the coordinator.
+    #[error("it is not the coordinator that answers")]
+    Impostor,
+}
 
-/// Whether `s` says that what the other side is was refused here, or this agent there: that is no
-/// matter of the network.
+/// Whether `s` says that this agent refused what the other side is: that is no matter of the
+/// network. If the coordinator refuses this agent's certificate, a client of TLS 1.3 believes to be
+/// connected by then, and mostly sees only that the connection breaks: that is tried again.
 fn is_refused(s: &Status) -> bool {
     use rustls::Error::{InvalidCertificate, NoCertificatesPresented, PeerIncompatible};
     let mut next = std::error::Error::source(s);
@@ -72,9 +84,9 @@ fn is_refused(s: &Status) -> bool {
 fn answer(s: Status) -> anyhow::Error {
     let e = anyhow!("the coordinator: {}", s.message());
     match s.code() {
-        _ if is_refused(&s) => e.context(Final),
+        _ if is_refused(&s) => e.context(Unheard::Impostor),
         // Made here, of an error of the connection.
-        _ if std::error::Error::source(&s).is_some() => e.context(Unheard),
+        _ if std::error::Error::source(&s).is_some() => e.context(Unheard::Silent),
         Code::Unauthenticated
         | Code::NotFound
         | Code::PermissionDenied
@@ -90,15 +102,24 @@ pub(super) async fn within<T>(
 ) -> anyhow::Result<T> {
     match tokio::time::timeout(CALL, call).await {
         Ok(r) => r.map(tonic::Response::into_inner).map_err(answer),
-        Err(_) => bail!("the coordinator did not answer"),
+        Err(_) => Err(anyhow!("the coordinator did not answer").context(Unheard::Silent)),
+    }
+}
+
+/// Waits before something is tried again. False: it is not, as the agent stops.
+pub(super) async fn again(sh: &Shared, wait: Duration) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(wait) => !sh.draining.is_cancelled(),
+        () = sh.draining.cancelled() => false,
     }
 }
 
 impl Signs {
-    async fn new(sh: &Shared, id: &str) -> Result<Self> {
+    async fn new(sh: &Shared, id: &str, heard: Arc<AtomicBool>) -> Result<Self> {
         Ok(Self {
             client: client(sh).await?,
             id: id.into(),
+            heard,
             trouble: Mutex::default(),
         })
     }
@@ -118,7 +139,19 @@ impl Signs {
                 sha256: d.sha256.to_vec(),
             }),
         };
-        let s = within(self.client.clone().sign_object(ask)).await?;
+        let s = match within(self.client.clone().sign_object(ask)).await {
+            Err(e) => match e.downcast_ref::<Unheard>() {
+                // Once the coordinator was there, it is a proxy's word while that is away.
+                Some(Unheard::Impostor) if !self.heard.load(Ordering::Relaxed) => {
+                    return Err(e.context(Final));
+                }
+                Some(_) => return Err(e),
+                None => Err(e),
+            },
+            said => said,
+        };
+        self.heard.store(true, Ordering::Relaxed);
+        let s = s?;
         Ok(Signed {
             url: s.url,
             headers: s.headers.into_iter().map(|h| (h.name, h.value)).collect(),
@@ -190,7 +223,7 @@ pub(super) async fn upload(
     cancel: &Cancel,
     rec: &dyn Recorder,
 ) -> Result<PutReport> {
-    let signs = Signs::new(sh, id).await?;
+    let signs = Signs::new(sh, id, Arc::default()).await?;
     let pace = sh.store_pace.upload.clone();
     let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
     let mut options = PutOptions {
@@ -214,17 +247,20 @@ pub(super) struct Version {
 }
 
 impl Version {
-    /// `id`: what gives this agent leave to read it.
+    /// `id`: what gives this agent leave to read it. `heard` is set once the coordinator said
+    /// anything to that.
     pub async fn open(
         sh: &Shared,
         id: &str,
         access: &StoreAccess,
         which: &Ref,
+        heard: &Arc<AtomicBool>,
         token: &CancellationToken,
     ) -> Result<Self> {
-        let signs = Signs::new(sh, id).await?;
+        let signs = Signs::new(sh, id, heard.clone()).await?;
         let pace = sh.store_pace.download.clone();
         let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
+        let store = store.waiting_at_most(crate::wait(FETCH_AGAIN));
         let (access, scope) = (access.clone(), &access.scope);
         let keys = ScopeKeys::new(scope, &access.key);
         let manifest = tokio::select! {

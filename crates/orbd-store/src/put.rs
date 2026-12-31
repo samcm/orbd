@@ -193,11 +193,8 @@ pub async fn put(
         None => Manifest::default(),
         Some(r) => {
             // Nothing was sent yet that would be worth recording.
-            let loaded = tokio::select! {
-                m = crate::get::load(&*store, &job.scope, &job.keys, r) => m,
-                () = o.cancel.cancelled() => return Err(Cancelled.into()),
-            };
-            match loaded {
+            let load = crate::get::load(&*store, &job.scope, &job.keys, r);
+            match o.cancel.or(load).await {
                 Ok(m) => m,
                 // Not built on what cannot be read: everything is sent again.
                 Err(e) if e.is::<Damage>() => {
