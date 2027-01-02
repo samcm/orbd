@@ -65,7 +65,7 @@ http-body-util = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-zstd = "0.13"
+zstd = "0.14"
 zeroize = { version = "1", features = ["derive"] }
 # Registry client for image preparation; TLS via rustls with the ring provider that
 # tonic already uses (one crypto provider).
