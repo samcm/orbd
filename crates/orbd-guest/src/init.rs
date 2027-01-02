@@ -173,8 +173,9 @@ fn hosts() -> Result<(), String> {
 
 /// Removes the distribution's stock `~/.bash_logout`. Amp sets an orb up with `bash -lc`
 /// commands: a login shell's `exit` runs that file, its `clear_console` fails without a
-/// usable TERM, and under `set -e` this turns `exit 0` into 1, so the setup fails. A file
-/// with any other content is the user's or the project's own, and stays.
+/// Linux console or a usable TERM (TERM=xterm or a pty do not help), and under `set -e`
+/// this turns `exit 0` into 1, so the setup fails. A file with any other content is the
+/// user's or the project's own, and stays.
 fn bash_logout(path: &Path) -> Result<(), String> {
     // The user controls this path: no following of links, no waiting for a FIFO's writer.
     let file = match std::fs::OpenOptions::new()
